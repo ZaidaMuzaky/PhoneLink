@@ -25,7 +25,9 @@
   - Created Gradle Kotlin/Compose project (`android/`, `minSdk = 31`, `compileSdk = 35`, `targetSdk = 35`, AGP `8.7.3`, Kotlin `2.0.21`), `AndroidManifest.xml`, `ProtocolException`, `Messages`, `FrameCodec`, `IdentityStore`, `PairingPayload`, `DiscoveryClient`, `ControlClient`, `FrameCodecTest`, and `PairingPayloadTest`.
   - Tests verified on host: `cd android && JAVA_HOME="$HOME/.local/opt/jdk-21" ./gradlew testDebugUnitTest` → `9 passed` (`FrameCodecTest` + `PairingPayloadTest` against `shared/test-vectors/`).
   - Review fixes applied: removed `NET_CAPABILITY_NOT_VPN` from VPN `NetworkRequest` in `DiscoveryClient`; added coroutine cancellation socket-close hook and reference-identity `activeOutput` cleanup guard in `ControlClient`.
-- [ ] **Task 6: Android `connectedDevice` FGS, `BootReceiver`, HyperOS 3 Onboarding & Pure-FOSS QR UI**
+- [x] **Task 6: Android `connectedDevice` FGS, `BootReceiver`, HyperOS 3 Onboarding & Pure-FOSS QR UI**
+  - Created `ConnectionForegroundService`, `BootReceiver`, `PermissionChecker`, `OnboardingScreen`, `PairingScreen` (pure-FOSS CameraX + ZXing QR scanner + manual SAS confirmation dialog), `MainActivity` paired dashboard, manifest registrations, and `PermissionCheckerTest`.
+  - Tests & APK verified on host: `cd android && ./gradlew -Dorg.gradle.java.home=/home/helel/.local/opt/jdk-21 testDebugUnitTest assembleDebug` → `BUILD SUCCESSFUL in 38s`, `13 passed` (`FrameCodecTest` 6 + `PairingPayloadTest` 3 + `PermissionCheckerTest` 4), `android/app/build/outputs/apk/debug/app-debug.apk` (27 MB) assembled cleanly.
 - [ ] **Task 7: End-to-End Real-Hardware Verification (Fedora 45 + Xiaomi 12 HyperOS 3)**
 
 ## Real-Hardware Verification Status
@@ -33,8 +35,8 @@
 - **Xiaomi 12 (HyperOS 3):** Not yet verified end-to-end (Task 7).
 
 ## Key Decisions & Gotchas
-- Portable Eclipse Temurin JDK 21 (`~/.local/opt/jdk-21`) is used on Fedora 45 because `java-21-openjdk-devel` is not available as a system RPM.
+- Portable Eclipse Temurin JDK 21 (`~/.local/opt/jdk-21`) is used on Fedora 45 because `java-21-openjdk-devel` is not available as a system RPM; pass `-Dorg.gradle.java.home=/home/helel/.local/opt/jdk-21` to `./gradlew` so Gradle doesn't pick up Fedora 45's system OpenJDK 25.
 - Canonical wire JSON uses `separators=(",", ":")`, `ensure_ascii=False`, integers only, and fixed envelope key order `v, id, type, ts, payload` (`MAX_FRAME_BYTES = 1_048_576`).
 
 ## Next Task
-- **Task 6:** Android `connectedDevice` FGS, `BootReceiver`, HyperOS 3 Onboarding & Pure-FOSS QR UI (`android/`).
+- **Task 7:** End-to-End Real-Hardware Verification on Fedora 45 + Xiaomi 12 HyperOS 3 (install desktop launchers via `./scripts/setup-fedora.sh`, install `app-debug.apk` on Xiaomi 12, verify QR pairing, manual both-side SAS pairing, Wi-Fi toggle reconnect, phone reboot reconnect, GNOME Dash reopen, suspend/resume, and `Ctrl+Q`).
