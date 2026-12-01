@@ -10,7 +10,7 @@ from phonelink.net.server import ControlServer
 from phonelink.net.sleep_monitor import SleepMonitor
 from phonelink.protocol.framing import ProtocolError, encode_frame, read_frame
 from phonelink.security.identity import DeviceIdentity, TrustStore, load_or_create_identity
-from phonelink.security.pairing import PairingSession, derive_verification_code
+from phonelink.security.pairing import PairingSession, PairingState, derive_verification_code
 
 
 def _make_client_ssl_ctx(
@@ -684,3 +684,148 @@ def test_avahi_publisher_registers_handles_collision_and_frees():
     pub.stop()
     assert any(m == "Free" for _, m, _ in calls)
     assert bus.unsubscribed == [7]
+
+
+async def test_server_mismatched_device_id_in_pairing_does_not_wedge_or_prompt_manual_confirm(tmp_path: Path):
+    desktop_id = load_or_create_identity(tmp_path / "desktop")
+    phone_id = load_or_create_identity(tmp_path / "phone")
+    trust = TrustStore(tmp_path / "trusted.json")
+    pairing = PairingSession()
+
+    confirm_called = False
+
+    async def on_message(msg: dict) -> None:
+        pass
+
+    async def on_conn_change(connected: bool, device_id: str | None) -> None:
+        pass
+
+    async def on_manual_confirm(device_id: str, device_name: str, code: str) -> bool:
+        nonlocal confirm_called
+        confirm_called = True
+        return True
+
+    server = ControlServer(
+        identity=desktop_id,
+        trust_store=trust,
+        pairing=pairing,
+        on_message=on_message,
+        on_connection_change=on_conn_change,
+        on_manual_confirm_request=on_manual_confirm,
+        pair_fail_backoff=0.01,
+    )
+    port = await server.start(host="127.0.0.1", port=0)
+    try:
+        certless_ctx = _make_client_ssl_ctx(desktop_id, None)
+
+        # 1. QR pairing with mismatched device_id must NOT wedge in PENDING_CONFIRM
+        bundle = pairing.start(desktop_id, port=port, host="fedora-test", ips=["127.0.0.1"])
+        token = json.loads(bundle.qr_json)["token"]
+        reader, writer = await asyncio.open_connection("127.0.0.1", port, ssl=certless_ctx)
+        try:
+            await _send_frame(
+                writer,
+                _envelope(
+                    "pair_request",
+                    {
+                        "mode": "qr",
+                        "credential": token,
+                        "device_id": "0" * 64,
+                        "device_name": "Xiaomi 12",
+                        "client_cert_pem": phone_id.cert_pem.decode("utf-8"),
+                    },
+                ),
+            )
+            result = await asyncio.wait_for(read_frame(reader), timeout=1.0)
+            assert result["type"] == "pair_result"
+            assert result["payload"]["accepted"] is False
+            assert result["payload"]["reason"] == "invalid_device_id"
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+        assert pairing.state == PairingState.IDLE
+        assert not trust.is_trusted(phone_id.sha256_hex)
+
+        # 2. Manual pairing with mismatched device_id must reject BEFORE on_manual_confirm_request and NOT wedge
+        bundle = pairing.start(desktop_id, port=port, host="fedora-test", ips=["127.0.0.1"])
+        reader, writer = await asyncio.open_connection("127.0.0.1", port, ssl=certless_ctx)
+        try:
+            await _send_frame(
+                writer,
+                _envelope(
+                    "pair_request",
+                    {
+                        "mode": "manual",
+                        "credential": bundle.manual_code,
+                        "device_id": "f" * 64,
+                        "device_name": "Xiaomi 12",
+                        "client_cert_pem": phone_id.cert_pem.decode("utf-8"),
+                    },
+                ),
+            )
+            result = await asyncio.wait_for(read_frame(reader), timeout=1.0)
+            assert result["type"] == "pair_result"
+            assert result["payload"]["accepted"] is False
+            assert result["payload"]["reason"] == "invalid_device_id"
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+        assert confirm_called is False
+        assert pairing.state == PairingState.IDLE
+        assert not trust.is_trusted(phone_id.sha256_hex)
+    finally:
+        await server.stop()
+
+
+def test_avahi_publisher_start_cleans_up_on_register_failure():
+    calls: list[str] = []
+    fail_once = {"add_service": True}
+
+    class FakeBus:
+        def __init__(self) -> None:
+            self.unsubscribed: list[int] = []
+            self._next_sub = 10
+
+        def call_sync(self, bus_name, object_path, interface_name, method_name, parameters, reply_type, flags, timeout_msec, cancellable):
+            calls.append(method_name)
+            if method_name == "EntryGroupNew":
+                class Reply:
+                    def unpack(self):
+                        return ("/Client1/EntryGroup1",)
+                return Reply()
+            if method_name == "AddService" and fail_once["add_service"]:
+                fail_once["add_service"] = False
+                raise RuntimeError("AddService failed")
+            return None
+
+        def signal_subscribe(self, sender, interface_name, member, object_path, arg0, flags, callback, *user_data):
+            sub_id = self._next_sub
+            self._next_sub += 1
+            return sub_id
+
+        def signal_unsubscribe(self, sub_id: int) -> None:
+            self.unsubscribed.append(sub_id)
+
+    bus = FakeBus()
+    pub = AvahiPublisher(
+        service_name="fedora-laptop",
+        port=54870,
+        txt_records=[b"v=1"],
+        bus=bus,
+    )
+
+    with pytest.raises(RuntimeError, match="AddService failed"):
+        pub.start()
+
+    # Partial init must be cleaned up (unsubscribed + Freed)
+    assert bus.unsubscribed == [10]
+    assert "Free" in calls
+
+    # Retry must actually re-register (not silently no-op)
+    pub.start()
+    assert calls.count("EntryGroupNew") == 2
+    assert calls.count("Commit") == 1
+    pub.stop()
+    assert bus.unsubscribed == [10, 11]

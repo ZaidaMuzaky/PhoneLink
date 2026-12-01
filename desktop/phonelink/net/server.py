@@ -170,6 +170,7 @@ class ControlServer:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
+        conn_id: str | None = None
         try:
             if self._pairing.state not in (PairingState.ACTIVE, PairingState.PENDING_CONFIRM):
                 return
@@ -214,6 +215,8 @@ class ControlServer:
                     desktop_confirmed=True,
                 )
                 if not completed:
+                    if self._pairing.pending_conn_id == conn_id:
+                        self._pairing.cancel()
                     await asyncio.sleep(self._pair_fail_backoff)
                     await self._send_pair_result(writer, accepted=False, reason="invalid_device_id")
                     return
@@ -233,6 +236,14 @@ class ControlServer:
                     await self._send_pair_result(writer, accepted=False, reason="rejected")
                     return
 
+                pending_fp = self._pairing.pending_client_fp
+                if not isinstance(device_id, str) or pending_fp is None or device_id.lower() != pending_fp:
+                    if self._pairing.pending_conn_id == conn_id:
+                        self._pairing.cancel()
+                    await asyncio.sleep(self._pair_fail_backoff)
+                    await self._send_pair_result(writer, accepted=False, reason="invalid_device_id")
+                    return
+
                 confirm_frame = make_message(
                     "pair_confirm",
                     {
@@ -245,7 +256,7 @@ class ControlServer:
 
                 try:
                     approved = await self._on_manual_confirm_request(
-                        str(device_id or ""),
+                        pending_fp,
                         str(device_name),
                         sas_code,
                     )
@@ -261,11 +272,13 @@ class ControlServer:
                 completed = self._pairing.complete_pairing(
                     self._trust_store,
                     conn_id,
-                    device_id if isinstance(device_id, str) else "",
+                    pending_fp,
                     str(device_name),
                     desktop_confirmed=True,
                 )
                 if not completed:
+                    if self._pairing.pending_conn_id == conn_id:
+                        self._pairing.cancel()
                     await asyncio.sleep(self._pair_fail_backoff)
                     await self._send_pair_result(writer, accepted=False, reason="expired_or_invalid")
                     return
@@ -279,6 +292,12 @@ class ControlServer:
         except (ConnectionError, OSError, ssl.SSLError, ProtocolError):
             pass
         finally:
+            if (
+                conn_id is not None
+                and self._pairing.state == PairingState.PENDING_CONFIRM
+                and self._pairing.pending_conn_id == conn_id
+            ):
+                self._pairing.cancel()
             # Pairing socket MUST ALWAYS be closed immediately after pair_result or failure.
             await self._close_writer(writer)
 

@@ -147,16 +147,20 @@ class AvahiPublisher:
         self._group_path = str(reply.unpack()[0])
         self._current_name = self._service_name
 
-        self._signal_sub_id = bus.signal_subscribe(
-            AVAHI_BUS_NAME,
-            AVAHI_ENTRY_GROUP_IFACE,
-            "StateChanged",
-            self._group_path,
-            None,
-            Gio.DBusSignalFlags.NONE,
-            self._on_state_changed,
-        )
-        self._register_service()
+        try:
+            self._signal_sub_id = bus.signal_subscribe(
+                AVAHI_BUS_NAME,
+                AVAHI_ENTRY_GROUP_IFACE,
+                "StateChanged",
+                self._group_path,
+                None,
+                Gio.DBusSignalFlags.NONE,
+                self._on_state_changed,
+            )
+            self._register_service()
+        except Exception:
+            self.stop()
+            raise
 
     def stop(self) -> None:
         """Unsubscribe from Avahi signals and free the EntryGroup."""
