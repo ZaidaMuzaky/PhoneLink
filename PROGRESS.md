@@ -5,13 +5,15 @@
 
 ## Plan 1 Tasks Checklist (Tasks 0–7)
 
-- [ ] **Task 0: Fedora & Android Dev Toolchain Bootstrap**
+- [x] **Task 0: Fedora & Android Dev Toolchain Bootstrap**
   - `scripts/setup-fedora.sh` and `scripts/setup-android-toolchain.sh` committed (`ac2f8f7`, `0034b7d` using portable Temurin JDK 21 at `~/.local/opt/jdk-21`).
-  - Host execution status: `~/.local/opt/jdk-21` and `~/Android/Sdk` not yet installed on this machine; run `./scripts/setup-fedora.sh && ./scripts/setup-android-toolchain.sh` before Android builds (Task 5+).
+  - Host execution status: Completed on host (user ran both `./scripts/setup-fedora.sh` and `./scripts/setup-android-toolchain.sh`).
 - [x] **Task 1: Repo Foundation, Anti-Hallucination Docs, `docs/protocol.md` & Shared Test Vectors**
   - Created `AGENTS.md`, `PROGRESS.md`, `docs/protocol.md`, `shared/test-vectors/control_frames.json`, `shared/test-vectors/pairing_payload.json`, `desktop/pyproject.toml`, and `desktop/tests/test_vectors.py`.
   - Tests verified: `cd desktop && python3 -m pytest tests/test_vectors.py -v` → `2 passed`.
-- [ ] **Task 2: Fedora TLS Identity, Certificate Pinning & Pairing State Machine**
+- [x] **Task 2: Fedora TLS Identity, Certificate Pinning & Pairing State Machine**
+  - Created `desktop/phonelink/__init__.py`, `desktop/phonelink/security/__init__.py`, `desktop/phonelink/security/identity.py`, `desktop/phonelink/security/pairing.py`, `desktop/tests/test_identity.py`, and `desktop/tests/test_pairing.py`.
+  - Tests verified: `cd desktop && python3 -m pytest tests/test_identity.py tests/test_pairing.py -v` → `9 passed`; `cd desktop && python3 -m pytest -v` → `11 passed`.
 - [ ] **Task 3: Fedora Framed TLS 1.3 Server, Heartbeat, Avahi `Gio.DBus` & `PrepareForSleep`**
 - [ ] **Task 4: Fedora Minimal GTK4 Pairing UI & GNOME D-Bus Packaging**
 - [ ] **Task 5: Android Project Skeleton, Shared-Vector Codec, KeyStore mTLS Client & Discovery**
@@ -27,4 +29,4 @@
 - Canonical wire JSON uses `separators=(",", ":")`, `ensure_ascii=False`, integers only, and fixed envelope key order `v, id, type, ts, payload` (`MAX_FRAME_BYTES = 1_048_576`).
 
 ## Next Task
-- **Task 2:** Fedora TLS Identity, Certificate Pinning & Pairing State Machine (`desktop/phonelink/security/identity.py`, `desktop/phonelink/security/pairing.py`).
+- **Task 3:** Fedora Framed TLS 1.3 Server, Heartbeat, Avahi `Gio.DBus` & `PrepareForSleep` (`desktop/phonelink/net/protocol.py`, `desktop/phonelink/net/tls_server.py`, `desktop/phonelink/net/discovery.py`).
