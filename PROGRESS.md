@@ -17,7 +17,10 @@
 - [x] **Task 3: Fedora Framed TLS 1.3 Server, Heartbeat, Avahi `Gio.DBus` & `PrepareForSleep`**
   - Created `desktop/phonelink/protocol/__init__.py`, `desktop/phonelink/protocol/framing.py`, `desktop/phonelink/net/__init__.py`, `desktop/phonelink/net/server.py`, `desktop/phonelink/net/avahi.py`, `desktop/phonelink/net/sleep_monitor.py`, `desktop/tests/test_framing.py`, and `desktop/tests/test_server.py`.
   - Tests verified: `cd desktop && python3 -m pytest tests/test_framing.py tests/test_server.py -v` → `16 passed`; `cd desktop && python3 -m pytest -v` → `29 passed`.
-- [ ] **Task 4: Fedora Minimal GTK4 Pairing UI & GNOME D-Bus Packaging**
+- [x] **Task 4: Fedora Minimal GTK4 Pairing UI & GNOME D-Bus Packaging**
+  - Created `desktop/phonelink/app.py`, `desktop/phonelink/ui/__init__.py`, `desktop/phonelink/ui/pairing_window.py`, `desktop/data/dev.phonelink.Desktop.desktop`, `desktop/data/dev.phonelink.Desktop.service`, and `desktop/tests/test_desktop_packaging.py`.
+  - Tests verified: `cd desktop && python3 -m pytest tests/test_desktop_packaging.py -v` → `4 passed`; `cd desktop && python3 -m pytest -v` → `33 passed`; `desktop-file-validate desktop/data/dev.phonelink.Desktop.desktop` → exit `0` (clean).
+  - Host launcher installation (`./scripts/setup-fedora.sh`) deferred to user execution on host in Task 7 (sandbox cannot run `sudo dnf`/`sudo firewall-cmd`).
 - [ ] **Task 5: Android Project Skeleton, Shared-Vector Codec, KeyStore mTLS Client & Discovery**
 - [ ] **Task 6: Android `connectedDevice` FGS, `BootReceiver`, HyperOS 3 Onboarding & Pure-FOSS QR UI**
 - [ ] **Task 7: End-to-End Real-Hardware Verification (Fedora 45 + Xiaomi 12 HyperOS 3)**
@@ -31,4 +34,4 @@
 - Canonical wire JSON uses `separators=(",", ":")`, `ensure_ascii=False`, integers only, and fixed envelope key order `v, id, type, ts, payload` (`MAX_FRAME_BYTES = 1_048_576`).
 
 ## Next Task
-- **Task 4:** Fedora Minimal GTK4 Pairing UI & GNOME D-Bus Packaging (`desktop/phonelink/ui/`, `desktop/phonelink/app.py`, `desktop/data/`).
+- **Task 5:** Android Project Skeleton, Shared-Vector Codec, KeyStore mTLS Client & Discovery (`android/`).

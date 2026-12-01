@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=dev.phonelink.Desktop
+Exec=@EXEC_PATH@ --gapplication-service

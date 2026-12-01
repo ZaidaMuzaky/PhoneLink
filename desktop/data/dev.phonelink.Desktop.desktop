@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=PhoneLink
+Comment=Connect and mirror your Android phone over local Wi-Fi
+Exec=@EXEC_PATH@
+Icon=phone
+Terminal=false
+Categories=Utility;
+DBusActivatable=true
+StartupWMClass=dev.phonelink.Desktop
