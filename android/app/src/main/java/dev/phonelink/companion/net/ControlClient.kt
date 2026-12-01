@@ -15,12 +15,14 @@ import dev.phonelink.companion.security.certSha256Hex
 import dev.phonelink.companion.security.deriveVerificationCode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.DisposableHandle
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -272,8 +274,10 @@ class ControlClient(
         )
 
         var socket: SSLSocket? = null
+        var output: OutputStream? = null
+        var cancelHandle: DisposableHandle? = null
         try {
-            socket = openTlsSocket(
+            val activeSocket = openTlsSocket(
                 sslContext = sslContext,
                 host = host,
                 port = port,
@@ -281,11 +285,16 @@ class ControlClient(
                 connectTimeout = connectTimeoutMs,
                 readTimeout = handshakeTimeoutMs,
             )
+            socket = activeSocket
+            cancelHandle = currentCoroutineContext().job.invokeOnCompletion {
+                runCatching { activeSocket.close() }
+            }
 
-            val output = socket.outputStream
-            val input = socket.inputStream
+            val socketOutput = activeSocket.outputStream
+            val input = activeSocket.inputStream
+            output = socketOutput
             writeMutex.withLock {
-                activeOutput = output
+                activeOutput = socketOutput
             }
 
             val hello = makeHello(
@@ -304,7 +313,7 @@ class ControlClient(
                 ?.takeIf { it.isNotBlank() }
                 ?: pinned.hostName
 
-            socket.soTimeout = idleTimeoutMs
+            activeSocket.soTimeout = idleTimeoutMs
             emit(ConnectionState.Connected(hostName))
 
             while (currentCoroutineContext().isActive) {
@@ -318,11 +327,17 @@ class ControlClient(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            if (!currentCoroutineContext().isActive) {
+                throw CancellationException("ControlClient connection cancelled", e)
+            }
             emit(ConnectionState.Error(e.message ?: e::class.java.simpleName))
         } finally {
+            cancelHandle?.dispose()
             withContext(NonCancellable) {
                 writeMutex.withLock {
-                    activeOutput = null
+                    if (output != null && activeOutput === output) {
+                        activeOutput = null
+                    }
                 }
                 runCatching { socket?.close() }
             }

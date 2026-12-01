@@ -21,7 +21,10 @@
   - Created `desktop/phonelink/app.py`, `desktop/phonelink/ui/__init__.py`, `desktop/phonelink/ui/pairing_window.py`, `desktop/data/dev.phonelink.Desktop.desktop`, `desktop/data/dev.phonelink.Desktop.service`, and `desktop/tests/test_desktop_packaging.py`.
   - Tests verified: `cd desktop && python3 -m pytest tests/test_desktop_packaging.py -v` → `5 passed`; `cd desktop && python3 -m pytest -v` → `34 passed`; `desktop-file-validate desktop/data/dev.phonelink.Desktop.desktop` → exit `0` (clean).
   - Host launcher installation (`./scripts/setup-fedora.sh`) deferred to user execution on host in Task 7 (sandbox cannot run `sudo dnf`/`sudo firewall-cmd`).
-- [ ] **Task 5: Android Project Skeleton, Shared-Vector Codec, KeyStore mTLS Client & Discovery**
+- [x] **Task 5: Android Project Skeleton, Shared-Vector Codec, KeyStore mTLS Client & Discovery**
+  - Created Gradle Kotlin/Compose project (`android/`, `minSdk = 31`, `compileSdk = 35`, `targetSdk = 35`, AGP `8.7.3`, Kotlin `2.0.21`), `AndroidManifest.xml`, `ProtocolException`, `Messages`, `FrameCodec`, `IdentityStore`, `PairingPayload`, `DiscoveryClient`, `ControlClient`, `FrameCodecTest`, and `PairingPayloadTest`.
+  - Tests verified on host: `cd android && JAVA_HOME="$HOME/.local/opt/jdk-21" ./gradlew testDebugUnitTest` → `9 passed` (`FrameCodecTest` + `PairingPayloadTest` against `shared/test-vectors/`).
+  - Review fixes applied: removed `NET_CAPABILITY_NOT_VPN` from VPN `NetworkRequest` in `DiscoveryClient`; added coroutine cancellation socket-close hook and reference-identity `activeOutput` cleanup guard in `ControlClient`.
 - [ ] **Task 6: Android `connectedDevice` FGS, `BootReceiver`, HyperOS 3 Onboarding & Pure-FOSS QR UI**
 - [ ] **Task 7: End-to-End Real-Hardware Verification (Fedora 45 + Xiaomi 12 HyperOS 3)**
 
@@ -34,4 +37,4 @@
 - Canonical wire JSON uses `separators=(",", ":")`, `ensure_ascii=False`, integers only, and fixed envelope key order `v, id, type, ts, payload` (`MAX_FRAME_BYTES = 1_048_576`).
 
 ## Next Task
-- **Task 5:** Android Project Skeleton, Shared-Vector Codec, KeyStore mTLS Client & Discovery (`android/`).
+- **Task 6:** Android `connectedDevice` FGS, `BootReceiver`, HyperOS 3 Onboarding & Pure-FOSS QR UI (`android/`).
