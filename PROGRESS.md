@@ -1,0 +1,30 @@
+# PhoneLink Progress Tracker
+
+**Active Phase:** Phase 1 — Plan 1 (Foundation, Protocol & Encrypted Wi-Fi Pairing)  
+**Branch:** `feat/phase1-plan1`
+
+## Plan 1 Tasks Checklist (Tasks 0–7)
+
+- [ ] **Task 0: Fedora & Android Dev Toolchain Bootstrap**
+  - `scripts/setup-fedora.sh` and `scripts/setup-android-toolchain.sh` committed (`ac2f8f7`, `0034b7d` using portable Temurin JDK 21 at `~/.local/opt/jdk-21`).
+  - Host execution status: `~/.local/opt/jdk-21` and `~/Android/Sdk` not yet installed on this machine; run `./scripts/setup-fedora.sh && ./scripts/setup-android-toolchain.sh` before Android builds (Task 5+).
+- [x] **Task 1: Repo Foundation, Anti-Hallucination Docs, `docs/protocol.md` & Shared Test Vectors**
+  - Created `AGENTS.md`, `PROGRESS.md`, `docs/protocol.md`, `shared/test-vectors/control_frames.json`, `shared/test-vectors/pairing_payload.json`, `desktop/pyproject.toml`, and `desktop/tests/test_vectors.py`.
+  - Tests verified: `cd desktop && python3 -m pytest tests/test_vectors.py -v` → `2 passed`.
+- [ ] **Task 2: Fedora TLS Identity, Certificate Pinning & Pairing State Machine**
+- [ ] **Task 3: Fedora Framed TLS 1.3 Server, Heartbeat, Avahi `Gio.DBus` & `PrepareForSleep`**
+- [ ] **Task 4: Fedora Minimal GTK4 Pairing UI & GNOME D-Bus Packaging**
+- [ ] **Task 5: Android Project Skeleton, Shared-Vector Codec, KeyStore mTLS Client & Discovery**
+- [ ] **Task 6: Android `connectedDevice` FGS, `BootReceiver`, HyperOS 3 Onboarding & Pure-FOSS QR UI**
+- [ ] **Task 7: End-to-End Real-Hardware Verification (Fedora 45 + Xiaomi 12 HyperOS 3)**
+
+## Real-Hardware Verification Status
+- **Fedora Workstation 45:** Not yet verified end-to-end (Task 7).
+- **Xiaomi 12 (HyperOS 3):** Not yet verified end-to-end (Task 7).
+
+## Key Decisions & Gotchas
+- Portable Eclipse Temurin JDK 21 (`~/.local/opt/jdk-21`) is used on Fedora 45 because `java-21-openjdk-devel` is not available as a system RPM.
+- Canonical wire JSON uses `separators=(",", ":")`, `ensure_ascii=False`, integers only, and fixed envelope key order `v, id, type, ts, payload` (`MAX_FRAME_BYTES = 1_048_576`).
+
+## Next Task
+- **Task 2:** Fedora TLS Identity, Certificate Pinning & Pairing State Machine (`desktop/phonelink/security/identity.py`, `desktop/phonelink/security/pairing.py`).

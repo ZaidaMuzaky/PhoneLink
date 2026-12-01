@@ -1,0 +1,9 @@
+[project]
+name = "phonelink-desktop"
+version = "0.1.0"
+description = "PhoneLink desktop companion for Fedora Workstation 45 (GNOME/Wayland)"
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+asyncio_mode = "auto"
