@@ -14,7 +14,9 @@
 - [x] **Task 2: Fedora TLS Identity, Certificate Pinning & Pairing State Machine**
   - Created `desktop/phonelink/__init__.py`, `desktop/phonelink/security/__init__.py`, `desktop/phonelink/security/identity.py`, `desktop/phonelink/security/pairing.py`, `desktop/tests/test_identity.py`, and `desktop/tests/test_pairing.py`.
   - Tests verified: `cd desktop && python3 -m pytest tests/test_identity.py tests/test_pairing.py -v` → `11 passed`; `cd desktop && python3 -m pytest -v` → `13 passed`.
-- [ ] **Task 3: Fedora Framed TLS 1.3 Server, Heartbeat, Avahi `Gio.DBus` & `PrepareForSleep`**
+- [x] **Task 3: Fedora Framed TLS 1.3 Server, Heartbeat, Avahi `Gio.DBus` & `PrepareForSleep`**
+  - Created `desktop/phonelink/protocol/__init__.py`, `desktop/phonelink/protocol/framing.py`, `desktop/phonelink/net/__init__.py`, `desktop/phonelink/net/server.py`, `desktop/phonelink/net/avahi.py`, `desktop/phonelink/net/sleep_monitor.py`, `desktop/tests/test_framing.py`, and `desktop/tests/test_server.py`.
+  - Tests verified: `cd desktop && python3 -m pytest tests/test_framing.py tests/test_server.py -v` → `14 passed`; `cd desktop && python3 -m pytest -v` → `27 passed`.
 - [ ] **Task 4: Fedora Minimal GTK4 Pairing UI & GNOME D-Bus Packaging**
 - [ ] **Task 5: Android Project Skeleton, Shared-Vector Codec, KeyStore mTLS Client & Discovery**
 - [ ] **Task 6: Android `connectedDevice` FGS, `BootReceiver`, HyperOS 3 Onboarding & Pure-FOSS QR UI**
@@ -29,4 +31,4 @@
 - Canonical wire JSON uses `separators=(",", ":")`, `ensure_ascii=False`, integers only, and fixed envelope key order `v, id, type, ts, payload` (`MAX_FRAME_BYTES = 1_048_576`).
 
 ## Next Task
-- **Task 3:** Fedora Framed TLS 1.3 Server, Heartbeat, Avahi `Gio.DBus` & `PrepareForSleep` (`desktop/phonelink/net/protocol.py`, `desktop/phonelink/net/tls_server.py`, `desktop/phonelink/net/discovery.py`).
+- **Task 4:** Fedora Minimal GTK4 Pairing UI & GNOME D-Bus Packaging (`desktop/phonelink/ui/`, `desktop/phonelink/app.py`, `desktop/data/`).
