@@ -1,0 +1,7 @@
+.superpowers/
+__pycache__/
+.pytest_cache/
+*.pyc
+android/local.properties
+android/.gradle/
+android/app/build/
