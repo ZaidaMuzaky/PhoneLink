@@ -19,7 +19,7 @@
   - Tests verified: `cd desktop && python3 -m pytest tests/test_framing.py tests/test_server.py -v` → `16 passed`; `cd desktop && python3 -m pytest -v` → `29 passed`.
 - [x] **Task 4: Fedora Minimal GTK4 Pairing UI & GNOME D-Bus Packaging**
   - Created `desktop/phonelink/app.py`, `desktop/phonelink/ui/__init__.py`, `desktop/phonelink/ui/pairing_window.py`, `desktop/data/dev.phonelink.Desktop.desktop`, `desktop/data/dev.phonelink.Desktop.service`, and `desktop/tests/test_desktop_packaging.py`.
-  - Tests verified: `cd desktop && python3 -m pytest tests/test_desktop_packaging.py -v` → `4 passed`; `cd desktop && python3 -m pytest -v` → `33 passed`; `desktop-file-validate desktop/data/dev.phonelink.Desktop.desktop` → exit `0` (clean).
+  - Tests verified: `cd desktop && python3 -m pytest tests/test_desktop_packaging.py -v` → `5 passed`; `cd desktop && python3 -m pytest -v` → `34 passed`; `desktop-file-validate desktop/data/dev.phonelink.Desktop.desktop` → exit `0` (clean).
   - Host launcher installation (`./scripts/setup-fedora.sh`) deferred to user execution on host in Task 7 (sandbox cannot run `sudo dnf`/`sudo firewall-cmd`).
 - [ ] **Task 5: Android Project Skeleton, Shared-Vector Codec, KeyStore mTLS Client & Discovery**
 - [ ] **Task 6: Android `connectedDevice` FGS, `BootReceiver`, HyperOS 3 Onboarding & Pure-FOSS QR UI**

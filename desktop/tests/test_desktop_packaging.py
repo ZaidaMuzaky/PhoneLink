@@ -100,3 +100,35 @@ def test_app_constants_and_avahi_txt_records(tmp_path: Path):
         b"host=fedora-workstation",
         f"fp={identity.sha256_hex[:16]}".encode("utf-8"),
     ]
+
+
+def test_resolve_future_threadsafe_handles_pending_done_cancelled_and_closed_loop():
+    import asyncio
+    from phonelink.app import resolve_future_threadsafe
+
+    loop = asyncio.new_event_loop()
+    try:
+        # 1. Pending future resolves to the delivered value.
+        pending = loop.create_future()
+        resolve_future_threadsafe(loop, pending, True)
+        loop.run_until_complete(asyncio.sleep(0))
+        assert pending.done() and pending.result() is True
+
+        # 2. Already-resolved future does not raise InvalidStateError.
+        done_fut = loop.create_future()
+        done_fut.set_result(False)
+        resolve_future_threadsafe(loop, done_fut, True)
+        loop.run_until_complete(asyncio.sleep(0))
+        assert done_fut.result() is False
+
+        # 3. Cancelled future does not raise InvalidStateError.
+        cancelled = loop.create_future()
+        cancelled.cancel()
+        resolve_future_threadsafe(loop, cancelled, True)
+        loop.run_until_complete(asyncio.sleep(0))
+        assert cancelled.cancelled()
+    finally:
+        loop.close()
+
+    # 4. Closed event loop does not raise RuntimeError.
+    resolve_future_threadsafe(loop, pending, False)

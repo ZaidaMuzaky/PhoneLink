@@ -42,6 +42,23 @@ def build_avahi_txt_records(hostname: str, identity: DeviceIdentity) -> list[byt
     ]
 
 
+def resolve_future_threadsafe(
+    loop: asyncio.AbstractEventLoop,
+    future: asyncio.Future[Any],
+    value: Any,
+) -> None:
+    """Safely resolve `future` on `loop` from another thread without TOCTOU or closed-loop races."""
+
+    def _set() -> None:
+        if not future.done():
+            future.set_result(value)
+
+    try:
+        loop.call_soon_threadsafe(_set)
+    except RuntimeError:
+        pass
+
+
 class PhoneLinkApp(Adw.Application):
     """Single-instance GNOME/Wayland application hosting the TLS 1.3 PhoneLink daemon."""
 
@@ -183,30 +200,42 @@ class PhoneLinkApp(Adw.Application):
             self.release()
         self.quit()
 
-    def refresh_pairing(self) -> None:
-        """Generate a fresh pairing bundle on the GTK thread and update the pairing window."""
+    async def _refresh_pairing_on_loop(self) -> None:
+        """Mutate `PairingSession` on the asyncio thread and marshal UI updates back to GLib."""
         if self._identity is None or self._pairing is None or self._trust_store is None:
             return
 
         ips = list_candidate_lan_ips()
         if not ips:
             self._pairing.cancel()
-            if self._window is not None:
-                self._window.set_no_lan_warning(True)
-                self._window.set_pairing_bundle(None, [], self._bound_port)
-                self._window.set_paired_devices(self._trust_store.list_devices())
-            return
+            bundle = None
+        else:
+            bundle = self._pairing.start(
+                identity=self._identity,
+                port=self._bound_port,
+                host=self._hostname,
+                ips=ips,
+            )
 
-        bundle = self._pairing.start(
-            identity=self._identity,
-            port=self._bound_port,
-            host=self._hostname,
-            ips=ips,
-        )
-        if self._window is not None:
-            self._window.set_no_lan_warning(False)
-            self._window.set_pairing_bundle(bundle, ips, self._bound_port)
-            self._window.set_paired_devices(self._trust_store.list_devices())
+        devices = self._trust_store.list_devices()
+
+        def _apply_ui() -> bool:
+            if self._window is not None:
+                self._window.set_no_lan_warning(not ips)
+                self._window.set_pairing_bundle(bundle, ips, self._bound_port)
+                self._window.set_paired_devices(devices)
+            return False
+
+        GLib.idle_add(_apply_ui)
+
+    def refresh_pairing(self) -> None:
+        """Schedule a pairing bundle refresh on the asyncio thread."""
+        if self._loop is None or not self._loop.is_running():
+            return
+        try:
+            asyncio.run_coroutine_threadsafe(self._refresh_pairing_on_loop(), self._loop)
+        except RuntimeError:
+            pass
 
     def _resolve_device_label(self, device_id: str | None) -> str | None:
         if not device_id:
@@ -255,8 +284,7 @@ class PhoneLinkApp(Adw.Application):
         decision_future: asyncio.Future[bool] = loop.create_future()
 
         def _deliver_decision(approved: bool) -> None:
-            if not decision_future.done():
-                loop.call_soon_threadsafe(decision_future.set_result, approved)
+            resolve_future_threadsafe(loop, decision_future, approved)
 
         def _present_dialog() -> bool:
             if self._window is None:
