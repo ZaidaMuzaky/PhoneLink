@@ -13,6 +13,7 @@ AVAHI_BUS_NAME = "org.freedesktop.Avahi"
 AVAHI_SERVER_IFACE = "org.freedesktop.Avahi.Server"
 AVAHI_ENTRY_GROUP_IFACE = "org.freedesktop.Avahi.EntryGroup"
 AVAHI_IF_UNSPEC = -1
+AVAHI_PROTO_INET = 0
 AVAHI_PROTO_UNSPEC = -1
 AVAHI_ENTRY_GROUP_COLLISION = 3
 SERVICE_TYPE = "_phonelink._tcp"
@@ -50,7 +51,7 @@ class AvahiPublisher:
             "(iiussssqaay)",
             (
                 AVAHI_IF_UNSPEC,
-                AVAHI_PROTO_UNSPEC,
+                AVAHI_PROTO_INET,
                 0,
                 self._current_name,
                 SERVICE_TYPE,

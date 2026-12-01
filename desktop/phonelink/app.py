@@ -123,6 +123,7 @@ class PhoneLinkApp(Adw.Application):
             on_message=self._on_message,
             on_connection_change=self._on_connection_change,
             on_manual_confirm_request=self._on_manual_confirm_request,
+            on_pairing_complete=self._on_pairing_complete,
             host_name=self._hostname,
         )
 
@@ -273,6 +274,16 @@ class PhoneLinkApp(Adw.Application):
         self._connected = connected
         self._connected_device_id = device_id if connected else None
         GLib.idle_add(self._sync_window_status)
+
+    async def _on_pairing_complete(self) -> None:
+        GLib.idle_add(self._on_pairing_consumed)
+
+    def _on_pairing_consumed(self) -> bool:
+        if self._window is not None:
+            if self._trust_store is not None:
+                self._window.set_paired_devices(self._trust_store.list_devices())
+            self._window.mark_pairing_code_used()
+        return False
 
     async def _on_manual_confirm_request(
         self,

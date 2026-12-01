@@ -52,6 +52,7 @@ class ControlServer:
         on_message: Callable[[dict], Awaitable[None]],
         on_connection_change: Callable[[bool, str | None], Awaitable[None]],
         on_manual_confirm_request: Callable[[str, str, str], Awaitable[bool]],
+        on_pairing_complete: Callable[[], Awaitable[None]] | None = None,
         ping_interval: float = 30.0,
         idle_timeout: float = 90.0,
         handshake_timeout: float = 10.0,
@@ -64,6 +65,7 @@ class ControlServer:
         self._on_message = on_message
         self._on_connection_change = on_connection_change
         self._on_manual_confirm_request = on_manual_confirm_request
+        self._on_pairing_complete = on_pairing_complete
         self._ping_interval = ping_interval
         self._idle_timeout = idle_timeout
         self._handshake_timeout = handshake_timeout
@@ -222,6 +224,9 @@ class ControlServer:
                     return
 
                 self._pin_live_cert(client_cert_pem_str)
+                if self._on_pairing_complete is not None:
+                    with contextlib.suppress(Exception):
+                        await self._on_pairing_complete()
                 await self._send_pair_result(writer, accepted=True, reason="paired")
                 return
 
@@ -284,6 +289,9 @@ class ControlServer:
                     return
 
                 self._pin_live_cert(client_cert_pem_str)
+                if self._on_pairing_complete is not None:
+                    with contextlib.suppress(Exception):
+                        await self._on_pairing_complete()
                 await self._send_pair_result(writer, accepted=True, reason="paired")
                 return
 

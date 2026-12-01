@@ -217,6 +217,12 @@ class PairingWindow(Adw.ApplicationWindow):
         self._code_label.set_label(bundle.manual_code)
         self._qr_hint.set_label("Single-use QR code expires in 3 minutes.")
 
+    def mark_pairing_code_used(self) -> None:
+        """Clear consumed single-use QR texture and 6-digit manual code after pairing completes."""
+        self._qr_picture.set_paintable(None)
+        self._code_label.set_label("------")
+        self._qr_hint.set_label("Pairing code used — click Generate New Code to pair another device")
+
     def set_paired_devices(self, devices: list[dict]) -> None:
         """Refresh the paired devices list."""
         for row in self._device_rows:

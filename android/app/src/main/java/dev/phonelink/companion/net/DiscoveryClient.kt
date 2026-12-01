@@ -19,7 +19,6 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.net.Inet4Address
-import java.net.InetAddress
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
@@ -266,17 +265,16 @@ class DiscoveryClient(context: Context) {
         )
     }
 
-    private fun selectPreferredAddress(serviceInfo: NsdServiceInfo): InetAddress? {
+    private fun selectPreferredAddress(serviceInfo: NsdServiceInfo): Inet4Address? {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val addresses = serviceInfo.hostAddresses
             if (addresses.isEmpty()) return null
-            return addresses.firstOrNull {
-                it is Inet4Address && !it.isLoopbackAddress && !it.isLinkLocalAddress
-            } ?: addresses.firstOrNull { it is Inet4Address }
-                ?: addresses.firstOrNull()
+            val ipv4Addresses = addresses.filterIsInstance<Inet4Address>()
+            return ipv4Addresses.firstOrNull { !it.isLoopbackAddress && !it.isLinkLocalAddress }
+                ?: ipv4Addresses.firstOrNull()
         }
         @Suppress("DEPRECATION")
-        return serviceInfo.host
+        return serviceInfo.host as? Inet4Address
     }
 
     companion object {

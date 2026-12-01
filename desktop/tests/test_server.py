@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from phonelink.net.avahi import AVAHI_ENTRY_GROUP_COLLISION, AvahiPublisher
+from phonelink.net.avahi import AVAHI_ENTRY_GROUP_COLLISION, AVAHI_PROTO_INET, AvahiPublisher
 from phonelink.net.server import ControlServer
 from phonelink.net.sleep_monitor import SleepMonitor
 from phonelink.protocol.framing import ProtocolError, encode_frame, read_frame
@@ -672,14 +672,20 @@ def test_avahi_publisher_registers_handles_collision_and_frees():
         bus=bus,
     )
     pub.start()
-    assert any(m == "AddService" and args[3] == "fedora-laptop" for _, m, args in calls)
+    assert any(
+        m == "AddService" and args[1] == AVAHI_PROTO_INET and args[3] == "fedora-laptop"
+        for _, m, args in calls
+    )
     assert any(m == "Commit" for _, m, _ in calls)
 
     # Trigger collision -> Reset + GetAlternativeServiceName + AddService + Commit
     assert bus.signal_cb is not None
     bus.signal_cb(bus, "org.freedesktop.Avahi", "/Client1/EntryGroup1", "org.freedesktop.Avahi.EntryGroup", "StateChanged", FakeStateVariant())
     assert any(m == "Reset" for _, m, _ in calls)
-    assert any(m == "AddService" and args[3] == "fedora-laptop #2" for _, m, args in calls)
+    assert any(
+        m == "AddService" and args[1] == AVAHI_PROTO_INET and args[3] == "fedora-laptop #2"
+        for _, m, args in calls
+    )
 
     pub.stop()
     assert any(m == "Free" for _, m, _ in calls)
@@ -829,3 +835,115 @@ def test_avahi_publisher_start_cleans_up_on_register_failure():
     assert calls.count("Commit") == 1
     pub.stop()
     assert bus.unsubscribed == [10, 11]
+
+
+async def test_server_on_pairing_complete_fires_after_qr_and_manual_pairing(tmp_path: Path):
+    desktop_id = load_or_create_identity(tmp_path / "desktop")
+    phone_qr = load_or_create_identity(tmp_path / "phone_qr")
+    phone_manual = load_or_create_identity(tmp_path / "phone_manual")
+    trust = TrustStore(tmp_path / "trusted.json")
+    pairing = PairingSession()
+
+    pairing_complete_snapshots: list[int] = []
+
+    async def on_message(msg: dict) -> None:
+        pass
+
+    async def on_conn_change(connected: bool, device_id: str | None) -> None:
+        pass
+
+    async def on_manual_confirm(device_id: str, device_name: str, code: str) -> bool:
+        return True
+
+    async def on_pairing_complete() -> None:
+        pairing_complete_snapshots.append(len(trust.list_devices()))
+
+    server = ControlServer(
+        identity=desktop_id,
+        trust_store=trust,
+        pairing=pairing,
+        on_message=on_message,
+        on_connection_change=on_conn_change,
+        on_manual_confirm_request=on_manual_confirm,
+        on_pairing_complete=on_pairing_complete,
+        pair_fail_backoff=0.01,
+    )
+    port = await server.start(host="127.0.0.1", port=0)
+    try:
+        certless_ctx = _make_client_ssl_ctx(desktop_id, None)
+
+        # 1. Failed QR attempt must NOT trigger on_pairing_complete
+        bundle = pairing.start(desktop_id, port=port, host="fedora-test", ips=["127.0.0.1"])
+        reader, writer = await asyncio.open_connection("127.0.0.1", port, ssl=certless_ctx)
+        try:
+            await _send_frame(
+                writer,
+                _envelope(
+                    "pair_request",
+                    {
+                        "mode": "qr",
+                        "credential": "wrong-token",
+                        "device_id": phone_qr.sha256_hex,
+                        "device_name": "Xiaomi QR",
+                        "client_cert_pem": phone_qr.cert_pem.decode("utf-8"),
+                    },
+                ),
+            )
+            result = await asyncio.wait_for(read_frame(reader), timeout=1.0)
+            assert result["payload"]["accepted"] is False
+        finally:
+            writer.close()
+            await writer.wait_closed()
+        assert pairing_complete_snapshots == []
+
+        # 2. Successful QR pairing triggers on_pairing_complete AFTER trust_store.pin()
+        token = json.loads(bundle.qr_json)["token"]
+        reader, writer = await asyncio.open_connection("127.0.0.1", port, ssl=certless_ctx)
+        try:
+            await _send_frame(
+                writer,
+                _envelope(
+                    "pair_request",
+                    {
+                        "mode": "qr",
+                        "credential": token,
+                        "device_id": phone_qr.sha256_hex,
+                        "device_name": "Xiaomi QR",
+                        "client_cert_pem": phone_qr.cert_pem.decode("utf-8"),
+                    },
+                ),
+            )
+            result = await asyncio.wait_for(read_frame(reader), timeout=1.0)
+            assert result["payload"]["accepted"] is True
+        finally:
+            writer.close()
+            await writer.wait_closed()
+        assert pairing_complete_snapshots == [1]
+
+        # 3. Successful manual pairing triggers on_pairing_complete AFTER trust_store.pin()
+        bundle2 = pairing.start(desktop_id, port=port, host="fedora-test", ips=["127.0.0.1"])
+        reader, writer = await asyncio.open_connection("127.0.0.1", port, ssl=certless_ctx)
+        try:
+            await _send_frame(
+                writer,
+                _envelope(
+                    "pair_request",
+                    {
+                        "mode": "manual",
+                        "credential": bundle2.manual_code,
+                        "device_id": phone_manual.sha256_hex,
+                        "device_name": "Xiaomi Manual",
+                        "client_cert_pem": phone_manual.cert_pem.decode("utf-8"),
+                    },
+                ),
+            )
+            confirm_msg = await asyncio.wait_for(read_frame(reader), timeout=1.0)
+            assert confirm_msg["type"] == "pair_confirm"
+            result = await asyncio.wait_for(read_frame(reader), timeout=1.0)
+            assert result["payload"]["accepted"] is True
+        finally:
+            writer.close()
+            await writer.wait_closed()
+        assert pairing_complete_snapshots == [1, 2]
+    finally:
+        await server.stop()

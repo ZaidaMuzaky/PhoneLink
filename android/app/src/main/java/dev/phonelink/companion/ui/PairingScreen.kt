@@ -40,6 +40,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -63,7 +64,9 @@ import com.google.zxing.common.HybridBinarizer
 import dev.phonelink.companion.net.ControlClient
 import dev.phonelink.companion.security.PairingPayload
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -71,6 +74,11 @@ private enum class PairingMode {
     QR,
     MANUAL,
 }
+
+private data class PendingSasPrompt(
+    val code: String,
+    val deferred: CompletableDeferred<Boolean>,
+)
 
 @Composable
 fun PairingScreen(
@@ -110,24 +118,20 @@ fun PairingScreen(
     var codeInput by rememberSaveable { mutableStateOf("") }
 
     // Both-side SAS verification dialog state
-    var pendingSasCode by remember { mutableStateOf<String?>(null) }
-    var sasDeferred by remember { mutableStateOf<CompletableDeferred<Boolean>?>(null) }
+    var pendingSas by remember { mutableStateOf<PendingSasPrompt?>(null) }
 
     DisposableEffect(Unit) {
         onDispose {
-            sasDeferred?.complete(false)
-            sasDeferred = null
+            pendingSas?.deferred?.complete(false)
+            pendingSas = null
         }
     }
 
-    if (pendingSasCode != null) {
-        val codeToConfirm = pendingSasCode!!
+    pendingSas?.let { prompt ->
         AlertDialog(
             onDismissRequest = {
-                val deferred = sasDeferred
-                pendingSasCode = null
-                sasDeferred = null
-                deferred?.complete(false)
+                pendingSas = null
+                prompt.deferred.complete(false)
             },
             title = { Text("Confirm Verification Code") },
             text = {
@@ -141,7 +145,7 @@ fun PairingScreen(
                         style = MaterialTheme.typography.bodyMedium,
                     )
                     Text(
-                        text = codeToConfirm,
+                        text = prompt.code,
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.Bold,
                         fontSize = 32.sp,
@@ -153,11 +157,9 @@ fun PairingScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        val deferred = sasDeferred
-                        pendingSasCode = null
-                        sasDeferred = null
+                        pendingSas = null
                         statusMessage = "Waiting for desktop confirmation…"
-                        deferred?.complete(true)
+                        prompt.deferred.complete(true)
                     },
                 ) {
                     Text("Codes Match")
@@ -166,10 +168,8 @@ fun PairingScreen(
             dismissButton = {
                 OutlinedButton(
                     onClick = {
-                        val deferred = sasDeferred
-                        pendingSasCode = null
-                        sasDeferred = null
-                        deferred?.complete(false)
+                        pendingSas = null
+                        prompt.deferred.complete(false)
                     },
                 ) {
                     Text("Cancel")
@@ -425,14 +425,15 @@ fun PairingScreen(
                                 code = code,
                                 onVerificationCode = { sasCode ->
                                     val deferred = CompletableDeferred<Boolean>()
-                                    sasDeferred = deferred
-                                    pendingSasCode = sasCode
+                                    withContext(Dispatchers.Main.immediate) {
+                                        pendingSas = PendingSasPrompt(code = sasCode, deferred = deferred)
+                                    }
                                     deferred.await()
                                 },
                             )
                             isPairing = false
-                            pendingSasCode = null
-                            sasDeferred = null
+                            pendingSas?.deferred?.complete(false)
+                            pendingSas = null
                             if (result.isSuccess) {
                                 statusMessage = "Paired successfully!"
                                 onPaired()
@@ -462,10 +463,11 @@ private fun CameraQrPreview(
     @Suppress("DEPRECATION")
     val lifecycleOwner = LocalLifecycleOwner.current
     val mainExecutor = remember(context) { ContextCompat.getMainExecutor(context) }
-    val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
     val previewView = remember(context) { PreviewView(context) }
+    val currentOnQrDecoded by rememberUpdatedState(onQrTextDecoded)
 
     DisposableEffect(lifecycleOwner, previewView) {
+        val analysisExecutor = Executors.newSingleThreadExecutor()
         val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
         cameraProviderFuture.addListener(
             {
@@ -481,7 +483,7 @@ private fun CameraQrPreview(
                             setAnalyzer(
                                 analysisExecutor,
                                 QrCodeImageAnalyzer { decoded ->
-                                    mainExecutor.execute { onQrTextDecoded(decoded) }
+                                    mainExecutor.execute { currentOnQrDecoded(decoded) }
                                 },
                             )
                         }
