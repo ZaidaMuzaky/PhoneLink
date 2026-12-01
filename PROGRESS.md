@@ -13,7 +13,7 @@
   - Tests verified: `cd desktop && python3 -m pytest tests/test_vectors.py -v` → `2 passed`.
 - [x] **Task 2: Fedora TLS Identity, Certificate Pinning & Pairing State Machine**
   - Created `desktop/phonelink/__init__.py`, `desktop/phonelink/security/__init__.py`, `desktop/phonelink/security/identity.py`, `desktop/phonelink/security/pairing.py`, `desktop/tests/test_identity.py`, and `desktop/tests/test_pairing.py`.
-  - Tests verified: `cd desktop && python3 -m pytest tests/test_identity.py tests/test_pairing.py -v` → `9 passed`; `cd desktop && python3 -m pytest -v` → `11 passed`.
+  - Tests verified: `cd desktop && python3 -m pytest tests/test_identity.py tests/test_pairing.py -v` → `11 passed`; `cd desktop && python3 -m pytest -v` → `13 passed`.
 - [ ] **Task 3: Fedora Framed TLS 1.3 Server, Heartbeat, Avahi `Gio.DBus` & `PrepareForSleep`**
 - [ ] **Task 4: Fedora Minimal GTK4 Pairing UI & GNOME D-Bus Packaging**
 - [ ] **Task 5: Android Project Skeleton, Shared-Vector Codec, KeyStore mTLS Client & Discovery**

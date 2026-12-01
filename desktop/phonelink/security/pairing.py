@@ -224,7 +224,10 @@ class PairingSession:
         if self.state != PairingState.ACTIVE or expected is None:
             return False, "invalid_state", None
 
-        secret_ok = isinstance(presented, str) and hmac.compare_digest(presented, expected)
+        secret_ok = isinstance(presented, str) and hmac.compare_digest(
+            presented.encode("utf-8"),
+            expected.encode("utf-8"),
+        )
         try:
             client_fp = cert_pem_to_sha256_hex(client_cert_pem)
         except (ValueError, TypeError):
@@ -301,12 +304,12 @@ class PairingSession:
             return False
         if conn_id != self._pending_conn_id or self._pending_client_cert_pem is None:
             return False
-        if not device_id:
+        if not device_id or self._pending_client_fp is None or device_id.lower() != self._pending_client_fp:
             return False
         if self._pending_mode == "manual" and not desktop_confirmed:
             return False
 
-        trust_store.pin(device_id, name, self._pending_client_cert_pem)
+        trust_store.pin(self._pending_client_fp, name, self._pending_client_cert_pem)
         self.state = PairingState.COMPLETED
         self._clear_secrets_and_pending()
         return True

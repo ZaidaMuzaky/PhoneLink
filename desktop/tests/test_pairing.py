@@ -155,3 +155,44 @@ def test_pending_confirm_expires_before_complete(tmp_path: Path):
     assert not session.complete_pairing(store, "conn1", client.sha256_hex, "Xiaomi 12", desktop_confirmed=True, now=1180.0)
     assert session.state == PairingState.EXPIRED
     assert not store.is_trusted(client.sha256_hex)
+
+
+def test_non_ascii_credential_returns_false_and_increments_attempts(tmp_path: Path):
+    desktop = load_or_create_identity(tmp_path / "d")
+    client = load_or_create_identity(tmp_path / "c")
+    session = PairingSession()
+    session.start(desktop, 54870, "fedora", ["192.168.1.42"], max_attempts=5, now=1000.0)
+
+    ok_qr, reason_qr = session.begin_qr_pairing("conn1", "tökén-🔥", client.cert_pem, now=1001.0)
+    assert not ok_qr
+    assert reason_qr == "invalid_token"
+    assert session.attempts == 1
+
+    ok_manual, sas = session.begin_manual_pairing("conn2", "١٢٣٤٥٦", client.cert_pem, now=1002.0)
+    assert not ok_manual
+    assert sas is None
+    assert session.attempts == 2
+
+
+def test_complete_pairing_rejects_mismatched_device_id_without_pinning(tmp_path: Path):
+    desktop = load_or_create_identity(tmp_path / "d")
+    c1 = load_or_create_identity(tmp_path / "c1")
+    c2 = load_or_create_identity(tmp_path / "c2")
+    store = TrustStore(tmp_path / "trusted.json")
+    session = PairingSession()
+    bundle = session.start(desktop, 54870, "fedora", ["192.168.1.42"], now=1000.0)
+
+    ok, _ = session.begin_manual_pairing("conn1", bundle.manual_code, c1.cert_pem, now=1001.0)
+    assert ok
+
+    # Mismatched device_id must fail without pinning or consuming the session
+    assert not session.complete_pairing(store, "conn1", c2.sha256_hex, "Spoofed", desktop_confirmed=True, now=1002.0)
+    assert not store.is_trusted(c1.sha256_hex)
+    assert not store.is_trusted(c2.sha256_hex)
+    assert store.list_devices() == []
+    assert session.state == PairingState.PENDING_CONFIRM
+
+    # Uppercase matching fingerprint succeeds and pins canonical lowercase device_id
+    assert session.complete_pairing(store, "conn1", c1.sha256_hex.upper(), "Xiaomi 12", desktop_confirmed=True, now=1003.0)
+    assert store.is_trusted(c1.sha256_hex)
+    assert store.list_devices()[0]["device_id"] == c1.sha256_hex
