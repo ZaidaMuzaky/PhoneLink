@@ -1,0 +1,465 @@
+"""Tests for Desktop Plan 2 UI helpers and GTK4 / Libadwaita widgets."""
+
+from __future__ import annotations
+
+import base64
+import time
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+
+from gi.repository import Adw, Gdk, GLib, Gtk
+import pytest
+
+from phonelink.state.models import (
+    AppFilterEntry,
+    DeviceStatus,
+    LockState,
+    MediaMetadata,
+    NotificationFilterState,
+    NotificationItem,
+)
+
+# Valid 1x1 transparent PNG (67 bytes).
+VALID_1X1_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+)
+
+
+def _gtk_available() -> bool:
+    return bool(Gtk.init_check() and Gdk.Display.get_default() is not None)
+
+
+def _drain_events(limit: int = 50) -> None:
+    ctx = GLib.MainContext.default()
+    count = 0
+    while ctx.pending() and count < limit:
+        ctx.iteration(False)
+        count += 1
+
+
+# ---------------------------------------------------------------------------
+# Pure helper tests (always run, no display required)
+# ---------------------------------------------------------------------------
+
+
+def test_battery_icon_name():
+    from phonelink.ui.helpers import battery_icon_name
+
+    assert battery_icon_name(-1, False) == "battery-missing-symbolic"
+    assert battery_icon_name(0, False) == "battery-level-0-symbolic"
+    assert battery_icon_name(55, False) == "battery-level-50-symbolic"
+    assert battery_icon_name(100, False) == "battery-level-100-symbolic"
+    assert battery_icon_name(42, True) == "battery-level-40-charging-symbolic"
+    assert battery_icon_name(100, True) == "battery-level-100-charged-symbolic"
+
+
+def test_wifi_icon_name():
+    from phonelink.ui.helpers import wifi_icon_name
+
+    assert wifi_icon_name(False, 4) == "network-wireless-offline-symbolic"
+    assert wifi_icon_name(True, 0) == "network-wireless-signal-none-symbolic"
+    assert wifi_icon_name(True, 1) == "network-wireless-signal-weak-symbolic"
+    assert wifi_icon_name(True, 2) == "network-wireless-signal-ok-symbolic"
+    assert wifi_icon_name(True, 3) == "network-wireless-signal-good-symbolic"
+    assert wifi_icon_name(True, 4) == "network-wireless-signal-excellent-symbolic"
+
+
+def test_ringer_helpers():
+    from phonelink.ui.helpers import next_ringer_mode, ringer_icon_name, ringer_label
+
+    assert ringer_label("normal") == "Ring"
+    assert ringer_label("vibrate") == "Vibrate"
+    assert ringer_label("silent") == "Silent"
+    assert ringer_label("unknown") == "Ring"
+
+    assert next_ringer_mode("normal") == "vibrate"
+    assert next_ringer_mode("vibrate") == "silent"
+    assert next_ringer_mode("silent") == "normal"
+    assert next_ringer_mode("weird") == "normal"
+
+    assert len({ringer_icon_name("normal"), ringer_icon_name("vibrate"), ringer_icon_name("silent")}) == 3
+
+
+def test_format_timestamp_ms():
+    from phonelink.ui.helpers import format_timestamp_ms
+
+    now_ms = 1_733_068_800_000
+    assert format_timestamp_ms(now_ms - 5_000, now_ms=now_ms) == "Just now"
+    assert format_timestamp_ms(now_ms + 5_000, now_ms=now_ms) == "Just now"
+    assert format_timestamp_ms(now_ms - 5 * 60_000, now_ms=now_ms) == "5m ago"
+    assert format_timestamp_ms(now_ms - 3 * 3_600_000, now_ms=now_ms) == "3h ago"
+    assert format_timestamp_ms(now_ms - 2 * 86_400_000, now_ms=now_ms) == "2d ago"
+    # Default now_ms works without raising
+    assert isinstance(format_timestamp_ms(int(time.time() * 1000)), str)
+
+
+def test_png_bytes_to_texture_validates_magic_size_and_corrupt_bytes():
+    from phonelink.ui.helpers import png_bytes_to_texture
+
+    assert png_bytes_to_texture(None) is None
+    assert png_bytes_to_texture(b"") is None
+    assert png_bytes_to_texture(b"not a png at all") is None
+    # Valid PNG magic but corrupt body
+    assert png_bytes_to_texture(b"\x89PNG\r\n\x1a\nbad-ihdr") is None
+    # Exceeds 32_768 byte cap
+    oversized = b"\x89PNG\r\n\x1a\n" + (b"\x00" * 32_769)
+    assert png_bytes_to_texture(oversized) is None
+
+    tex = png_bytes_to_texture(VALID_1X1_PNG)
+    assert tex is not None
+    assert tex.get_width() == 1
+    assert tex.get_height() == 1
+
+
+# ---------------------------------------------------------------------------
+# GTK4 / Libadwaita widget tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not _gtk_available(), reason="GTK4 display unavailable")
+def test_make_app_image_uses_texture_or_fallback():
+    from phonelink.ui.helpers import make_app_image
+
+    img_valid = make_app_image(VALID_1X1_PNG, pixel_size=24)
+    assert isinstance(img_valid, Gtk.Image)
+    assert img_valid.get_pixel_size() == 24
+    assert img_valid.get_paintable() is not None
+
+    img_fallback = make_app_image(b"bad", pixel_size=32, fallback_icon="phone-symbolic")
+    assert isinstance(img_fallback, Gtk.Image)
+    assert img_fallback.get_pixel_size() == 32
+    assert img_fallback.get_icon_name() == "phone-symbolic"
+
+
+@pytest.mark.skipif(not _gtk_available(), reason="GTK4 display unavailable")
+def test_now_playing_bar_reveal_controls_and_actions():
+    from phonelink.ui.now_playing import NowPlayingBar
+
+    actions: list[tuple[str, str]] = []
+    bar = NowPlayingBar(on_action=lambda act, pkg: actions.append((act, pkg)))
+    assert bar.get_reveal_child() is False
+
+    playing = MediaMetadata(
+        active=True,
+        package_name="com.spotify.music",
+        app_name="Spotify",
+        title="夜に駆ける",
+        artist="YOASOBI",
+        album="THE BOOK",
+        playback_state="playing",
+        can_play_pause=True,
+        can_next=True,
+        can_previous=False,
+    )
+    bar.update_media(playing)
+    assert bar.get_reveal_child() is True
+    assert "夜に駆ける" in bar.title_label.get_label()
+    assert "YOASOBI" in bar.subtitle_label.get_label()
+    assert "Spotify" in bar.subtitle_label.get_label()
+    assert bar.play_pause_button.get_icon_name() == "media-playback-pause-symbolic"
+    assert bar.play_pause_button.get_sensitive() is True
+    assert bar.next_button.get_sensitive() is True
+    assert bar.prev_button.get_sensitive() is False
+
+    bar.play_pause_button.emit("clicked")
+    bar.next_button.emit("clicked")
+    assert actions == [
+        ("play_pause", "com.spotify.music"),
+        ("next", "com.spotify.music"),
+    ]
+
+    paused = MediaMetadata(
+        active=True,
+        package_name="com.spotify.music",
+        app_name="Spotify",
+        title="Song",
+        artist="Artist",
+        album="",
+        playback_state="paused",
+        can_play_pause=True,
+        can_next=False,
+        can_previous=True,
+    )
+    bar.update_media(paused)
+    assert bar.play_pause_button.get_icon_name() == "media-playback-start-symbolic"
+    assert bar.prev_button.get_sensitive() is True
+    assert bar.next_button.get_sensitive() is False
+
+    bar.update_media(MediaMetadata.inactive())
+    assert bar.get_reveal_child() is False
+
+
+@pytest.mark.skipif(not _gtk_available(), reason="GTK4 display unavailable")
+def test_notification_list_preserves_drafts_focuses_and_submits_reply():
+    from phonelink.ui.notification_list import NotificationList
+
+    dismissed: list[str] = []
+    replies: list[tuple[str, str]] = []
+    cleared: list[bool] = []
+    filter_opened: list[bool] = []
+
+    nlist = NotificationList(
+        on_dismiss=dismissed.append,
+        on_reply=lambda k, t: replies.append((k, t)),
+        on_clear_all=lambda: cleared.append(True),
+        on_open_filter=lambda: filter_opened.append(True),
+    )
+
+    item1 = NotificationItem(
+        key="k1",
+        package_name="com.whatsapp",
+        app_name="WhatsApp",
+        title="Alice",
+        body="Dinner at 7?",
+        post_time=int(time.time() * 1000) - 60_000,
+        clearable=True,
+        ongoing=False,
+        can_reply=True,
+        reply_label="Reply",
+    )
+    item2 = NotificationItem(
+        key="k2",
+        package_name="com.android.email",
+        app_name="Mail",
+        title="Subject",
+        body="Hello",
+        post_time=int(time.time() * 1000),
+        clearable=True,
+        ongoing=False,
+        can_reply=False,
+        reply_label="",
+    )
+
+    nlist.set_notifications([item1, item2], lambda _pkg: VALID_1X1_PNG, connected=True)
+    assert nlist.focus_reply("k1") is True
+    assert nlist.focus_reply("k2") is False
+    assert nlist.focus_reply("missing") is False
+
+    # Type an in-progress draft and refresh list: draft for k1 must survive.
+    nlist._reply_entries["k1"].set_text("On my way")
+    nlist.set_notifications([item1], lambda _pkg: VALID_1X1_PNG, connected=True)
+    assert nlist._reply_entries["k1"].get_text() == "On my way"
+
+    # Submit reply via activate signal -> trims, emits callback, clears entry.
+    nlist._reply_entries["k1"].set_text("  See you soon! 🍜  ")
+    nlist._reply_entries["k1"].emit("activate")
+    assert replies == [("k1", "See you soon! 🍜")]
+    assert nlist._reply_entries["k1"].get_text() == ""
+
+    # Blank reply is ignored.
+    nlist._reply_entries["k1"].set_text("   ")
+    nlist._reply_entries["k1"].emit("activate")
+    assert len(replies) == 1
+
+    # Header buttons trigger callbacks.
+    nlist._filter_button.emit("clicked")
+    nlist._clear_all_button.emit("clicked")
+    assert filter_opened == [True]
+    assert cleared == [True]
+
+    # Disconnected state disables reply entry and clear-all button.
+    nlist.set_notifications([item1], lambda _pkg: None, connected=False)
+    assert nlist._reply_entries["k1"].get_sensitive() is False
+    assert nlist._clear_all_button.get_sensitive() is False
+
+
+@pytest.mark.skipif(not _gtk_available(), reason="GTK4 display unavailable")
+def test_filter_dialog_updating_guard_search_and_overrides():
+    from phonelink.ui.filter_dialog import NotificationFilterDialog
+
+    updates: list[tuple[bool, dict[str, bool]]] = []
+    initial = NotificationFilterState(
+        default_allow=True,
+        apps=(
+            AppFilterEntry("com.whatsapp", "WhatsApp", True, ""),
+            AppFilterEntry("com.instagram.android", "Instagram", False, ""),
+        ),
+        overrides={"com.instagram.android": False},
+    )
+
+    dlg = NotificationFilterDialog(
+        filter_state=initial,
+        icon_lookup=lambda _pkg: VALID_1X1_PNG,
+        on_update=lambda default_allow, overrides: updates.append((default_allow, overrides)),
+    )
+    assert updates == []
+
+    # Programmatic update_filter_state must NEVER fire on_update.
+    updated_state = NotificationFilterState(
+        default_allow=False,
+        apps=(
+            AppFilterEntry("com.whatsapp", "WhatsApp", True, ""),
+            AppFilterEntry("com.instagram.android", "Instagram", False, ""),
+            AppFilterEntry("org.signal.messenger", "Signal", False, ""),
+        ),
+        overrides={"com.whatsapp": True},
+    )
+    dlg.update_filter_state(updated_state, lambda _pkg: None)
+    _drain_events()
+    assert updates == []
+
+    # Search filtering hides non-matching apps.
+    dlg._search_entry.set_text("signal")
+    _drain_events()
+    assert dlg._app_rows["org.signal.messenger"].get_visible() is True
+    assert dlg._app_rows["com.whatsapp"].get_visible() is False
+    assert dlg._app_rows["com.instagram.android"].get_visible() is False
+
+    dlg._search_entry.set_text("")
+    _drain_events()
+    assert dlg._app_rows["com.whatsapp"].get_visible() is True
+
+    # User toggle emits minimal sorted overrides where allowed != default_allow.
+    dlg._app_rows["com.instagram.android"].set_active(True)
+    _drain_events()
+    assert len(updates) == 1
+    default_allow, overrides = updates[0]
+    assert default_allow is False
+    assert overrides == {
+        "com.instagram.android": True,
+        "com.whatsapp": True,
+    }
+
+
+@pytest.mark.skipif(not _gtk_available(), reason="GTK4 display unavailable")
+def test_main_window_controls_echo_guard_and_state_views():
+    from phonelink.ui.main_window import MainWindow
+
+    app = Adw.Application(application_id="dev.phonelink.TestUi")
+    toggles: list[tuple[str, str]] = []
+    media_actions: list[tuple[str, str]] = []
+    dismisses: list[str] = []
+    replies: list[tuple[str, str]] = []
+    cleared: list[bool] = []
+    filters: list[bool] = []
+    pairings: list[bool] = []
+
+    win = MainWindow(
+        application=app,
+        on_quick_toggle=lambda t, v: toggles.append((t, v)),
+        on_media_action=lambda a, p: media_actions.append((a, p)),
+        on_dismiss_notification=dismisses.append,
+        on_reply_notification=lambda k, t: replies.append((k, t)),
+        on_clear_all_notifications=lambda: cleared.append(True),
+        on_open_filter=lambda: filters.append(True),
+        on_open_pairing=lambda: pairings.append(True),
+    )
+
+    assert win.get_hide_on_close() is True
+    assert win.get_title() == "PhoneLink"
+
+    # Programmatic device_status update must NEVER emit on_quick_toggle.
+    win.set_connection_status(True, "Xiaomi 12")
+    win.set_device_status(
+        DeviceStatus(
+            battery_pct=85,
+            charging=True,
+            wifi_connected=True,
+            wifi_ssid="Home · 5GHz",
+            wifi_signal=3,
+            dnd_enabled=True,
+            ringer_mode="normal",
+            dnd_access=True,
+        )
+    )
+    _drain_events()
+    assert toggles == []
+    assert win._dnd_button.get_active() is True
+
+    # User clicking DND toggle DOES emit on_quick_toggle.
+    win._dnd_button.set_active(False)
+    _drain_events()
+    assert toggles == [("dnd", "off")]
+
+    # User clicking Ringer button cycles normal -> vibrate.
+    win._ringer_button.emit("clicked")
+    _drain_events()
+    assert toggles == [("dnd", "off"), ("ringer", "vibrate")]
+
+    # Lock state updates Screen status page.
+    win.set_lock_state(LockState(locked=True, screen_on=False))
+    assert win._screen_status_page.get_title() == "Unlock Xiaomi 12 to view screen"
+
+    win.set_lock_state(LockState(locked=False, screen_on=True))
+    assert "Xiaomi 12" in win._screen_status_page.get_title()
+    assert "Unlock" not in win._screen_status_page.get_title()
+
+    # Error banner show & dismiss.
+    win.show_banner_error("Grant Do Not Disturb access on your phone.")
+    assert win._error_banner.get_revealed() is True
+    win.clear_banner_error()
+    assert win._error_banner.get_revealed() is False
+
+    # Toast, media, notifications, reply focus, and filter dialog update.
+    win.show_toast("Reply sent")
+    win.set_media_metadata(
+        MediaMetadata(
+            active=True,
+            package_name="com.spotify.music",
+            app_name="Spotify",
+            title="Track",
+            artist="Artist",
+            album="",
+            playback_state="playing",
+            can_play_pause=True,
+            can_next=True,
+            can_previous=True,
+        )
+    )
+    assert win._now_playing.get_reveal_child() is True
+
+    win.set_notifications(
+        [
+            NotificationItem(
+                key="notif-1",
+                package_name="com.whatsapp",
+                app_name="WhatsApp",
+                title="Alice",
+                body="Ping",
+                post_time=int(time.time() * 1000),
+                clearable=True,
+                ongoing=False,
+                can_reply=True,
+                reply_label="Reply",
+            )
+        ],
+        lambda _pkg: VALID_1X1_PNG,
+        connected=True,
+    )
+    assert win.focus_notification_reply("notif-1") is True
+    assert win.focus_notification_reply("missing") is False
+
+    filter_updates: list[tuple[bool, dict[str, bool]]] = []
+    fstate = NotificationFilterState(
+        default_allow=True,
+        apps=(AppFilterEntry("com.whatsapp", "WhatsApp", True, ""),),
+        overrides={},
+    )
+    dlg = win.present_filter_dialog(
+        fstate,
+        lambda _pkg: VALID_1X1_PNG,
+        lambda d, o: filter_updates.append((d, o)),
+    )
+    assert dlg is win._filter_dialog
+    win.update_filter_dialog_if_open(
+        NotificationFilterState(
+            default_allow=False,
+            apps=(AppFilterEntry("com.whatsapp", "WhatsApp", True, ""),),
+            overrides={"com.whatsapp": True},
+        ),
+        lambda _pkg: None,
+    )
+    _drain_events()
+    assert filter_updates == []
+
+    # Disconnected with paired devices vs unpaired updates screen tab.
+    win.set_connection_status(False, "Xiaomi 12", has_paired_devices=True)
+    assert win._screen_status_page.get_title() == "Phone Disconnected"
+
+    win.set_connection_status(False, None, has_paired_devices=False)
+    assert "No Phone Paired" in win._screen_status_page.get_title()
+
+    win.destroy()

@@ -1,0 +1,469 @@
+"""Main GTK4 / Libadwaita window for PhoneLink desktop."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+
+from gi.repository import Adw, Gio, Gtk, Pango
+
+from phonelink.state.models import (
+    DeviceStatus,
+    LockState,
+    MediaMetadata,
+    NotificationFilterState,
+    NotificationItem,
+)
+from phonelink.ui.filter_dialog import NotificationFilterDialog
+from phonelink.ui.helpers import (
+    battery_icon_name,
+    next_ringer_mode,
+    ringer_icon_name,
+    ringer_label,
+    wifi_icon_name,
+)
+from phonelink.ui.notification_list import NotificationList
+from phonelink.ui.now_playing import NowPlayingBar
+
+
+class MainWindow(Adw.ApplicationWindow):
+    """Primary PhoneLink window with status header, notification sidebar, and screen/device tabs."""
+
+    def __init__(
+        self,
+        *,
+        application: Adw.Application,
+        on_quick_toggle: Callable[[str, str], None],
+        on_media_action: Callable[[str, str], None],
+        on_dismiss_notification: Callable[[str], None],
+        on_reply_notification: Callable[[str, str], None],
+        on_clear_all_notifications: Callable[[], None],
+        on_open_filter: Callable[[], None],
+        on_open_pairing: Callable[[], None],
+    ) -> None:
+        super().__init__(application=application)
+        self._on_quick_toggle = on_quick_toggle
+        self._on_open_pairing = on_open_pairing
+
+        self._updating = False
+        self._connected = False
+        self._has_paired_devices = False
+        self._device_label: str | None = None
+        self._device_status: DeviceStatus | None = None
+        self._lock_state: LockState | None = None
+        self._ringer_mode = "normal"
+        self._filter_dialog: NotificationFilterDialog | None = None
+
+        self.set_title("PhoneLink")
+        self.set_default_size(980, 680)
+        self.set_hide_on_close(True)
+
+        self._toast_overlay = Adw.ToastOverlay()
+        self.set_content(self._toast_overlay)
+
+        toolbar_view = Adw.ToolbarView()
+        self._toast_overlay.set_child(toolbar_view)
+
+        # Build content & view stack first so ViewSwitcher can bind to it.
+        self._view_stack = Adw.ViewStack()
+
+        header = self._build_header_bar()
+        toolbar_view.add_top_bar(header)
+
+        root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+
+        self._error_banner = Adw.Banner(title="", button_label="Dismiss")
+        self._error_banner.set_revealed(False)
+        self._error_banner.connect("button-clicked", lambda _b: self.clear_banner_error())
+        root_box.append(self._error_banner)
+
+        self._split_view = Adw.OverlaySplitView()
+        self._split_view.set_vexpand(True)
+        self._split_view.set_min_sidebar_width(300)
+        self._split_view.set_max_sidebar_width(420)
+        self._split_view.set_sidebar_width_fraction(0.36)
+
+        sidebar_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self._now_playing = NowPlayingBar(on_action=on_media_action)
+        sidebar_box.append(self._now_playing)
+        sidebar_box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+        self._notification_list = NotificationList(
+            on_dismiss=on_dismiss_notification,
+            on_reply=on_reply_notification,
+            on_clear_all=on_clear_all_notifications,
+            on_open_filter=on_open_filter,
+        )
+        sidebar_box.append(self._notification_list)
+        self._split_view.set_sidebar(sidebar_box)
+
+        # Screen tab
+        self._screen_status_page = Adw.StatusPage()
+        self._screen_pair_button = Gtk.Button(label="Pair Device")
+        self._screen_pair_button.add_css_class("pill")
+        self._screen_pair_button.add_css_class("suggested-action")
+        self._screen_pair_button.set_halign(Gtk.Align.CENTER)
+        self._screen_pair_button.connect("clicked", lambda _b: self._on_open_pairing())
+        self._screen_status_page.set_child(self._screen_pair_button)
+
+        screen_page = self._view_stack.add_titled(self._screen_status_page, "screen", "Screen")
+        screen_page.set_icon_name("phone-symbolic")
+
+        # Device tab
+        device_scrolled = Gtk.ScrolledWindow()
+        device_scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        device_prefs = self._build_device_preferences_page()
+        device_scrolled.set_child(device_prefs)
+
+        device_page = self._view_stack.add_titled(device_scrolled, "device", "Device")
+        device_page.set_icon_name("smartphone-symbolic")
+
+        self._split_view.set_content(self._view_stack)
+        root_box.append(self._split_view)
+        toolbar_view.set_content(root_box)
+
+        self.set_connection_status(False, None, has_paired_devices=False)
+        self.set_device_status(None)
+        self.set_lock_state(None)
+
+    def _build_header_bar(self) -> Adw.HeaderBar:
+        header = Adw.HeaderBar()
+
+        # Left status cluster: device badge, battery, Wi-Fi
+        status_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+
+        badge_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        badge_box.add_css_class("card")
+        badge_inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        badge_inner.set_margin_top(4)
+        badge_inner.set_margin_bottom(4)
+        badge_inner.set_margin_start(8)
+        badge_inner.set_margin_end(8)
+
+        self._conn_icon = Gtk.Image.new_from_icon_name("network-offline-symbolic")
+        self._conn_icon.set_pixel_size(16)
+        badge_inner.append(self._conn_icon)
+
+        self._device_badge_label = Gtk.Label(label="Not Paired")
+        self._device_badge_label.add_css_class("caption-heading")
+        self._device_badge_label.set_ellipsize(Pango.EllipsizeMode.END)
+        self._device_badge_label.set_max_width_chars(18)
+        badge_inner.append(self._device_badge_label)
+
+        badge_box.append(badge_inner)
+        status_box.append(badge_box)
+
+        battery_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        self._battery_icon = Gtk.Image.new_from_icon_name("battery-missing-symbolic")
+        self._battery_icon.set_pixel_size(16)
+        battery_box.append(self._battery_icon)
+
+        self._battery_label = Gtk.Label(label="--")
+        self._battery_label.add_css_class("caption")
+        self._battery_label.add_css_class("numeric")
+        battery_box.append(self._battery_label)
+        status_box.append(battery_box)
+
+        self._wifi_icon = Gtk.Image.new_from_icon_name("network-wireless-offline-symbolic")
+        self._wifi_icon.set_pixel_size(16)
+        self._wifi_icon.set_tooltip_text("Wi-Fi status unavailable")
+        status_box.append(self._wifi_icon)
+
+        header.pack_start(status_box)
+
+        # Center view switcher
+        switcher = Adw.ViewSwitcher()
+        switcher.set_stack(self._view_stack)
+        switcher.set_policy(Adw.ViewSwitcherPolicy.WIDE)
+        header.set_title_widget(switcher)
+
+        # Right quick toggles & main menu
+        self._dnd_button = Gtk.ToggleButton()
+        self._dnd_button.set_icon_name("notifications-disabled-symbolic")
+        self._dnd_button.set_tooltip_text("Toggle Do Not Disturb")
+        self._dnd_button.connect("toggled", self._on_dnd_toggled)
+        header.pack_end(self._dnd_button)
+
+        self._ringer_button = Gtk.Button()
+        self._ringer_button.set_tooltip_text("Cycle Ringer Mode (Ring / Vibrate / Silent)")
+        ringer_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        self._ringer_icon = Gtk.Image.new_from_icon_name(ringer_icon_name("normal"))
+        self._ringer_icon.set_pixel_size(16)
+        self._ringer_label = Gtk.Label(label=ringer_label("normal"))
+        ringer_box.append(self._ringer_icon)
+        ringer_box.append(self._ringer_label)
+        self._ringer_button.set_child(ringer_box)
+        self._ringer_button.connect("clicked", self._on_ringer_clicked)
+        header.pack_end(self._ringer_button)
+
+        menu = Gio.Menu()
+        nav_section = Gio.Menu()
+        nav_section.append("Notification Filter…", "app.notification-filter")
+        nav_section.append("Pair New Device…", "app.pair")
+        menu.append_section(None, nav_section)
+
+        prefs_section = Gio.Menu()
+        prefs_section.append("Start Automatically on Login", "app.autostart")
+        menu.append_section(None, prefs_section)
+
+        quit_section = Gio.Menu()
+        quit_section.append("Quit PhoneLink", "app.quit")
+        menu.append_section(None, quit_section)
+
+        menu_button = Gtk.MenuButton(
+            icon_name="open-menu-symbolic",
+            menu_model=menu,
+            tooltip_text="Main Menu",
+        )
+        header.pack_end(menu_button)
+
+        return header
+
+    def _build_device_preferences_page(self) -> Adw.PreferencesPage:
+        page = Adw.PreferencesPage()
+
+        summary_group = Adw.PreferencesGroup(title="Phone Summary")
+        self._summary_conn_row = Adw.ActionRow(title="Connection", subtitle="Disconnected")
+        summary_group.add(self._summary_conn_row)
+
+        self._summary_battery_row = Adw.ActionRow(title="Battery", subtitle="Unavailable")
+        summary_group.add(self._summary_battery_row)
+
+        self._summary_wifi_row = Adw.ActionRow(title="Wi-Fi", subtitle="Unavailable")
+        summary_group.add(self._summary_wifi_row)
+
+        self._summary_lock_row = Adw.ActionRow(title="Screen & Lock", subtitle="Unknown")
+        summary_group.add(self._summary_lock_row)
+
+        self._summary_sound_row = Adw.ActionRow(title="Sound & Do Not Disturb", subtitle="Unknown")
+        summary_group.add(self._summary_sound_row)
+        page.add(summary_group)
+
+        actions_group = Adw.PreferencesGroup(title="Pairing & Devices")
+        manage_row = Adw.ActionRow(
+            title="Pair or Manage Devices",
+            subtitle="Open QR code and manual 6-digit pairing window",
+        )
+        manage_btn = Gtk.Button(label="Open Pairing")
+        manage_btn.set_valign(Gtk.Align.CENTER)
+        manage_btn.connect("clicked", lambda _b: self._on_open_pairing())
+        manage_row.add_suffix(manage_btn)
+        manage_row.set_activatable_widget(manage_btn)
+        actions_group.add(manage_row)
+        page.add(actions_group)
+
+        return page
+
+    def _on_dnd_toggled(self, button: Gtk.ToggleButton) -> None:
+        if self._updating:
+            return
+        value = "on" if button.get_active() else "off"
+        self._on_quick_toggle("dnd", value)
+
+    def _on_ringer_clicked(self, _button: Gtk.Button) -> None:
+        if self._updating:
+            return
+        next_mode = next_ringer_mode(self._ringer_mode)
+        self._on_quick_toggle("ringer", next_mode)
+
+    def _refresh_screen_status_page(self) -> None:
+        device_name = self._device_label or "Phone"
+        if not self._connected:
+            if not self._has_paired_devices:
+                self._screen_status_page.set_icon_name("phone-symbolic")
+                self._screen_status_page.set_title("No Phone Paired")
+                self._screen_status_page.set_description(
+                    "Pair your Android phone to sync notifications, status, media, and screen."
+                )
+                self._screen_pair_button.set_visible(True)
+            else:
+                self._screen_status_page.set_icon_name("network-offline-symbolic")
+                self._screen_status_page.set_title("Phone Disconnected")
+                self._screen_status_page.set_description(
+                    f"Waiting for {device_name} to reconnect over Wi-Fi."
+                )
+                self._screen_pair_button.set_visible(False)
+            return
+
+        self._screen_pair_button.set_visible(False)
+        if self._lock_state is not None and self._lock_state.locked:
+            self._screen_status_page.set_icon_name("system-lock-screen-symbolic")
+            self._screen_status_page.set_title(f"Unlock {device_name} to view screen")
+            self._screen_status_page.set_description(
+                "Unlock your phone to start mirroring in Plan 3."
+            )
+        else:
+            self._screen_status_page.set_icon_name("video-display-symbolic")
+            self._screen_status_page.set_title(f"{device_name} Ready")
+            self._screen_status_page.set_description(
+                "Phone is unlocked and ready for screen mirroring (Plan 3)."
+            )
+
+    def set_connection_status(
+        self,
+        connected: bool,
+        device_label: str | None = None,
+        *,
+        has_paired_devices: bool | None = None,
+    ) -> None:
+        """Update header badge, quick-toggle sensitivity, and Screen/Device connection state."""
+        self._connected = bool(connected)
+        self._device_label = device_label
+        if has_paired_devices is not None:
+            self._has_paired_devices = bool(has_paired_devices)
+        else:
+            self._has_paired_devices = bool(connected or device_label)
+
+        if self._connected:
+            label = device_label or "Android Device"
+            self._conn_icon.set_from_icon_name("phone-symbolic")
+            self._device_badge_label.set_label(label)
+            self._summary_conn_row.set_subtitle(f"Connected ({label})")
+        elif self._has_paired_devices:
+            label = device_label or "Paired Device"
+            self._conn_icon.set_from_icon_name("network-offline-symbolic")
+            self._device_badge_label.set_label(f"{label} (Offline)")
+            self._summary_conn_row.set_subtitle(f"Disconnected ({label})")
+        else:
+            self._conn_icon.set_from_icon_name("network-offline-symbolic")
+            self._device_badge_label.set_label("Not Paired")
+            self._summary_conn_row.set_subtitle("No paired devices")
+
+        self._dnd_button.set_sensitive(self._connected)
+        self._ringer_button.set_sensitive(self._connected)
+        self._refresh_screen_status_page()
+
+    def set_device_status(self, status: DeviceStatus | None) -> None:
+        """Apply phone battery, Wi-Fi, DND, and ringer state without echoing signals."""
+        self._device_status = status
+        self._updating = True
+        try:
+            if status is None:
+                self._battery_icon.set_from_icon_name("battery-missing-symbolic")
+                self._battery_label.set_label("--")
+                self._wifi_icon.set_from_icon_name("network-wireless-offline-symbolic")
+                self._wifi_icon.set_tooltip_text("Wi-Fi status unavailable")
+                self._dnd_button.set_active(False)
+                self._ringer_mode = "normal"
+                self._ringer_icon.set_from_icon_name(ringer_icon_name("normal"))
+                self._ringer_label.set_label(ringer_label("normal"))
+                self._summary_battery_row.set_subtitle("Unavailable")
+                self._summary_wifi_row.set_subtitle("Unavailable")
+                self._summary_sound_row.set_subtitle("Unavailable")
+                return
+
+            self._battery_icon.set_from_icon_name(
+                battery_icon_name(status.battery_pct, status.charging)
+            )
+            if status.battery_pct >= 0:
+                pct_text = f"{status.battery_pct}%"
+                self._battery_label.set_label(pct_text)
+                charge_suffix = " (Charging)" if status.charging else ""
+                self._summary_battery_row.set_subtitle(f"{pct_text}{charge_suffix}")
+            else:
+                self._battery_label.set_label("--")
+                self._summary_battery_row.set_subtitle("Unavailable")
+
+            self._wifi_icon.set_from_icon_name(
+                wifi_icon_name(status.wifi_connected, status.wifi_signal)
+            )
+            if status.wifi_connected:
+                ssid = status.wifi_ssid or "Connected"
+                self._wifi_icon.set_tooltip_text(f"Wi-Fi: {ssid} (signal {status.wifi_signal}/4)")
+                self._summary_wifi_row.set_subtitle(f"{ssid} (signal {status.wifi_signal}/4)")
+            else:
+                self._wifi_icon.set_tooltip_text("Wi-Fi disconnected")
+                self._summary_wifi_row.set_subtitle("Disconnected")
+
+            self._dnd_button.set_active(bool(status.dnd_enabled))
+            self._ringer_mode = status.ringer_mode
+            self._ringer_icon.set_from_icon_name(ringer_icon_name(status.ringer_mode))
+            self._ringer_label.set_label(ringer_label(status.ringer_mode))
+
+            dnd_text = "DND On" if status.dnd_enabled else "DND Off"
+            access_text = "" if status.dnd_access else " · No DND Access"
+            self._summary_sound_row.set_subtitle(
+                f"Ringer: {ringer_label(status.ringer_mode)} · {dnd_text}{access_text}"
+            )
+        finally:
+            self._updating = False
+
+    def set_lock_state(self, lock_state: LockState | None) -> None:
+        """Update phone lock/screen state on the Screen and Device tabs."""
+        self._lock_state = lock_state
+        if lock_state is None:
+            self._summary_lock_row.set_subtitle("Unknown")
+        else:
+            lock_txt = "Locked" if lock_state.locked else "Unlocked"
+            screen_txt = "Screen On" if lock_state.screen_on else "Screen Off"
+            self._summary_lock_row.set_subtitle(f"{lock_txt} · {screen_txt}")
+        self._refresh_screen_status_page()
+
+    def set_media_metadata(self, media: MediaMetadata) -> None:
+        """Update the collapsible Now Playing bar."""
+        self._now_playing.update_media(media)
+
+    def set_notifications(
+        self,
+        items: list[NotificationItem],
+        icon_lookup: Callable[[str], bytes | None],
+        connected: bool = True,
+    ) -> None:
+        """Refresh the sidebar notification list while preserving reply drafts."""
+        self._notification_list.set_notifications(items, icon_lookup, connected=connected)
+
+    def show_banner_error(self, message: str) -> None:
+        """Reveal the dismissible inline error banner."""
+        self._error_banner.set_title(message)
+        self._error_banner.set_revealed(True)
+
+    def clear_banner_error(self) -> None:
+        """Hide and clear the inline error banner."""
+        self._error_banner.set_revealed(False)
+        self._error_banner.set_title("")
+
+    def show_toast(self, message: str) -> None:
+        """Display a transient Libadwaita toast."""
+        self._toast_overlay.add_toast(Adw.Toast.new(message))
+
+    def focus_notification_reply(self, key: str) -> bool:
+        """Focus the inline reply entry for notification `key`, if visible."""
+        return self._notification_list.focus_reply(key)
+
+    def present_filter_dialog(
+        self,
+        filter_state: NotificationFilterState,
+        icon_lookup: Callable[[str], bytes | None],
+        on_update: Callable[[bool, dict[str, bool]], None],
+    ) -> NotificationFilterDialog:
+        """Present the notification filter dialog or refresh it if already open."""
+        if self._filter_dialog is None:
+            dialog = NotificationFilterDialog(
+                filter_state=filter_state,
+                icon_lookup=icon_lookup,
+                on_update=on_update,
+            )
+
+            def _on_closed(_dlg: Adw.Dialog) -> None:
+                if self._filter_dialog is dialog:
+                    self._filter_dialog = None
+
+            dialog.connect("closed", _on_closed)
+            self._filter_dialog = dialog
+            dialog.present(self)
+            return dialog
+
+        self._filter_dialog.update_filter_state(filter_state, icon_lookup)
+        return self._filter_dialog
+
+    def update_filter_dialog_if_open(
+        self,
+        filter_state: NotificationFilterState,
+        icon_lookup: Callable[[str], bytes | None],
+    ) -> None:
+        """Update the open NotificationFilterDialog without emitting `on_update`."""
+        if self._filter_dialog is not None:
+            self._filter_dialog.update_filter_state(filter_state, icon_lookup)
