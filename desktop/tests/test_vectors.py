@@ -5,9 +5,27 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 
+PLAN2_TYPES = {
+    "device_status",
+    "lock_state",
+    "quick_toggle",
+    "quick_toggle_state",
+    "media_metadata",
+    "media_action",
+    "notification_sync",
+    "notification_post",
+    "notification_dismiss",
+    "notification_reply",
+    "notification_apps",
+    "notification_filter_update",
+}
+
+
 def test_control_frames_vectors_schema_and_non_ascii():
     vectors = json.loads((ROOT / "shared/test-vectors/control_frames.json").read_text(encoding="utf-8"))
-    assert len(vectors["valid"]) >= 6
+    assert len(vectors["valid"]) == 19
+    present_types = {case["message"]["type"] for case in vectors["valid"]}
+    assert PLAN2_TYPES <= present_types
     assert any(not case["message"]["payload"].get("device_name", "").isascii() for case in vectors["valid"])
     for case in vectors["valid"]:
         assert set(case.keys()) == {"name", "message", "frame_hex"}
@@ -17,6 +35,9 @@ def test_control_frames_vectors_schema_and_non_ascii():
         body = json.dumps(case["message"], separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         assert int.from_bytes(raw[:4], "big") == len(body)
         assert raw[4:] == body
+        if case["message"]["type"] == "notification_filter_update":
+            override_keys = list(case["message"]["payload"]["overrides"].keys())
+            assert override_keys == sorted(override_keys)
     assert set(vectors["invalid_frame_lengths"]) >= {0, 1_048_577, 2_147_483_648}
 
 

@@ -1,6 +1,6 @@
 # PhoneLink Wire Protocol Specification (v1)
 
-**Status:** Active (Phase 1, Plan 1)  
+**Status:** Active (Phase 1, Plan 2)  
 **Single Source of Truth:** Every wire message, frame format, pairing formula, and discovery record MUST match this document and `shared/test-vectors/`.
 
 ---
@@ -121,6 +121,152 @@ Every control message is sent as one length-prefixed UTF-8 JSON frame:
 
 ---
 
+## 3b. Plan 2 Control Message Payloads
+
+Plan 2 extends the authenticated `control` channel with device status, lock state, quick toggles, Now Playing media controls, notifications, and per-app notification filtering. Plan 2 clients advertise `["notifications", "device_status", "quick_toggles", "media", "screen"]` in `hello.capabilities`.
+
+### 1. `device_status` (Android → Desktop)
+
+```json
+{"battery_pct":85,"charging":true,"wifi_connected":true,"wifi_ssid":"Home · 5GHz","wifi_signal":3,"dnd_enabled":false,"ringer_mode":"normal","dnd_access":true}
+```
+
+- Key order: `battery_pct`, `charging`, `wifi_connected`, `wifi_ssid`, `wifi_signal`, `dnd_enabled`, `ringer_mode`, `dnd_access`.
+- `battery_pct`: integer `-1..100` (`-1` when unavailable).
+- `charging`: boolean.
+- `wifi_connected`: boolean.
+- `wifi_ssid`: string (empty `""` when disconnected or unavailable).
+- `wifi_signal`: integer `0..4`.
+- `dnd_enabled`: boolean.
+- `ringer_mode`: `"normal" | "vibrate" | "silent"`.
+- `dnd_access`: boolean (whether Android `ACCESS_NOTIFICATION_POLICY` is granted).
+
+### 2. `lock_state` (Android → Desktop)
+
+```json
+{"locked":false,"screen_on":true}
+```
+
+- Key order: `locked`, `screen_on`.
+- `locked`: boolean (`KeyguardManager.isKeyguardLocked`).
+- `screen_on`: boolean.
+
+### 3. `quick_toggle` (Desktop → Android)
+
+```json
+{"target":"dnd","value":"on"}
+```
+
+- Key order: `target`, `value`.
+- `target`: `"dnd" | "ringer"`.
+- `value`:
+  - For `target == "dnd"`: `"on" | "off"`.
+  - For `target == "ringer"`: `"normal" | "vibrate" | "silent"`.
+
+### 4. `quick_toggle_state` (Android → Desktop)
+
+```json
+{"target":"dnd","applied":true,"reason":"ok","dnd_enabled":true,"ringer_mode":"normal","dnd_access":true}
+```
+
+- Key order: `target`, `applied`, `reason`, `dnd_enabled`, `ringer_mode`, `dnd_access`.
+- `target`: `"dnd" | "ringer"`.
+- `applied`: boolean.
+- `reason`: `"ok" | "missing_dnd_access" | "unsupported" | "error"`.
+- `dnd_enabled`: boolean (actual current DND state on phone).
+- `ringer_mode`: `"normal" | "vibrate" | "silent"` (actual current ringer mode on phone).
+- `dnd_access`: boolean.
+
+### 5. `media_metadata` (Android → Desktop)
+
+```json
+{"active":true,"package_name":"com.spotify.music","app_name":"Spotify","title":"夜に駆ける","artist":"YOASOBI","album":"THE BOOK","playback_state":"playing","can_play_pause":true,"can_next":true,"can_previous":true}
+```
+
+- Key order: `active`, `package_name`, `app_name`, `title`, `artist`, `album`, `playback_state`, `can_play_pause`, `can_next`, `can_previous`.
+- `playback_state`: `"playing" | "paused" | "stopped" | "buffering" | "none"`.
+- When no media session is active, send `active: false`, empty strings, `playback_state: "none"`, and `false` capability flags.
+
+### 6. `media_action` (Desktop → Android)
+
+```json
+{"action":"play_pause","package_name":"com.spotify.music"}
+```
+
+- Key order: `action`, `package_name`.
+- `action`: `"play" | "pause" | "play_pause" | "next" | "previous"`.
+- `package_name`: string (target session package name, or `""` for the active default session).
+
+### 7. `notification_sync` (Android → Desktop)
+
+```json
+{"notifications":[{"key":"0|com.whatsapp|101|null|1001","package_name":"com.whatsapp","app_name":"WhatsApp","title":"Alice","body":"Dinner at 7? 🍜","post_time":1733068795000,"clearable":true,"ongoing":false,"can_reply":true,"reply_label":"Reply","icon_png_b64":""}]}
+```
+
+- Up to `100` items; `icon_png_b64` MUST be `""` in bulk `notification_sync` frames.
+- Notification item object key order: `key`, `package_name`, `app_name`, `title`, `body`, `post_time`, `clearable`, `ongoing`, `can_reply`, `reply_label`, `icon_png_b64`.
+- `key`: non-blank Android `StatusBarNotification.key`.
+- `post_time`: integer Unix timestamp in milliseconds.
+- Size budgets: `title <= 512` chars, `body <= 2048` chars.
+- **Silent Sync Rule:** `notification_sync` is silent on Desktop — it replaces the sidebar notification list and withdraws vanished notifications without raising GNOME `GNotification` popups.
+
+### 8. `notification_post` (Android → Desktop)
+
+```json
+{"notification":{"key":"0|com.whatsapp|102|null|1001","package_name":"com.whatsapp","app_name":"WhatsApp","title":"Bob","body":"On my way 🍜","post_time":1733068800015,"clearable":true,"ongoing":false,"can_reply":true,"reply_label":"Reply","icon_png_b64":"<base64>"}}
+```
+
+- Uses the identical notification item key order and text limits (`title <= 512` chars, `body <= 2048` chars).
+- `icon_png_b64`: optional 32×32 PNG encoded as standard Base64 (`<= 8_192` raw PNG bytes generated by Android; receivers enforce a `<= 32_768` decoded byte safety limit and reject non-PNG bytes).
+
+### 9. `notification_dismiss` (Desktop ↔ Android)
+
+```json
+{"key":"0|com.whatsapp|101|null|1001","source":"desktop"}
+```
+
+- Key order: `key`, `source`.
+- `key`: non-blank notification key.
+- `source`: `"desktop" | "android"`.
+- **Idempotency & Echo Suppression:** Dismissing an already-absent key is a no-op on both sides, and receivers suppress echoing a dismiss back to the sender (`source`).
+
+### 10. `notification_reply` (Desktop → Android)
+
+```json
+{"key":"0|com.whatsapp|102|null|1001","text":"See you soon! 🍜"}
+```
+
+- Key order: `key`, `text`.
+- `key`: non-blank notification key.
+- `text`: non-blank UTF-8 reply string delivered via Android `RemoteInput`.
+
+### 11. `notification_apps` (Android → Desktop)
+
+```json
+{"default_allow":true,"apps":[{"package_name":"com.instagram.android","app_name":"Instagram","allowed":false,"icon_png_b64":""},{"package_name":"com.whatsapp","app_name":"WhatsApp","allowed":true,"icon_png_b64":""}]}
+```
+
+- Outer key order: `default_allow`, `apps`.
+- App entry key order: `package_name`, `app_name`, `allowed`, `icon_png_b64`.
+- Size budgets: `<= 8_192` raw PNG bytes per 32×32 icon and total serialized frame `<= 768_000` bytes (strictly under `MAX_FRAME_BYTES = 1_048_576`). When the catalog would exceed `768_000` bytes, Android drops `icon_png_b64` to `""` on overflow entries while preserving all app entries.
+
+### 12. `notification_filter_update` (Desktop ↔ Android)
+
+```json
+{"default_allow":true,"overrides":{"com.instagram.android":false,"com.whatsapp":true}}
+```
+
+- Outer key order: `default_allow`, `overrides`.
+- `overrides`: map of `package_name` (string) → `allowed` (boolean). Keys MUST be sorted alphabetically in canonical wire JSON.
+
+### Notification Filtering & Hygiene Rules
+
+- **Self-package exclusion:** Both `notification_apps` and `notification_post` / `notification_sync` ignore self-package `dev.phonelink.companion` unconditionally.
+- **Noise exclusion:** `FLAG_GROUP_SUMMARY` notifications and non-clearable ongoing notifications (`ongoing && !clearable`) are excluded before transmission.
+- **Idempotent dismiss & echo suppression:** `notification_dismiss` is idempotent on both sides and tracks forwarded/dismissed keys to prevent echo loops.
+
+---
+
 ## 4. QR Payload, SAS Formula & Pairing Security
 
 ### QR Code Payload JSON
@@ -196,19 +342,15 @@ After completing mTLS and sending `hello` with `"channel": "media"` on port `548
 
 ---
 
-## 7. Reserved Phase 1 Message Types (Plans 2–3)
+## 7. Reserved Phase 1 Message Types (Plan 3)
 
-Reserved `type` names for upcoming Phase 1 plans (exact payload schemas will be added here and in `shared/test-vectors/` before implementation):
+Reserved `type` names for upcoming Phase 1 Plan 3 (exact payload schemas will be added here and in `shared/test-vectors/` before implementation):
 
-- **Device Status & Lock State:** `device_status`, `lock_state`
-- **Quick Toggles:** `quick_toggle`, `quick_toggle_state`
-- **Now Playing Media:** `media_metadata`, `media_action`
-- **Notifications & Filtering:** `notification_sync`, `notification_post`, `notification_dismiss`, `notification_reply`, `notification_apps`, `notification_filter_update`
 - **Screen Mirroring & Remote Input:** `screen_start`, `screen_stop`, `screen_config`, `request_keyframe`, `input_event` (`tap`, `swipe`, `scroll`, `nav_action`, `text_input`)
 
 ---
 
 ## 8. Shared Test Vectors
 
-- `shared/test-vectors/control_frames.json`: Canonical control frame byte parity (including non-ASCII UTF-8 `device_name`) and invalid frame lengths (`0`, `1048577`, `2147483648`).
+- `shared/test-vectors/control_frames.json`: Canonical Plan 1 and Plan 2 control frame byte parity (including non-ASCII UTF-8 strings) and invalid frame lengths (`0`, `1048577`, `2147483648`).
 - `shared/test-vectors/pairing_payload.json`: Valid/invalid QR pairing payloads and canonical SAS test vectors.

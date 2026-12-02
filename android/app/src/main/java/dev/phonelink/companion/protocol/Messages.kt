@@ -14,6 +14,19 @@ object MessageTypes {
     const val HELLO = "hello"
     const val PING = "ping"
     const val PONG = "pong"
+
+    const val DEVICE_STATUS = "device_status"
+    const val LOCK_STATE = "lock_state"
+    const val QUICK_TOGGLE = "quick_toggle"
+    const val QUICK_TOGGLE_STATE = "quick_toggle_state"
+    const val MEDIA_METADATA = "media_metadata"
+    const val MEDIA_ACTION = "media_action"
+    const val NOTIFICATION_SYNC = "notification_sync"
+    const val NOTIFICATION_POST = "notification_post"
+    const val NOTIFICATION_DISMISS = "notification_dismiss"
+    const val NOTIFICATION_REPLY = "notification_reply"
+    const val NOTIFICATION_APPS = "notification_apps"
+    const val NOTIFICATION_FILTER_UPDATE = "notification_filter_update"
 }
 
 @Serializable
@@ -61,7 +74,13 @@ fun makeHello(
     deviceId: String,
     deviceName: String,
     appVersion: String = "0.1.0",
-    capabilities: List<String> = listOf("notifications", "screen"),
+    capabilities: List<String> = listOf(
+        "notifications",
+        "device_status",
+        "quick_toggles",
+        "media",
+        "screen",
+    ),
 ): Envelope = makeEnvelope(
     type = MessageTypes.HELLO,
     payload = buildJsonObject {
