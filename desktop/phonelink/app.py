@@ -18,11 +18,24 @@ gi.require_version("Adw", "1")
 
 from gi.repository import Adw, Gio, GLib
 
+from phonelink.desktop_integration.autostart import AutostartManager
+from phonelink.desktop_integration.notifications import GnomeNotificationBridge
 from phonelink.net.avahi import AvahiPublisher
 from phonelink.net.server import ControlServer
 from phonelink.net.sleep_monitor import SleepMonitor
+from phonelink.protocol.framing import ProtocolError
 from phonelink.security.identity import DeviceIdentity, TrustStore, load_or_create_identity
 from phonelink.security.pairing import PairingSession, list_candidate_lan_ips
+from phonelink.state.models import (
+    PLAN2_MESSAGE_TYPES,
+    build_media_action,
+    build_notification_dismiss,
+    build_notification_filter_update,
+    build_notification_reply,
+    build_quick_toggle,
+)
+from phonelink.state.store import PhoneStateStore, StoreEvents
+from phonelink.ui.main_window import MainWindow
 from phonelink.ui.pairing_window import PairingWindow
 
 logger = logging.getLogger(__name__)
@@ -67,6 +80,7 @@ class PhoneLinkApp(Adw.Application):
         *,
         config_dir: Path | None = None,
         port: int = DEFAULT_PORT,
+        autostart_dir: Path | None = None,
     ) -> None:
         super().__init__(
             application_id=APP_ID,
@@ -89,10 +103,51 @@ class PhoneLinkApp(Adw.Application):
         self._loop_ready = threading.Event()
         self._is_held = False
 
+        self._store = PhoneStateStore()
+        self._notifications = GnomeNotificationBridge(self)
+        self._autostart = AutostartManager(autostart_dir=autostart_dir)
+
         self._window: PairingWindow | None = None
+        self._main_window: MainWindow | None = None
         self._connected = False
         self._connected_device_id: str | None = None
         self._device_names: dict[str, str] = {}
+
+    def _register_actions(self) -> None:
+        quit_action = Gio.SimpleAction.new("quit", None)
+        quit_action.connect("activate", self._on_quit_action)
+        self.add_action(quit_action)
+        self.set_accels_for_action("app.quit", ["<Primary>q"])
+
+        pair_action = Gio.SimpleAction.new("pair", None)
+        pair_action.connect("activate", lambda _a, _p: self._open_pairing_window())
+        self.add_action(pair_action)
+
+        filter_action = Gio.SimpleAction.new("notification-filter", None)
+        filter_action.connect("activate", self._on_notification_filter_action)
+        self.add_action(filter_action)
+
+        autostart_action = Gio.SimpleAction.new_stateful(
+            "autostart",
+            None,
+            GLib.Variant.new_boolean(self._autostart.is_enabled()),
+        )
+        autostart_action.connect("change-state", self._on_autostart_change_state)
+        self.add_action(autostart_action)
+
+        str_type = GLib.VariantType.new("s")
+
+        dismiss_action = Gio.SimpleAction.new("dismiss-notification", str_type)
+        dismiss_action.connect("activate", self._on_dismiss_notification_action)
+        self.add_action(dismiss_action)
+
+        reply_action = Gio.SimpleAction.new("reply-notification", str_type)
+        reply_action.connect("activate", self._on_reply_notification_action)
+        self.add_action(reply_action)
+
+        focus_action = Gio.SimpleAction.new("focus-notification", str_type)
+        focus_action.connect("activate", self._on_focus_notification_action)
+        self.add_action(focus_action)
 
     def do_startup(self) -> None:
         Adw.Application.do_startup(self)
@@ -101,10 +156,7 @@ class PhoneLinkApp(Adw.Application):
         self.hold()
         self._is_held = True
 
-        quit_action = Gio.SimpleAction.new("quit", None)
-        quit_action.connect("activate", self._on_quit_action)
-        self.add_action(quit_action)
-        self.set_accels_for_action("app.quit", ["<Primary>q"])
+        self._register_actions()
 
         self._identity = load_or_create_identity(self._config_dir)
         self._trust_store = TrustStore(self._config_dir / "trusted_devices.json")
@@ -185,21 +237,91 @@ class PhoneLinkApp(Adw.Application):
         if not self._loop_ready.wait(timeout=SHUTDOWN_TIMEOUT_SECONDS):
             raise RuntimeError("Timed out starting PhoneLink asyncio event loop thread")
 
-    def do_activate(self) -> None:
+    def _ensure_main_window(self) -> MainWindow:
+        if self._main_window is None:
+            self._main_window = MainWindow(
+                application=self,
+                on_quick_toggle=self._on_quick_toggle_from_ui,
+                on_media_action=self._on_media_action_from_ui,
+                on_dismiss_notification=self._on_dismiss_notification,
+                on_reply_notification=self._on_reply_notification,
+                on_clear_all_notifications=self._on_clear_all_notifications,
+                on_open_filter=lambda: self.activate_action("notification-filter", None),
+                on_open_pairing=self._open_pairing_window,
+            )
+            self._sync_main_window_all()
+        return self._main_window
+
+    def _ensure_pairing_window(self, *, refresh: bool = True) -> PairingWindow:
         if self._window is None:
             self._window = PairingWindow(
                 application=self,
                 on_refresh_pairing=self.refresh_pairing,
             )
-            self._sync_window_status()
+        self._sync_window_status()
+        if refresh:
             self.refresh_pairing()
-        self._window.present()
+        return self._window
+
+    def _open_pairing_window(self) -> None:
+        window = self._ensure_pairing_window(refresh=True)
+        window.present()
+
+    def do_activate(self) -> None:
+        main_window = self._ensure_main_window()
+        self._sync_main_window_all()
+        main_window.present()
+        if self._trust_store is not None and not self._trust_store.list_devices():
+            self._open_pairing_window()
 
     def _on_quit_action(self, _action: Gio.SimpleAction, _param: Any) -> None:
         if self._is_held:
             self._is_held = False
             self.release()
         self.quit()
+
+    def _on_notification_filter_action(self, _action: Gio.SimpleAction, _param: Any) -> None:
+        main_window = self._ensure_main_window()
+        main_window.present()
+        main_window.present_filter_dialog(
+            self._store.filter_state,
+            self._store.get_icon_png,
+            self._on_filter_updated_from_ui,
+        )
+
+    def _on_autostart_change_state(
+        self,
+        action: Gio.SimpleAction,
+        value: GLib.Variant,
+    ) -> None:
+        enabled = self._autostart.set_enabled(bool(value.get_boolean()))
+        action.set_state(GLib.Variant.new_boolean(enabled))
+
+    def _on_dismiss_notification_action(
+        self,
+        _action: Gio.SimpleAction,
+        param: GLib.Variant | None,
+    ) -> None:
+        if param is not None:
+            self._on_dismiss_notification(param.get_string())
+
+    def _on_reply_notification_action(
+        self,
+        _action: Gio.SimpleAction,
+        param: GLib.Variant | None,
+    ) -> None:
+        main_window = self._ensure_main_window()
+        main_window.present()
+        if param is not None:
+            main_window.focus_notification_reply(param.get_string())
+
+    def _on_focus_notification_action(
+        self,
+        _action: Gio.SimpleAction,
+        _param: GLib.Variant | None,
+    ) -> None:
+        main_window = self._ensure_main_window()
+        main_window.present()
 
     async def _refresh_pairing_on_loop(self) -> None:
         """Mutate `PairingSession` on the asyncio thread and marshal UI updates back to GLib."""
@@ -253,27 +375,123 @@ class PhoneLinkApp(Adw.Application):
                         return name
         return device_id[:12]
 
+    def _sync_main_window_connection(self) -> None:
+        if self._main_window is None:
+            return
+        devices = self._trust_store.list_devices() if self._trust_store is not None else []
+        has_paired = bool(devices)
+        if self._connected:
+            label = self._resolve_device_label(self._connected_device_id)
+        elif len(devices) == 1:
+            dev_id = str(devices[0].get("device_id") or "").lower()
+            label = self._device_names.get(dev_id) or str(devices[0].get("name") or "") or None
+        else:
+            label = None
+        self._main_window.set_connection_status(
+            self._connected,
+            label,
+            has_paired_devices=has_paired,
+        )
+
+    def _sync_main_window_all(self) -> None:
+        if self._main_window is None:
+            return
+        self._sync_main_window_connection()
+        if self._connected:
+            self._main_window.set_device_status(self._store.device_status)
+            self._main_window.set_lock_state(self._store.lock_state)
+        else:
+            self._main_window.set_device_status(None)
+            self._main_window.set_lock_state(None)
+        self._main_window.set_media_metadata(self._store.media_metadata)
+        self._main_window.set_notifications(
+            self._store.notifications,
+            self._store.get_icon_png,
+            connected=self._connected,
+        )
+        self._main_window.update_filter_dialog_if_open(
+            self._store.filter_state,
+            self._store.get_icon_png,
+        )
+
     def _sync_window_status(self) -> bool:
         if self._window is not None:
             label = self._resolve_device_label(self._connected_device_id)
             self._window.set_connection_status(self._connected, label)
             if self._trust_store is not None:
                 self._window.set_paired_devices(self._trust_store.list_devices())
+        self._sync_main_window_connection()
+        return False
+
+    def _apply_store_events(self, events: StoreEvents) -> None:
+        if events.withdrawn_keys:
+            self._notifications.withdraw_many(events.withdrawn_keys)
+        if events.popup_notification is not None:
+            icon_png = self._store.get_icon_png(events.popup_notification.package_name)
+            self._notifications.send(events.popup_notification, icon_png)
+
+        if self._main_window is None:
+            return
+
+        if events.status_changed:
+            self._main_window.set_device_status(self._store.device_status)
+        if events.lock_changed:
+            self._main_window.set_lock_state(self._store.lock_state)
+        if events.media_changed:
+            self._main_window.set_media_metadata(self._store.media_metadata)
+        if events.notifications_changed:
+            self._main_window.set_notifications(
+                self._store.notifications,
+                self._store.get_icon_png,
+                connected=self._connected,
+            )
+        if events.apps_changed:
+            self._main_window.update_filter_dialog_if_open(
+                self._store.filter_state,
+                self._store.get_icon_png,
+            )
+        if events.toggle_error is not None:
+            self._main_window.show_banner_error(events.toggle_error)
+
+    def _handle_plan2_message_on_main(self, message: dict) -> bool:
+        try:
+            events = self._store.apply_message(message)
+        except ProtocolError as exc:
+            logger.warning("Ignoring invalid Plan 2 message %r: %s", message.get("type"), exc)
+            return False
+        self._apply_store_events(events)
+        return False
+
+    def _handle_connection_change_on_main(self, connected: bool) -> bool:
+        self._sync_window_status()
+        if not connected:
+            events = self._store.on_disconnected()
+            self._apply_store_events(events)
+        if self._main_window is not None:
+            self._main_window.set_notifications(
+                self._store.notifications,
+                self._store.get_icon_png,
+                connected=self._connected,
+            )
         return False
 
     async def _on_message(self, message: dict) -> None:
-        if message.get("type") == "hello":
+        msg_type = message.get("type")
+        if msg_type == "hello":
             payload = message.get("payload") or {}
             dev_id = payload.get("device_id")
             dev_name = payload.get("device_name")
             if isinstance(dev_id, str) and isinstance(dev_name, str) and dev_name.strip():
                 self._device_names[dev_id.lower()] = dev_name.strip()
                 GLib.idle_add(self._sync_window_status)
+            return
+        if msg_type in PLAN2_MESSAGE_TYPES:
+            GLib.idle_add(self._handle_plan2_message_on_main, message)
 
     async def _on_connection_change(self, connected: bool, device_id: str | None) -> None:
         self._connected = connected
         self._connected_device_id = device_id if connected else None
-        GLib.idle_add(self._sync_window_status)
+        GLib.idle_add(self._handle_connection_change_on_main, connected)
 
     async def _on_pairing_complete(self) -> None:
         GLib.idle_add(self._on_pairing_consumed)
@@ -283,6 +501,7 @@ class PhoneLinkApp(Adw.Application):
             if self._trust_store is not None:
                 self._window.set_paired_devices(self._trust_store.list_devices())
             self._window.mark_pairing_code_used()
+        self._sync_main_window_connection()
         return False
 
     async def _on_manual_confirm_request(
@@ -298,11 +517,9 @@ class PhoneLinkApp(Adw.Application):
             resolve_future_threadsafe(loop, decision_future, approved)
 
         def _present_dialog() -> bool:
-            if self._window is None:
-                self.do_activate()
-            assert self._window is not None
-            self._window.present()
-            self._window.prompt_manual_confirm(
+            window = self._ensure_pairing_window(refresh=False)
+            window.present()
+            window.prompt_manual_confirm(
                 device_id=device_id,
                 device_name=device_name,
                 sas_code=sas_code,
@@ -342,6 +559,80 @@ class PhoneLinkApp(Adw.Application):
             self._server.send(message, channel=channel, device_id=device_id),
             self._loop,
         )
+
+    def _on_send_future_done(self, future: concurrent.futures.Future[None]) -> None:
+        if future.cancelled():
+            return
+        exc = future.exception()
+        if exc is not None:
+            if isinstance(exc, (ConnectionError, RuntimeError, OSError)):
+                logger.debug("Control message send failed: %s", exc)
+            else:
+                logger.warning("Unexpected error sending control message: %s", exc)
+
+    def send_control_safe(self, message: dict) -> bool:
+        """Send a control message safely from the GTK thread without raising on disconnect."""
+        if (
+            not self._connected
+            or self._loop is None
+            or not self._loop.is_running()
+            or self._server is None
+        ):
+            return False
+        try:
+            future = self.send_message_threadsafe(message)
+        except RuntimeError as exc:
+            logger.debug("Control message loop unavailable: %s", exc)
+            return False
+        future.add_done_callback(self._on_send_future_done)
+        return True
+
+    def _on_quick_toggle_from_ui(self, target: str, value: str) -> None:
+        self.send_control_safe(build_quick_toggle(target, value))
+
+    def _on_media_action_from_ui(self, action: str, package_name: str) -> None:
+        self.send_control_safe(build_media_action(action, package_name))
+
+    def _on_dismiss_notification(self, key: str) -> None:
+        if not self._store.dismiss_local(key):
+            return
+        self._notifications.withdraw(key)
+        if self._main_window is not None:
+            self._main_window.set_notifications(
+                self._store.notifications,
+                self._store.get_icon_png,
+                connected=self._connected,
+            )
+        self.send_control_safe(build_notification_dismiss(key, "desktop"))
+
+    def _on_reply_notification(self, key: str, text: str) -> None:
+        if not key.strip() or not text.strip():
+            return
+        sent = self.send_control_safe(build_notification_reply(key, text))
+        if sent and self._main_window is not None:
+            self._main_window.show_toast("Reply sent")
+
+    def _on_clear_all_notifications(self) -> None:
+        keys = self._store.clear_all_local()
+        if not keys:
+            return
+        self._notifications.withdraw_many(keys)
+        if self._main_window is not None:
+            self._main_window.set_notifications(
+                self._store.notifications,
+                self._store.get_icon_png,
+                connected=self._connected,
+            )
+        for key in keys:
+            self.send_control_safe(build_notification_dismiss(key, "desktop"))
+
+    def _on_filter_updated_from_ui(
+        self,
+        default_allow: bool,
+        overrides: dict[str, bool],
+    ) -> None:
+        self._store.set_filter_local(default_allow, overrides)
+        self.send_control_safe(build_notification_filter_update(default_allow, overrides))
 
     def do_shutdown(self) -> None:
         if self._sleep_monitor is not None:

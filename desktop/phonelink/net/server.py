@@ -19,7 +19,7 @@ from phonelink.security.identity import DeviceIdentity, TrustStore
 from phonelink.security.pairing import PairingSession, PairingState
 
 APP_VERSION = "0.1.0"
-DEFAULT_CAPABILITIES = ["notifications", "screen"]
+DEFAULT_CAPABILITIES = ["notifications", "device_status", "quick_toggles", "media", "screen"]
 
 
 @dataclass
