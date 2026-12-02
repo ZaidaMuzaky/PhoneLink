@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -15,9 +16,27 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import dev.phonelink.companion.MainActivity
 import dev.phonelink.companion.R
+import dev.phonelink.companion.device.AndroidSystemToggleAdapter
+import dev.phonelink.companion.device.DeviceStatusMonitor
+import dev.phonelink.companion.device.QuickToggleController
+import dev.phonelink.companion.media.MediaSessionBridge
 import dev.phonelink.companion.net.ConnectionState
 import dev.phonelink.companion.net.ControlClient
 import dev.phonelink.companion.net.DiscoveryClient
+import dev.phonelink.companion.notifications.AppCatalogProvider
+import dev.phonelink.companion.notifications.NotificationBridge
+import dev.phonelink.companion.notifications.NotificationBridgeEvent
+import dev.phonelink.companion.notifications.NotificationFilterStore
+import dev.phonelink.companion.notifications.PhoneLinkNotificationListener
+import dev.phonelink.companion.protocol.Envelope
+import dev.phonelink.companion.protocol.MediaActionPayload
+import dev.phonelink.companion.protocol.MessageTypes
+import dev.phonelink.companion.protocol.NotificationDismissPayload
+import dev.phonelink.companion.protocol.NotificationFilterUpdatePayload
+import dev.phonelink.companion.protocol.NotificationPostPayload
+import dev.phonelink.companion.protocol.NotificationReplyPayload
+import dev.phonelink.companion.protocol.NotificationSyncPayload
+import dev.phonelink.companion.protocol.QuickTogglePayload
 import dev.phonelink.companion.security.IdentityStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -31,9 +50,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 class ConnectionForegroundService : Service() {
 
@@ -43,14 +65,31 @@ class ConnectionForegroundService : Service() {
     private lateinit var discoveryClient: DiscoveryClient
     private lateinit var controlClient: ControlClient
     private lateinit var notificationManager: NotificationManager
+    private lateinit var deviceStatusMonitor: DeviceStatusMonitor
+    private lateinit var quickToggleController: QuickToggleController
+    private lateinit var mediaSessionBridge: MediaSessionBridge
+    private lateinit var notificationFilterStore: NotificationFilterStore
+    private lateinit var appCatalogProvider: AppCatalogProvider
 
+    private val snapshotPushMutex = Mutex()
     private var connectionLoopJob: Job? = null
+    private var activeSessionJob: Job? = null
 
     override fun onCreate() {
         super.onCreate()
         identityStore = IdentityStore(applicationContext)
         discoveryClient = DiscoveryClient(applicationContext)
-        controlClient = ControlClient(identityStore)
+        deviceStatusMonitor = DeviceStatusMonitor(applicationContext)
+        quickToggleController = QuickToggleController(AndroidSystemToggleAdapter(applicationContext))
+        mediaSessionBridge = MediaSessionBridge(
+            applicationContext,
+            ComponentName(applicationContext, PhoneLinkNotificationListener::class.java),
+        )
+        notificationFilterStore = NotificationFilterStore(applicationContext)
+        appCatalogProvider = AppCatalogProvider(applicationContext)
+        deviceStatusMonitor.start()
+        mediaSessionBridge.start()
+        controlClient = ControlClient(identityStore, onMessage = ::handleIncomingMessage)
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         createNotificationChannel()
     }
@@ -94,7 +133,10 @@ class ConnectionForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        stopActiveSession()
         stopConnectionLoop()
+        deviceStatusMonitor.stop()
+        mediaSessionBridge.stop()
         serviceScope.cancel()
         _connectionState.value = ConnectionState.Disconnected
         super.onDestroy()
@@ -180,38 +222,179 @@ class ConnectionForegroundService : Service() {
         network: Network,
     ): Boolean {
         var reachedConnected = false
-        controlClient.connect(host, port, network).collect { state ->
-            when (state) {
-                is ConnectionState.Connecting -> {
-                    _connectionState.value = state
-                    updateNotification("Connecting to $fallbackHostName…")
-                }
-
-                is ConnectionState.Connected -> {
-                    reachedConnected = true
-                    _connectionState.value = state
-                    updateNotification("Connected to ${state.hostName}")
-                }
-
-                is ConnectionState.Error -> {
-                    _connectionState.value = state
-                    updateNotification("Reconnecting to $fallbackHostName…")
-                }
-
-                is ConnectionState.Disconnected -> {
-                    if (reachedConnected || _connectionState.value !is ConnectionState.Error) {
+        stopActiveSession()
+        try {
+            controlClient.connect(host, port, network).collect { state ->
+                when (state) {
+                    is ConnectionState.Connecting -> {
                         _connectionState.value = state
-                        updateNotification("Disconnected from $fallbackHostName")
+                        updateNotification("Connecting to $fallbackHostName…")
+                    }
+
+                    is ConnectionState.Connected -> {
+                        reachedConnected = true
+                        _connectionState.value = state
+                        updateNotification("Connected to ${state.hostName}")
+                        startActiveSession()
+                    }
+
+                    is ConnectionState.Error -> {
+                        stopActiveSession()
+                        _connectionState.value = state
+                        updateNotification("Reconnecting to $fallbackHostName…")
+                    }
+
+                    is ConnectionState.Disconnected -> {
+                        stopActiveSession()
+                        if (reachedConnected || _connectionState.value !is ConnectionState.Error) {
+                            _connectionState.value = state
+                            updateNotification("Disconnected from $fallbackHostName")
+                        }
                     }
                 }
             }
+        } finally {
+            stopActiveSession()
         }
         return reachedConnected
     }
 
+    private fun startActiveSession() {
+        stopActiveSession()
+        activeSessionJob = serviceScope.launch {
+            deviceStatusMonitor.refreshNow()
+            mediaSessionBridge.refresh()
+
+            sendSafely(deviceStatusMonitor.deviceStatus.value.toEnvelope())
+            sendSafely(deviceStatusMonitor.lockState.value.toEnvelope())
+            sendSafely(mediaSessionBridge.mediaMetadata.value.toEnvelope())
+
+            launch {
+                deviceStatusMonitor.deviceStatus.drop(1).collect { status ->
+                    sendSafely(status.toEnvelope())
+                }
+            }
+            launch {
+                deviceStatusMonitor.lockState.drop(1).collect { lockState ->
+                    sendSafely(lockState.toEnvelope())
+                }
+            }
+            launch {
+                mediaSessionBridge.mediaMetadata.drop(1).collect { metadata ->
+                    sendSafely(metadata.toEnvelope())
+                }
+            }
+            launch {
+                NotificationBridge.events.collect { event ->
+                    when (event) {
+                        NotificationBridgeEvent.ListenerConnected -> {
+                            mediaSessionBridge.refresh()
+                            pushSyncOnly()
+                        }
+
+                        is NotificationBridgeEvent.Posted -> {
+                            sendSafely(NotificationPostPayload(event.item).toEnvelope())
+                        }
+
+                        is NotificationBridgeEvent.Removed -> {
+                            sendSafely(NotificationDismissPayload(event.key, "android").toEnvelope())
+                        }
+
+                        NotificationBridgeEvent.ListenerDisconnected -> {
+                            mediaSessionBridge.refresh()
+                        }
+                    }
+                }
+            }
+            launch {
+                notificationFilterStore.policy.drop(1).collect {
+                    pushAppsAndSyncSnapshot()
+                }
+            }
+
+            pushAppsAndSyncSnapshot()
+        }
+    }
+
+    private suspend fun pushAppsAndSyncSnapshot() {
+        snapshotPushMutex.withLock {
+            val policy = notificationFilterStore.policy.value
+            val activeItems = NotificationBridge.getActiveSnapshot(
+                notificationFilterStore,
+                appCatalogProvider,
+            )
+            val activePkgs = activeItems.mapTo(linkedSetOf()) { it.packageName }
+            val appsPayload = appCatalogProvider.buildAppsPayload(
+                policy = policy,
+                extraPackages = activePkgs,
+            )
+            sendSafely(appsPayload.toEnvelope())
+            sendSafely(NotificationSyncPayload(activeItems).toEnvelope())
+        }
+    }
+
+    private suspend fun pushSyncOnly() {
+        snapshotPushMutex.withLock {
+            val activeItems = NotificationBridge.getActiveSnapshot(
+                notificationFilterStore,
+                appCatalogProvider,
+            )
+            sendSafely(NotificationSyncPayload(activeItems).toEnvelope())
+        }
+    }
+
+    private suspend fun sendSafely(envelope: Envelope) {
+        runCatching {
+            controlClient.send(envelope)
+        }.onFailure { err ->
+            if (err is CancellationException) throw err
+        }
+    }
+
+    private suspend fun handleIncomingMessage(envelope: Envelope) {
+        runCatching {
+            when (envelope.type) {
+                MessageTypes.QUICK_TOGGLE -> {
+                    val req = QuickTogglePayload.fromJsonObject(envelope.payload)
+                    val result = quickToggleController.handle(req)
+                    sendSafely(result.toEnvelope())
+                    deviceStatusMonitor.refreshNow()
+                }
+
+                MessageTypes.MEDIA_ACTION -> {
+                    val req = MediaActionPayload.fromJsonObject(envelope.payload)
+                    mediaSessionBridge.handleAction(req)
+                }
+
+                MessageTypes.NOTIFICATION_DISMISS -> {
+                    val req = NotificationDismissPayload.fromJsonObject(envelope.payload)
+                    NotificationBridge.dismiss(req.key)
+                }
+
+                MessageTypes.NOTIFICATION_REPLY -> {
+                    val req = NotificationReplyPayload.fromJsonObject(envelope.payload)
+                    NotificationBridge.reply(applicationContext, req.key, req.text)
+                }
+
+                MessageTypes.NOTIFICATION_FILTER_UPDATE -> {
+                    val req = NotificationFilterUpdatePayload.fromJsonObject(envelope.payload)
+                    notificationFilterStore.applyUpdate(req.defaultAllow, req.overrides)
+                }
+            }
+        }.onFailure { err ->
+            if (err is CancellationException) throw err
+        }
+    }
+
     private fun stopConnectionLoop() {
+        stopActiveSession()
         connectionLoopJob?.cancel()
         connectionLoopJob = null
+    }
+
+    private fun stopActiveSession() {
+        activeSessionJob?.cancel()
+        activeSessionJob = null
     }
 
     private fun createNotificationChannel() {

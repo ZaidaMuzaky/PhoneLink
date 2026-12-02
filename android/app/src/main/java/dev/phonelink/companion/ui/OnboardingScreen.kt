@@ -94,6 +94,15 @@ fun OnboardingScreen(
         )
 
         PermissionStatusCard(
+            title = "Notification Access",
+            description = "Powers real-time notifications on GNOME and Now Playing media controls. If disabled on a sideloaded APK, complete 'Allow Restricted Settings' in App Info first.",
+            badgeText = if (status.notificationAccess) "Granted" else "Not granted",
+            isPositive = status.notificationAccess,
+            actionLabel = if (status.notificationAccess) null else "Open Settings",
+            onAction = { PermissionChecker.openNotificationListenerSettings(context) },
+        )
+
+        PermissionStatusCard(
             title = "Do Not Disturb Access",
             description = "Recommended for toggling phone DND from your Fedora desktop.",
             badgeText = if (status.dndAccess) "Granted" else "Not granted",
@@ -157,12 +166,6 @@ fun OnboardingScreen(
 
         HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
         SectionHeader("Upcoming Features")
-
-        UpcomingFeatureCard(
-            title = "Notification Access",
-            description = "NotificationListenerService for real-time phone notifications on GNOME.",
-            badgeText = "Coming in Plan 2",
-        )
 
         UpcomingFeatureCard(
             title = "Accessibility Service",

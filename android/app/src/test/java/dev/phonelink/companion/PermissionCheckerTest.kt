@@ -16,6 +16,7 @@ class PermissionCheckerTest {
             dndAccess = true,
             batteryUnrestricted = true,
             paired = false,
+            notificationAccess = true,
         )
 
         assertFalse(status.isReadyForPhase1Pairing())
@@ -35,15 +36,34 @@ class PermissionCheckerTest {
             dndAccess = false,
             batteryUnrestricted = false,
             paired = false,
+            notificationAccess = false,
         )
 
         assertTrue(status.isReadyForPhase1Pairing())
         assertEquals(
             listOf(
+                OnboardingStep.NOTIFICATION_ACCESS,
                 OnboardingStep.DND_ACCESS,
                 OnboardingStep.BATTERY_UNRESTRICTED,
                 OnboardingStep.PAIR_DESKTOP,
             ),
+            status.missingSteps(),
+        )
+    }
+
+    @Test
+    fun missingNotificationAccessAppearsInMissingStepsAndDoesNotBlockPairing() {
+        val status = OnboardingStatus(
+            postNotifications = true,
+            dndAccess = true,
+            batteryUnrestricted = true,
+            paired = true,
+        )
+
+        assertFalse(status.notificationAccess)
+        assertTrue(status.isReadyForPhase1Pairing())
+        assertEquals(
+            listOf(OnboardingStep.NOTIFICATION_ACCESS),
             status.missingSteps(),
         )
     }
@@ -55,12 +75,14 @@ class PermissionCheckerTest {
             dndAccess = false,
             batteryUnrestricted = false,
             paired = false,
+            notificationAccess = false,
         )
 
         assertFalse(status.isReadyForPhase1Pairing())
         assertEquals(
             listOf(
                 OnboardingStep.POST_NOTIFICATIONS,
+                OnboardingStep.NOTIFICATION_ACCESS,
                 OnboardingStep.DND_ACCESS,
                 OnboardingStep.BATTERY_UNRESTRICTED,
                 OnboardingStep.PAIR_DESKTOP,
@@ -76,6 +98,7 @@ class PermissionCheckerTest {
             dndAccess = true,
             batteryUnrestricted = true,
             paired = true,
+            notificationAccess = true,
         )
 
         assertTrue(status.isReadyForPhase1Pairing())

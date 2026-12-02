@@ -17,6 +17,7 @@ import dev.phonelink.companion.security.IdentityStore
 
 enum class OnboardingStep {
     POST_NOTIFICATIONS,
+    NOTIFICATION_ACCESS,
     DND_ACCESS,
     BATTERY_UNRESTRICTED,
     PAIR_DESKTOP,
@@ -27,6 +28,7 @@ data class OnboardingStatus(
     val dndAccess: Boolean,
     val batteryUnrestricted: Boolean,
     val paired: Boolean,
+    val notificationAccess: Boolean = false,
 ) {
     /**
      * Phase 1 pairing only requires POST_NOTIFICATIONS so that the connectedDevice
@@ -37,6 +39,7 @@ data class OnboardingStatus(
 
     fun missingSteps(): List<OnboardingStep> = buildList {
         if (!postNotifications) add(OnboardingStep.POST_NOTIFICATIONS)
+        if (!notificationAccess) add(OnboardingStep.NOTIFICATION_ACCESS)
         if (!dndAccess) add(OnboardingStep.DND_ACCESS)
         if (!batteryUnrestricted) add(OnboardingStep.BATTERY_UNRESTRICTED)
         if (!paired) add(OnboardingStep.PAIR_DESKTOP)
@@ -66,11 +69,15 @@ object PermissionChecker {
         val batteryUnrestricted =
             powerManager?.isIgnoringBatteryOptimizations(context.packageName) == true
 
+        val notificationAccess =
+            NotificationManagerCompat.getEnabledListenerPackages(context).contains(context.packageName)
+
         return OnboardingStatus(
             postNotifications = postNotifications,
             dndAccess = dndAccess,
             batteryUnrestricted = batteryUnrestricted,
             paired = identityStore.isPaired(),
+            notificationAccess = notificationAccess,
         )
     }
 
@@ -85,6 +92,13 @@ object PermissionChecker {
         val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
             putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
         }
+        if (!startActivitySafely(context, intent)) {
+            openAppInfo(context)
+        }
+    }
+
+    fun openNotificationListenerSettings(context: Context) {
+        val intent = Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
         if (!startActivitySafely(context, intent)) {
             openAppInfo(context)
         }

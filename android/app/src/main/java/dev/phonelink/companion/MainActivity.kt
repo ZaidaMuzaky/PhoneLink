@@ -44,6 +44,7 @@ import dev.phonelink.companion.net.ControlClient
 import dev.phonelink.companion.security.IdentityStore
 import dev.phonelink.companion.security.PinnedDesktop
 import dev.phonelink.companion.service.ConnectionForegroundService
+import dev.phonelink.companion.ui.NotificationFilterScreen
 import dev.phonelink.companion.ui.OnboardingScreen
 import dev.phonelink.companion.ui.PairingScreen
 import dev.phonelink.companion.ui.PermissionChecker
@@ -52,6 +53,7 @@ private enum class AppScreen {
     ONBOARDING,
     PAIRING,
     DASHBOARD,
+    NOTIFICATION_FILTER,
 }
 
 class MainActivity : ComponentActivity() {
@@ -186,6 +188,16 @@ private fun PhoneLinkApp(
                         refreshAll()
                         currentScreen = AppScreen.ONBOARDING
                     },
+                    onOpenNotificationFilter = {
+                        currentScreen = AppScreen.NOTIFICATION_FILTER
+                    },
+                    modifier = contentModifier,
+                )
+            }
+
+            AppScreen.NOTIFICATION_FILTER -> {
+                NotificationFilterScreen(
+                    onBack = { currentScreen = AppScreen.DASHBOARD },
                     modifier = contentModifier,
                 )
             }
@@ -201,6 +213,7 @@ private fun DashboardScreen(
     onDisconnect: () -> Unit,
     onUnpair: () -> Unit,
     onOpenSetup: () -> Unit,
+    onOpenNotificationFilter: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var confirmUnpair by remember { mutableStateOf(false) }
@@ -321,6 +334,13 @@ private fun DashboardScreen(
             modifier = Modifier.fillMaxWidth(),
         ) {
             Text("HyperOS Setup Checklist")
+        }
+
+        OutlinedButton(
+            onClick = onOpenNotificationFilter,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("Per-App Notification Filter")
         }
 
         Spacer(modifier = Modifier.weight(1f))
