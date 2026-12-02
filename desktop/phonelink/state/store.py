@@ -1,0 +1,308 @@
+"""In-memory desktop state store, LRU PNG icon cache, and subscriber dispatch for Plan 2."""
+
+from __future__ import annotations
+
+import base64
+import binascii
+from collections import OrderedDict
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+
+from phonelink.state.models import (
+    MAX_ICON_PNG_BYTES,
+    AppFilterEntry,
+    DeviceStatus,
+    LockState,
+    MediaMetadata,
+    NotificationFilterState,
+    NotificationItem,
+    parse_device_status,
+    parse_lock_state,
+    parse_media_metadata,
+    parse_notification_apps,
+    parse_notification_dismiss,
+    parse_notification_filter_update,
+    parse_notification_post,
+    parse_notification_sync,
+    parse_quick_toggle_state,
+)
+
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+MAX_ICON_CACHE_ENTRIES = 256
+
+
+def _default_device_status() -> DeviceStatus:
+    return DeviceStatus(
+        battery_pct=-1,
+        charging=False,
+        wifi_connected=False,
+        wifi_ssid="",
+        wifi_signal=0,
+        dnd_enabled=False,
+        ringer_mode="normal",
+        dnd_access=False,
+    )
+
+
+def _decode_valid_png(b64_text: str) -> bytes | None:
+    """Decode base64 into bounded PNG bytes, returning None for any corrupt or oversized input."""
+    if not isinstance(b64_text, str):
+        return None
+    cleaned = "".join(b64_text.split())
+    if not cleaned:
+        return None
+    # Bound decoded input size generously before allocating base64 decode output.
+    if len(cleaned) > MAX_ICON_PNG_BYTES * 2:
+        return None
+    try:
+        raw = base64.b64decode(cleaned, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    if not raw or len(raw) > MAX_ICON_PNG_BYTES:
+        return None
+    if not raw.startswith(PNG_MAGIC):
+        return None
+    return raw
+
+
+@dataclass(frozen=True)
+class StoreEvents:
+    """Change summary emitted by `PhoneStateStore` after processing an event."""
+
+    popup_notification: NotificationItem | None = None
+    withdrawn_keys: tuple[str, ...] = ()
+    toggle_error: str | None = None
+    notifications_changed: bool = False
+    status_changed: bool = False
+    lock_changed: bool = False
+    media_changed: bool = False
+    apps_changed: bool = False
+
+
+class PhoneStateStore:
+    """Authoritative desktop view of phone status, media, notifications, and filter state."""
+
+    def __init__(self, *, max_icon_entries: int = MAX_ICON_CACHE_ENTRIES) -> None:
+        self._max_icon_entries = max(1, int(max_icon_entries))
+        self._device_status: DeviceStatus = _default_device_status()
+        self._lock_state: LockState = LockState(locked=False, screen_on=True)
+        self._media_metadata: MediaMetadata = MediaMetadata.inactive()
+        self._notifications: dict[str, NotificationItem] = {}
+        self._sorted_notifications: list[NotificationItem] = []
+        self._filter_state: NotificationFilterState = NotificationFilterState()
+        self._icon_cache: OrderedDict[str, bytes] = OrderedDict()
+        self._subscribers: list[Callable[[StoreEvents], None]] = []
+
+    @property
+    def device_status(self) -> DeviceStatus:
+        """Current phone battery, Wi-Fi, DND, and ringer status."""
+        return self._device_status
+
+    @property
+    def lock_state(self) -> LockState:
+        """Current phone keyguard lock and screen-on state."""
+        return self._lock_state
+
+    @property
+    def media_metadata(self) -> MediaMetadata:
+        """Current Now Playing media session metadata."""
+        return self._media_metadata
+
+    @property
+    def notifications(self) -> list[NotificationItem]:
+        """Active notifications sorted by `post_time` descending, tie-broken by `key`."""
+        return list(self._sorted_notifications)
+
+    @property
+    def filter_state(self) -> NotificationFilterState:
+        """Current per-app notification filter state."""
+        return self._filter_state
+
+    def get_icon_png(self, package_name: str) -> bytes | None:
+        """Return cached PNG bytes for `package_name` (refreshing LRU recency), or None."""
+        png = self._icon_cache.get(package_name)
+        if png is not None:
+            self._icon_cache.move_to_end(package_name)
+        return png
+
+    def subscribe(self, callback: Callable[[StoreEvents], None]) -> Callable[[], None]:
+        """Register a state-change subscriber and return an idempotent unsubscribe handle."""
+        self._subscribers.append(callback)
+
+        def _unsubscribe() -> None:
+            try:
+                self._subscribers.remove(callback)
+            except ValueError:
+                pass
+
+        return _unsubscribe
+
+    def _notify(self, events: StoreEvents) -> None:
+        for callback in list(self._subscribers):
+            callback(events)
+
+    def _cache_icon(self, package_name: str, b64_text: str) -> None:
+        if not package_name:
+            return
+        png = _decode_valid_png(b64_text)
+        if png is None:
+            return
+        if package_name in self._icon_cache:
+            self._icon_cache.move_to_end(package_name)
+        self._icon_cache[package_name] = png
+        while len(self._icon_cache) > self._max_icon_entries:
+            self._icon_cache.popitem(last=False)
+
+    def _rebuild_sorted_notifications(self) -> None:
+        self._sorted_notifications = sorted(
+            self._notifications.values(),
+            key=lambda item: (-item.post_time, item.key),
+        )
+
+    def _update_filter_state(self, default_allow: bool, overrides: dict[str, bool]) -> None:
+        sorted_overrides = {pkg: bool(overrides[pkg]) for pkg in sorted(overrides)}
+        updated_apps = tuple(
+            replace(app, allowed=sorted_overrides.get(app.package_name, default_allow))
+            for app in self._filter_state.apps
+        )
+        self._filter_state = NotificationFilterState(
+            default_allow=default_allow,
+            apps=updated_apps,
+            overrides=sorted_overrides,
+        )
+
+    def apply_message(self, message: dict) -> StoreEvents:
+        """Apply an inbound Plan 2 control message and notify subscribers if state changed."""
+        if not isinstance(message, dict):
+            return StoreEvents()
+
+        msg_type = message.get("type")
+        payload = message.get("payload")
+        events = StoreEvents()
+
+        if msg_type == "device_status":
+            self._device_status = parse_device_status(payload)
+            events = StoreEvents(status_changed=True)
+        elif msg_type == "lock_state":
+            self._lock_state = parse_lock_state(payload)
+            events = StoreEvents(lock_changed=True)
+        elif msg_type == "quick_toggle_state":
+            res = parse_quick_toggle_state(payload)
+            self._device_status = replace(
+                self._device_status,
+                dnd_enabled=res.dnd_enabled,
+                ringer_mode=res.ringer_mode,
+                dnd_access=res.dnd_access,
+            )
+            toggle_error: str | None = None
+            if not res.applied:
+                if res.reason == "missing_dnd_access":
+                    toggle_error = (
+                        "Do Not Disturb Access is required to change this setting. "
+                        "Grant Do Not Disturb Access in PhoneLink Android setup/settings."
+                    )
+                elif res.reason == "unsupported":
+                    toggle_error = f"Phone reported the {res.target} toggle is unsupported."
+                else:
+                    toggle_error = f"Phone could not apply the {res.target} toggle ({res.reason})."
+            events = StoreEvents(status_changed=True, toggle_error=toggle_error)
+        elif msg_type == "media_metadata":
+            self._media_metadata = parse_media_metadata(payload)
+            events = StoreEvents(media_changed=True)
+        elif msg_type == "notification_sync":
+            items = parse_notification_sync(payload)
+            prev_keys = [n.key for n in self._sorted_notifications]
+            new_map: dict[str, NotificationItem] = {}
+            for item in items:
+                self._cache_icon(item.package_name, item.icon_png_b64)
+                new_map[item.key] = item
+            withdrawn = tuple(k for k in prev_keys if k not in new_map)
+            self._notifications = new_map
+            self._rebuild_sorted_notifications()
+            events = StoreEvents(
+                popup_notification=None,
+                withdrawn_keys=withdrawn,
+                notifications_changed=True,
+            )
+        elif msg_type == "notification_post":
+            item = parse_notification_post(payload)
+            self._cache_icon(item.package_name, item.icon_png_b64)
+            existing = self._notifications.get(item.key)
+            if existing is not None and (
+                existing.title,
+                existing.body,
+                existing.post_time,
+            ) == (item.title, item.body, item.post_time):
+                return StoreEvents()
+            self._notifications[item.key] = item
+            self._rebuild_sorted_notifications()
+            events = StoreEvents(
+                popup_notification=item,
+                notifications_changed=True,
+            )
+        elif msg_type == "notification_dismiss":
+            key, _source = parse_notification_dismiss(payload)
+            if key not in self._notifications:
+                return StoreEvents()
+            del self._notifications[key]
+            self._rebuild_sorted_notifications()
+            events = StoreEvents(
+                withdrawn_keys=(key,),
+                notifications_changed=True,
+            )
+        elif msg_type == "notification_apps":
+            filter_state = parse_notification_apps(payload)
+            for app in filter_state.apps:
+                self._cache_icon(app.package_name, app.icon_png_b64)
+            self._filter_state = filter_state
+            events = StoreEvents(apps_changed=True)
+        elif msg_type == "notification_filter_update":
+            default_allow, overrides = parse_notification_filter_update(payload)
+            self._update_filter_state(default_allow, overrides)
+            events = StoreEvents(apps_changed=True)
+        else:
+            return StoreEvents()
+
+        if events != StoreEvents():
+            self._notify(events)
+        return events
+
+    def dismiss_local(self, key: str) -> bool:
+        """Remove `key` from active notifications locally, returning whether it existed."""
+        if key not in self._notifications:
+            return False
+        del self._notifications[key]
+        self._rebuild_sorted_notifications()
+        return True
+
+    def clear_all_local(self) -> list[str]:
+        """Remove all clearable notifications locally and return the removed keys."""
+        removed = [item.key for item in self._sorted_notifications if item.clearable]
+        if not removed:
+            return []
+        for key in removed:
+            self._notifications.pop(key, None)
+        self._rebuild_sorted_notifications()
+        return removed
+
+    def set_filter_local(self, default_allow: bool, overrides: dict[str, bool]) -> None:
+        """Apply a local per-app filter update immediately."""
+        self._update_filter_state(default_allow, overrides)
+
+    def on_disconnected(self) -> StoreEvents:
+        """Clear transient notifications and reset phone status, lock, and media state."""
+        cleared_keys = tuple(item.key for item in self._sorted_notifications)
+        self._notifications.clear()
+        self._sorted_notifications = []
+        self._media_metadata = MediaMetadata.inactive()
+        self._device_status = _default_device_status()
+        self._lock_state = LockState(locked=False, screen_on=True)
+        events = StoreEvents(
+            withdrawn_keys=cleared_keys,
+            notifications_changed=bool(cleared_keys),
+            status_changed=True,
+            lock_changed=True,
+            media_changed=True,
+        )
+        self._notify(events)
+        return events

@@ -1,0 +1,473 @@
+"""Tests for PhoneStateStore, Plan 2 state transitions, icon safety, and subscriptions."""
+
+from __future__ import annotations
+
+import base64
+
+from phonelink.state.models import (
+    MAX_ICON_PNG_BYTES,
+    DeviceStatus,
+    LockState,
+    MediaMetadata,
+    NotificationItem,
+)
+from phonelink.state.store import PhoneStateStore, StoreEvents
+
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+
+
+def _make_png_b64(size: int = 16) -> tuple[bytes, str]:
+    raw = PNG_MAGIC + (b"\x00" * max(0, size - len(PNG_MAGIC)))
+    return raw, base64.b64encode(raw).decode("ascii")
+
+
+def _msg(msg_type: str, payload: dict) -> dict:
+    return {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000001",
+        "type": msg_type,
+        "ts": 1733068800000,
+        "payload": payload,
+    }
+
+
+def _notif_dict(
+    key: str,
+    *,
+    pkg: str = "com.whatsapp",
+    app_name: str = "WhatsApp",
+    title: str = "Alice",
+    body: str = "Hello",
+    post_time: int = 1733068800000,
+    clearable: bool = True,
+    ongoing: bool = False,
+    can_reply: bool = True,
+    reply_label: str = "Reply",
+    icon_png_b64: str = "",
+) -> dict:
+    return {
+        "key": key,
+        "package_name": pkg,
+        "app_name": app_name,
+        "title": title,
+        "body": body,
+        "post_time": post_time,
+        "clearable": clearable,
+        "ongoing": ongoing,
+        "can_reply": can_reply,
+        "reply_label": reply_label,
+        "icon_png_b64": icon_png_b64,
+    }
+
+
+def test_initial_defaults():
+    store = PhoneStateStore()
+    assert store.device_status == DeviceStatus(
+        battery_pct=-1,
+        charging=False,
+        wifi_connected=False,
+        wifi_ssid="",
+        wifi_signal=0,
+        dnd_enabled=False,
+        ringer_mode="normal",
+        dnd_access=False,
+    )
+    assert store.lock_state == LockState(locked=False, screen_on=True)
+    assert store.media_metadata == MediaMetadata.inactive()
+    assert store.notifications == []
+    assert store.filter_state.default_allow is True
+    assert store.filter_state.apps == ()
+    assert store.filter_state.overrides == {}
+
+
+def test_unknown_and_plan1_messages_ignored_safely():
+    store = PhoneStateStore()
+    received: list[StoreEvents] = []
+    store.subscribe(received.append)
+
+    for msg_type in (
+        "hello",
+        "ping",
+        "pong",
+        "quick_toggle",
+        "media_action",
+        "notification_reply",
+        "totally_unknown_type",
+    ):
+        events = store.apply_message(_msg(msg_type, {}))
+        assert events == StoreEvents()
+
+    assert received == []
+
+
+def test_device_status_lock_state_and_media_metadata():
+    store = PhoneStateStore()
+    events_log: list[StoreEvents] = []
+    unsubscribe = store.subscribe(events_log.append)
+
+    e1 = store.apply_message(
+        _msg(
+            "device_status",
+            {
+                "battery_pct": 85,
+                "charging": True,
+                "wifi_connected": True,
+                "wifi_ssid": "Home · 5GHz",
+                "wifi_signal": 3,
+                "dnd_enabled": False,
+                "ringer_mode": "vibrate",
+                "dnd_access": True,
+            },
+        )
+    )
+    assert e1 == StoreEvents(status_changed=True)
+    assert store.device_status.battery_pct == 85
+    assert store.device_status.wifi_ssid == "Home · 5GHz"
+    assert store.device_status.ringer_mode == "vibrate"
+    assert store.device_status.dnd_access is True
+
+    e2 = store.apply_message(_msg("lock_state", {"locked": True, "screen_on": False}))
+    assert e2 == StoreEvents(lock_changed=True)
+    assert store.lock_state == LockState(locked=True, screen_on=False)
+
+    e3 = store.apply_message(
+        _msg(
+            "media_metadata",
+            {
+                "active": True,
+                "package_name": "com.spotify.music",
+                "app_name": "Spotify",
+                "title": "夜に駆ける",
+                "artist": "YOASOBI",
+                "album": "THE BOOK",
+                "playback_state": "playing",
+                "can_play_pause": True,
+                "can_next": True,
+                "can_previous": True,
+            },
+        )
+    )
+    assert e3 == StoreEvents(media_changed=True)
+    assert store.media_metadata.active is True
+    assert store.media_metadata.title == "夜に駆ける"
+
+    unsubscribe()
+    store.apply_message(_msg("lock_state", {"locked": False, "screen_on": True}))
+    assert len(events_log) == 3
+
+
+def test_quick_toggle_state_success_and_missing_dnd_access_revert():
+    store = PhoneStateStore()
+    store.apply_message(
+        _msg(
+            "device_status",
+            {
+                "battery_pct": 70,
+                "charging": False,
+                "wifi_connected": True,
+                "wifi_ssid": "LAN",
+                "wifi_signal": 4,
+                "dnd_enabled": False,
+                "ringer_mode": "normal",
+                "dnd_access": True,
+            },
+        )
+    )
+
+    ok_event = store.apply_message(
+        _msg(
+            "quick_toggle_state",
+            {
+                "target": "dnd",
+                "applied": True,
+                "reason": "ok",
+                "dnd_enabled": True,
+                "ringer_mode": "normal",
+                "dnd_access": True,
+            },
+        )
+    )
+    assert ok_event == StoreEvents(status_changed=True, toggle_error=None)
+    assert store.device_status.dnd_enabled is True
+
+    fail_event = store.apply_message(
+        _msg(
+            "quick_toggle_state",
+            {
+                "target": "dnd",
+                "applied": False,
+                "reason": "missing_dnd_access",
+                "dnd_enabled": False,
+                "ringer_mode": "normal",
+                "dnd_access": False,
+            },
+        )
+    )
+    assert fail_event.status_changed is True
+    assert fail_event.toggle_error is not None
+    assert "Do Not Disturb Access" in fail_event.toggle_error
+    assert store.device_status.dnd_enabled is False
+    assert store.device_status.ringer_mode == "normal"
+    assert store.device_status.dnd_access is False
+
+
+def test_notification_sync_is_silent_and_returns_withdrawn_keys():
+    store = PhoneStateStore()
+    store.apply_message(_msg("notification_post", {"notification": _notif_dict("k1", post_time=100)}))
+    store.apply_message(_msg("notification_post", {"notification": _notif_dict("k2", post_time=200)}))
+
+    sync_events = store.apply_message(
+        _msg(
+            "notification_sync",
+            {
+                "notifications": [
+                    _notif_dict("k2", post_time=200),
+                    _notif_dict("k3", post_time=300),
+                    _notif_dict("k0", post_time=300),
+                ]
+            },
+        )
+    )
+    assert sync_events.popup_notification is None
+    assert sync_events.notifications_changed is True
+    assert sync_events.withdrawn_keys == ("k1",)
+    assert [n.key for n in store.notifications] == ["k0", "k3", "k2"]
+
+
+def test_notification_post_deduplicates_and_updates():
+    store = PhoneStateStore()
+    received: list[StoreEvents] = []
+    store.subscribe(received.append)
+
+    e1 = store.apply_message(
+        _msg("notification_post", {"notification": _notif_dict("k1", title="A", body="B", post_time=100)})
+    )
+    assert e1.popup_notification is not None
+    assert e1.popup_notification.key == "k1"
+    assert e1.notifications_changed is True
+
+    # Identical (title, body, post_time) is deduplicated -> no popup, no change.
+    e2 = store.apply_message(
+        _msg("notification_post", {"notification": _notif_dict("k1", title="A", body="B", post_time=100)})
+    )
+    assert e2 == StoreEvents()
+    assert len(received) == 1
+
+    # Updated body triggers popup and updates stored item.
+    e3 = store.apply_message(
+        _msg("notification_post", {"notification": _notif_dict("k1", title="A", body="B2", post_time=101)})
+    )
+    assert e3.popup_notification is not None
+    assert e3.popup_notification.body == "B2"
+    assert e3.notifications_changed is True
+    assert len(received) == 2
+    assert store.notifications[0].body == "B2"
+
+
+def test_notification_dismiss_idempotent_and_local_methods():
+    store = PhoneStateStore()
+    received: list[StoreEvents] = []
+    store.subscribe(received.append)
+
+    store.apply_message(
+        _msg("notification_post", {"notification": _notif_dict("k1", post_time=100, clearable=True)})
+    )
+    store.apply_message(
+        _msg("notification_post", {"notification": _notif_dict("k2", post_time=200, clearable=False)})
+    )
+    store.apply_message(
+        _msg("notification_post", {"notification": _notif_dict("k3", post_time=300, clearable=True)})
+    )
+    received.clear()
+
+    d1 = store.apply_message(_msg("notification_dismiss", {"key": "k1", "source": "android"}))
+    assert d1 == StoreEvents(notifications_changed=True, withdrawn_keys=("k1",))
+    assert len(received) == 1
+
+    # Idempotent when already absent.
+    d2 = store.apply_message(_msg("notification_dismiss", {"key": "k1", "source": "android"}))
+    assert d2 == StoreEvents()
+    assert len(received) == 1
+
+    assert store.dismiss_local("k3") is True
+    assert store.dismiss_local("k3") is False
+
+    # Re-add clearable items and test clear_all_local keeps non-clearable k2.
+    store.apply_message(
+        _msg("notification_post", {"notification": _notif_dict("k4", post_time=400, clearable=True)})
+    )
+    removed = store.clear_all_local()
+    assert removed == ["k4"]
+    assert [n.key for n in store.notifications] == ["k2"]
+
+
+def test_notification_apps_filter_update_and_set_filter_local():
+    store = PhoneStateStore()
+    _, png_b64 = _make_png_b64(32)
+
+    e1 = store.apply_message(
+        _msg(
+            "notification_apps",
+            {
+                "default_allow": True,
+                "apps": [
+                    {
+                        "package_name": "com.whatsapp",
+                        "app_name": "WhatsApp",
+                        "allowed": True,
+                        "icon_png_b64": png_b64,
+                    },
+                    {
+                        "package_name": "com.instagram.android",
+                        "app_name": "Instagram",
+                        "allowed": False,
+                        "icon_png_b64": "",
+                    },
+                ],
+            },
+        )
+    )
+    assert e1 == StoreEvents(apps_changed=True)
+    assert store.get_icon_png("com.whatsapp") is not None
+    assert store.filter_state.overrides == {"com.instagram.android": False}
+
+    e2 = store.apply_message(
+        _msg(
+            "notification_filter_update",
+            {
+                "default_allow": False,
+                "overrides": {"com.whatsapp": True},
+            },
+        )
+    )
+    assert e2 == StoreEvents(apps_changed=True)
+    assert store.filter_state.default_allow is False
+    allowed_map = {a.package_name: a.allowed for a in store.filter_state.apps}
+    assert allowed_map == {"com.whatsapp": True, "com.instagram.android": False}
+
+    store.set_filter_local(True, {"com.whatsapp": False})
+    assert store.filter_state.default_allow is True
+    assert store.filter_state.overrides == {"com.whatsapp": False}
+    allowed_map2 = {a.package_name: a.allowed for a in store.filter_state.apps}
+    assert allowed_map2 == {"com.whatsapp": False, "com.instagram.android": True}
+
+
+def test_corrupt_and_oversized_icons_ignored_and_lru_eviction():
+    store = PhoneStateStore()
+
+    # Corrupt base64, empty, non-PNG, and oversized PNG (> 32_768) never raise.
+    for idx, bad_b64 in enumerate(
+        [
+            "",
+            "not-valid-base64!!!",
+            base64.b64encode(b"GIF89a12345").decode("ascii"),
+            _make_png_b64(MAX_ICON_PNG_BYTES + 1)[1],
+        ]
+    ):
+        pkg = f"com.bad.app{idx}"
+        store.apply_message(
+            _msg(
+                "notification_post",
+                {"notification": _notif_dict(f"bad-{idx}", pkg=pkg, icon_png_b64=bad_b64)},
+            )
+        )
+        assert store.get_icon_png(pkg) is None
+
+    # Exact MAX_ICON_PNG_BYTES PNG is accepted.
+    exact_raw, exact_b64 = _make_png_b64(MAX_ICON_PNG_BYTES)
+    store.apply_message(
+        _msg(
+            "notification_post",
+            {"notification": _notif_dict("exact", pkg="com.exact", icon_png_b64=exact_b64)},
+        )
+    )
+    assert store.get_icon_png("com.exact") == exact_raw
+
+    # LRU cache cap at 256: inserting 256 more entries should evict unless touched.
+    # Touch com.exact via get_icon_png after inserting 255 entries so com.exact stays,
+    # and pkg_0 (inserted right after) becomes the oldest and gets evicted on #256.
+    for i in range(255):
+        _, b64 = _make_png_b64(16)
+        store.apply_message(
+            _msg(
+                "notification_post",
+                {"notification": _notif_dict(f"lru-{i}", pkg=f"com.lru.{i}", icon_png_b64=b64)},
+            )
+        )
+    assert store.get_icon_png("com.exact") == exact_raw  # refreshes com.exact to MRU
+
+    _, b64_last = _make_png_b64(16)
+    store.apply_message(
+        _msg(
+            "notification_post",
+            {"notification": _notif_dict("lru-255", pkg="com.lru.255", icon_png_b64=b64_last)},
+        )
+    )
+    assert store.get_icon_png("com.exact") == exact_raw
+    assert store.get_icon_png("com.lru.0") is None
+    assert store.get_icon_png("com.lru.255") is not None
+
+
+def test_on_disconnected_resets_transient_state_and_notifies():
+    store = PhoneStateStore()
+    received: list[StoreEvents] = []
+    store.subscribe(received.append)
+
+    store.apply_message(
+        _msg(
+            "device_status",
+            {
+                "battery_pct": 90,
+                "charging": True,
+                "wifi_connected": True,
+                "wifi_ssid": "Office",
+                "wifi_signal": 4,
+                "dnd_enabled": True,
+                "ringer_mode": "silent",
+                "dnd_access": True,
+            },
+        )
+    )
+    store.apply_message(_msg("lock_state", {"locked": True, "screen_on": False}))
+    store.apply_message(
+        _msg(
+            "media_metadata",
+            {
+                "active": True,
+                "package_name": "com.spotify.music",
+                "app_name": "Spotify",
+                "title": "Song",
+                "artist": "Artist",
+                "album": "Album",
+                "playback_state": "playing",
+                "can_play_pause": True,
+                "can_next": True,
+                "can_previous": True,
+            },
+        )
+    )
+    store.apply_message(_msg("notification_post", {"notification": _notif_dict("k1", post_time=10)}))
+    store.apply_message(_msg("notification_post", {"notification": _notif_dict("k2", post_time=20)}))
+    received.clear()
+
+    ev = store.on_disconnected()
+    assert len(received) == 1
+    assert received[0] == ev
+    assert set(ev.withdrawn_keys) == {"k1", "k2"}
+    assert ev.notifications_changed is True
+    assert ev.status_changed is True
+    assert ev.lock_changed is True
+    assert ev.media_changed is True
+    assert store.notifications == []
+    assert store.media_metadata == MediaMetadata.inactive()
+    assert store.lock_state == LockState(locked=False, screen_on=True)
+    assert store.device_status == DeviceStatus(
+        battery_pct=-1,
+        charging=False,
+        wifi_connected=False,
+        wifi_ssid="",
+        wifi_signal=0,
+        dnd_enabled=False,
+        ringer_mode="normal",
+        dnd_access=False,
+    )
