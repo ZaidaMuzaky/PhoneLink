@@ -28,15 +28,22 @@
 - [x] **Task 6: Android `connectedDevice` FGS, `BootReceiver`, HyperOS 3 Onboarding & Pure-FOSS QR UI**
   - Created `ConnectionForegroundService`, `BootReceiver`, `PermissionChecker`, `OnboardingScreen`, `PairingScreen` (pure-FOSS CameraX + ZXing QR scanner + manual SAS confirmation dialog), `MainActivity` paired dashboard, manifest registrations, and `PermissionCheckerTest`.
   - Tests & APK verified on host: `cd android && ./gradlew -Dorg.gradle.java.home=/home/helel/.local/opt/jdk-21 testDebugUnitTest assembleDebug` → `BUILD SUCCESSFUL in 38s`, `13 passed` (`FrameCodecTest` 6 + `PairingPayloadTest` 3 + `PermissionCheckerTest` 4), `android/app/build/outputs/apk/debug/app-debug.apk` (27 MB) assembled cleanly.
-- [ ] **Task 7: End-to-End Real-Hardware Verification (Fedora 45 + Xiaomi 12 HyperOS 3)**
+- [x] **Task 7: End-to-End Real-Hardware Verification (Fedora 45 + Xiaomi 12 HyperOS 3)**
+  - Verified live on Fedora Workstation 45 + Xiaomi 12 (HyperOS 3):
+    1. QR pairing → mutual TLS 1.3 connected cleanly.
+    2. Manual both-side SAS pairing → matched 6-digit SAS code and connected after confirming on both devices.
+    3. Wi-Fi toggle off/on on Xiaomi 12 → auto-reconnected.
+    4. Phone reboot reconnect (`BootReceiver` + HyperOS Autostart & Battery "No restrictions") → auto-reconnected.
+    5. GNOME Wayland lifecycle (hide-on-close, reopen from GNOME Dash, laptop suspend/resume reconnect, `Ctrl+Q` quit) → passed.
 
 ## Real-Hardware Verification Status
-- **Fedora Workstation 45:** Not yet verified end-to-end (Task 7).
-- **Xiaomi 12 (HyperOS 3):** Not yet verified end-to-end (Task 7).
+- **Fedora Workstation 45:** Verified end-to-end for Phase 1 Plan 1 (Task 7 passed).
+- **Xiaomi 12 (HyperOS 3):** Verified end-to-end for Phase 1 Plan 1 (Task 7 passed).
 
 ## Key Decisions & Gotchas
 - Portable Eclipse Temurin JDK 21 (`~/.local/opt/jdk-21`) is used on Fedora 45 because `java-21-openjdk-devel` is not available as a system RPM; pass `-Dorg.gradle.java.home=/home/helel/.local/opt/jdk-21` to `./gradlew` so Gradle doesn't pick up Fedora 45's system OpenJDK 25.
+- On Xiaomi HyperOS 3, `adb install` requires enabling **Developer Options → Install via USB** (or pushing the `.apk` to `/sdcard/Download/` and installing via Xiaomi Files); otherwise `adb` returns `INSTALL_FAILED_USER_RESTRICTED`.
 - Canonical wire JSON uses `separators=(",", ":")`, `ensure_ascii=False`, integers only, and fixed envelope key order `v, id, type, ts, payload` (`MAX_FRAME_BYTES = 1_048_576`).
 
 ## Next Task
-- **Task 7:** End-to-End Real-Hardware Verification on Fedora 45 + Xiaomi 12 HyperOS 3 (install desktop launchers via `./scripts/setup-fedora.sh`, install `app-debug.apk` on Xiaomi 12, verify QR pairing, manual both-side SAS pairing, Wi-Fi toggle reconnect, phone reboot reconnect, GNOME Dash reopen, suspend/resume, and `Ctrl+Q`).
+- **Phase 1, Plan 2:** Notifications, Per-App Notification Filter, Device Status / Quick Toggles (Battery, Wi-Fi, DND, Mute/Ring), Now Playing media controls, and native GNOME `GNotification` + Login Autostart toggle.
