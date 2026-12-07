@@ -462,4 +462,36 @@ def test_main_window_controls_echo_guard_and_state_views():
     win.set_connection_status(False, None, has_paired_devices=False)
     assert "No Phone Paired" in win._screen_status_page.get_title()
 
+    # Ampersands and angle brackets in SSIDs, row titles, and app names must disable markup.
+    win.set_connection_status(True, "A & B <Phone>")
+    win.set_device_status(
+        DeviceStatus(
+            battery_pct=90,
+            charging=False,
+            wifi_connected=True,
+            wifi_ssid="Home & Office <5G>",
+            wifi_signal=4,
+            dnd_enabled=False,
+            ringer_mode="normal",
+            dnd_access=True,
+        )
+    )
+    assert win._summary_lock_row.get_use_markup() is False
+    assert win._summary_sound_row.get_use_markup() is False
+    assert win._summary_wifi_row.get_use_markup() is False
+    assert "Home & Office <5G>" in win._summary_wifi_row.get_subtitle()
+
+    dlg_special = win.present_filter_dialog(
+        NotificationFilterState(
+            default_allow=True,
+            apps=(AppFilterEntry("com.example.docs", "Docs & Sheets <Work>", True, ""),),
+            overrides={},
+        ),
+        lambda _pkg: None,
+        lambda _d, _o: None,
+    )
+    row_special = dlg_special._app_rows["com.example.docs"]
+    assert row_special.get_use_markup() is False
+    assert row_special.get_title() == "Docs & Sheets <Work>"
+
     win.destroy()

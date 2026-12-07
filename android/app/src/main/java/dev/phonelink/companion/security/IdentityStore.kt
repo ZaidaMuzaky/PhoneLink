@@ -2,9 +2,11 @@ package dev.phonelink.companion.security
 
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyInfo
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import java.math.BigInteger
+import java.security.KeyFactory
 import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.security.MessageDigest
@@ -15,6 +17,9 @@ import java.security.spec.ECGenParameterSpec
 import java.util.Date
 import java.util.Locale
 import javax.security.auth.x500.X500Principal
+
+internal fun supportsTlsClientSigning(digests: Array<String>): Boolean =
+    digests.contains(KeyProperties.DIGEST_NONE) && digests.contains(KeyProperties.DIGEST_SHA256)
 
 data class ClientIdentity(
     val alias: String,
@@ -51,6 +56,10 @@ class IdentityStore(context: Context) {
     fun getOrCreateClientIdentity(): ClientIdentity {
         val keyStore = loadAndroidKeyStore()
         if (!keyStore.containsAlias(CLIENT_KEY_ALIAS)) {
+            generateClientKeyPair()
+        } else if (!existingKeySupportsTlsSigning(keyStore)) {
+            runCatching { keyStore.deleteEntry(CLIENT_KEY_ALIAS) }
+            clearPairing()
             generateClientKeyPair()
         }
         val cert = keyStore.getCertificate(CLIENT_KEY_ALIAS) as? X509Certificate
@@ -131,6 +140,17 @@ class IdentityStore(context: Context) {
     private fun loadAndroidKeyStore(): KeyStore =
         KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
 
+    private fun existingKeySupportsTlsSigning(keyStore: KeyStore): Boolean {
+        val privateKey = runCatching {
+            keyStore.getKey(CLIENT_KEY_ALIAS, null) as? PrivateKey
+        }.getOrNull() ?: return false
+        val keyInfo = runCatching {
+            KeyFactory.getInstance(privateKey.algorithm, ANDROID_KEYSTORE)
+                .getKeySpec(privateKey, KeyInfo::class.java)
+        }.getOrNull() ?: return false
+        return supportsTlsClientSigning(keyInfo.digests)
+    }
+
     private fun generateClientKeyPair() {
         val nowMs = System.currentTimeMillis()
         val notBefore = Date(nowMs - CLOCK_SKEW_MS)
@@ -140,6 +160,7 @@ class IdentityStore(context: Context) {
         val spec = KeyGenParameterSpec.Builder(CLIENT_KEY_ALIAS, KeyProperties.PURPOSE_SIGN)
             .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
             .setDigests(
+                KeyProperties.DIGEST_NONE,
                 KeyProperties.DIGEST_SHA256,
                 KeyProperties.DIGEST_SHA384,
                 KeyProperties.DIGEST_SHA512,

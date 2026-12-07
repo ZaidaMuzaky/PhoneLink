@@ -127,6 +127,7 @@ class NotificationFilterDialog(Adw.Dialog):
                 empty_row = Adw.ActionRow(
                     title="No Apps Available",
                     subtitle="Connect your phone to load its notification app catalog.",
+                    use_markup=False,
                 )
                 self._apps_group.add(empty_row)
                 self._group_rows.append(empty_row)
@@ -137,6 +138,7 @@ class NotificationFilterDialog(Adw.Dialog):
                 row = Adw.SwitchRow(
                     title=display_name,
                     subtitle=entry.package_name,
+                    use_markup=False,
                 )
                 icon_img = make_app_image(
                     icon_lookup(entry.package_name),

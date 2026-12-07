@@ -21,8 +21,13 @@ import kotlinx.coroutines.sync.withLock
 import java.net.Inet4Address
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import kotlin.coroutines.resume
+
+internal fun safeExecutor(delegate: Executor): Executor = Executor { command ->
+    runCatching { delegate.execute(command) }
+}
 
 data class DiscoveredHost(
     val host: String,
@@ -38,6 +43,11 @@ class DiscoveryClient(context: Context) {
     private val wifiManager = appContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
     private val connectivityManager =
         appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+    private val nsdCallbackExecutor: Executor = safeExecutor(
+        Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "phonelink-nsd-cb").apply { isDaemon = true }
+        },
+    )
 
     fun discover(
         expectedFpPrefix: String,
@@ -50,7 +60,6 @@ class DiscoveryClient(context: Context) {
         }
         val cleanups = CopyOnWriteArrayList<() -> Unit>()
         val resolveMutex = Mutex()
-        val callbackExecutor = Executors.newSingleThreadExecutor()
 
         val discoveryListener = object : NsdManager.DiscoveryListener {
             override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
@@ -91,7 +100,7 @@ class DiscoveryClient(context: Context) {
                     runCatching {
                         nsdManager.registerServiceInfoCallback(
                             serviceInfo,
-                            callbackExecutor,
+                            nsdCallbackExecutor,
                             infoCallback,
                         )
                         cleanups.add {
@@ -122,7 +131,6 @@ class DiscoveryClient(context: Context) {
 
         if (!started) {
             runCatching { if (multicastLock.isHeld) multicastLock.release() }
-            callbackExecutor.shutdownNow()
             close()
             return@callbackFlow
         }
@@ -138,7 +146,6 @@ class DiscoveryClient(context: Context) {
             cleanups.clear()
             runCatching { nsdManager.stopServiceDiscovery(discoveryListener) }
             runCatching { if (multicastLock.isHeld) multicastLock.release() }
-            callbackExecutor.shutdownNow()
         }
     }
 

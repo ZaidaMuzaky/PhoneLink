@@ -61,6 +61,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val identityStore = IdentityStore(applicationContext)
+        runCatching { identityStore.getOrCreateClientIdentity() }
         val controlClient = ControlClient(identityStore)
 
         setContent {
@@ -110,7 +111,7 @@ private fun PhoneLinkApp(
 
     LaunchedEffect(Unit) {
         if (identityStore.isPaired() &&
-            ConnectionForegroundService.connectionState.value is ConnectionState.Disconnected
+            ConnectionForegroundService.connectionState.value !is ConnectionState.Connected
         ) {
             runCatching { ConnectionForegroundService.start(context) }
         }

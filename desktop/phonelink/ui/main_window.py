@@ -226,26 +226,27 @@ class MainWindow(Adw.ApplicationWindow):
         page = Adw.PreferencesPage()
 
         summary_group = Adw.PreferencesGroup(title="Phone Summary")
-        self._summary_conn_row = Adw.ActionRow(title="Connection", subtitle="Disconnected")
+        self._summary_conn_row = Adw.ActionRow(title="Connection", subtitle="Disconnected", use_markup=False)
         summary_group.add(self._summary_conn_row)
 
-        self._summary_battery_row = Adw.ActionRow(title="Battery", subtitle="Unavailable")
+        self._summary_battery_row = Adw.ActionRow(title="Battery", subtitle="Unavailable", use_markup=False)
         summary_group.add(self._summary_battery_row)
 
-        self._summary_wifi_row = Adw.ActionRow(title="Wi-Fi", subtitle="Unavailable")
+        self._summary_wifi_row = Adw.ActionRow(title="Wi-Fi", subtitle="Unavailable", use_markup=False)
         summary_group.add(self._summary_wifi_row)
 
-        self._summary_lock_row = Adw.ActionRow(title="Screen & Lock", subtitle="Unknown")
+        self._summary_lock_row = Adw.ActionRow(title="Screen & Lock", subtitle="Unknown", use_markup=False)
         summary_group.add(self._summary_lock_row)
 
-        self._summary_sound_row = Adw.ActionRow(title="Sound & Do Not Disturb", subtitle="Unknown")
+        self._summary_sound_row = Adw.ActionRow(title="Sound & Do Not Disturb", subtitle="Unknown", use_markup=False)
         summary_group.add(self._summary_sound_row)
         page.add(summary_group)
 
-        actions_group = Adw.PreferencesGroup(title="Pairing & Devices")
+        actions_group = Adw.PreferencesGroup(title="Pairing and Devices")
         manage_row = Adw.ActionRow(
             title="Pair or Manage Devices",
             subtitle="Open QR code and manual 6-digit pairing window",
+            use_markup=False,
         )
         manage_btn = Gtk.Button(label="Open Pairing")
         manage_btn.set_valign(Gtk.Align.CENTER)
