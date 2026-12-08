@@ -431,7 +431,10 @@ class ControlServer:
         """Stop accepting new connections and close all active sockets."""
         if self._server is not None:
             self._server.close()
+            if hasattr(self._server, "close_clients"):
+                self._server.close_clients()
+        await self.reset_connections()
+        if self._server is not None:
             with contextlib.suppress(Exception):
                 await self._server.wait_closed()
             self._server = None
-        await self.reset_connections()

@@ -1104,3 +1104,60 @@ async def test_server_accepts_multiple_pinned_minimal_client_certs_with_same_cn(
         assert rejected
     finally:
         await server.stop()
+
+
+async def test_server_stop_closes_active_connections_without_hanging(tmp_path: Path):
+    desktop_id = load_or_create_identity(tmp_path / "desktop")
+    phone_id = load_or_create_identity(tmp_path / "phone")
+    trust = TrustStore(tmp_path / "trusted.json")
+    trust.pin(phone_id.sha256_hex, "Xiaomi 12", phone_id.cert_pem)
+    pairing = PairingSession()
+
+    async def on_message(msg: dict) -> None:
+        pass
+
+    async def on_conn_change(connected: bool, device_id: str | None) -> None:
+        pass
+
+    async def on_manual_confirm(device_id: str, device_name: str, code: str) -> bool:
+        return False
+
+    server = ControlServer(
+        identity=desktop_id,
+        trust_store=trust,
+        pairing=pairing,
+        on_message=on_message,
+        on_connection_change=on_conn_change,
+        on_manual_confirm_request=on_manual_confirm,
+        ping_interval=10.0,
+        idle_timeout=30.0,
+        handshake_timeout=1.0,
+    )
+    port = await server.start(host="127.0.0.1", port=0)
+    mtls_ctx = _make_client_ssl_ctx(desktop_id, phone_id, tmp_path)
+    reader, writer = await asyncio.open_connection("127.0.0.1", port, ssl=mtls_ctx)
+    try:
+        await _send_frame(
+            writer,
+            _envelope(
+                "hello",
+                {
+                    "channel": "control",
+                    "session_id": "sess-stop",
+                    "device_id": phone_id.sha256_hex,
+                    "device_name": "Xiaomi 12",
+                    "app_version": "0.1.0",
+                    "capabilities": [],
+                },
+            ),
+        )
+        server_hello = await asyncio.wait_for(read_frame(reader), timeout=1.0)
+        assert server_hello["type"] == "hello"
+
+        await asyncio.wait_for(server.stop(), timeout=1.0)
+
+        with pytest.raises((ProtocolError, ConnectionError, ssl.SSLError)):
+            await asyncio.wait_for(read_frame(reader), timeout=1.0)
+    finally:
+        writer.close()
+        await asyncio.gather(writer.wait_closed(), return_exceptions=True)

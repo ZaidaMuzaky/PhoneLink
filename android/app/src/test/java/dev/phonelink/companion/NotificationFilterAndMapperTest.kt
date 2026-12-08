@@ -5,6 +5,7 @@ import dev.phonelink.companion.notifications.NotificationMapper
 import dev.phonelink.companion.notifications.RawNotificationData
 import dev.phonelink.companion.notifications.SELF_PACKAGE
 import dev.phonelink.companion.notifications.buildBoundedNotificationAppsPayload
+import dev.phonelink.companion.notifications.shouldRequestNotificationRebind
 import dev.phonelink.companion.protocol.AppFilterEntryPayload
 import dev.phonelink.companion.protocol.FrameCodec
 import dev.phonelink.companion.protocol.NotificationItemPayload
@@ -210,5 +211,13 @@ class NotificationFilterAndMapperTest {
         assertEquals("", bounded.apps[0].iconPngB64)
         assertEquals("", bounded.apps[1].iconPngB64)
         assertEquals(validIcon, bounded.apps[2].iconPngB64)
+    }
+
+    @Test
+    fun shouldRequestNotificationRebindOnlyWhenDisconnectedWithAccess() {
+        assertTrue(shouldRequestNotificationRebind(listenerConnected = false, hasNotificationAccess = true))
+        assertFalse(shouldRequestNotificationRebind(listenerConnected = true, hasNotificationAccess = true))
+        assertFalse(shouldRequestNotificationRebind(listenerConnected = false, hasNotificationAccess = false))
+        assertFalse(shouldRequestNotificationRebind(listenerConnected = true, hasNotificationAccess = false))
     }
 }

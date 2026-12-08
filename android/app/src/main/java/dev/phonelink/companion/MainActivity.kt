@@ -41,6 +41,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import dev.phonelink.companion.net.ConnectionState
 import dev.phonelink.companion.net.ControlClient
+import dev.phonelink.companion.notifications.NotificationBridge
 import dev.phonelink.companion.security.IdentityStore
 import dev.phonelink.companion.security.PinnedDesktop
 import dev.phonelink.companion.service.ConnectionForegroundService
@@ -74,6 +75,11 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        NotificationBridge.requestRebindIfNeeded(applicationContext)
     }
 }
 

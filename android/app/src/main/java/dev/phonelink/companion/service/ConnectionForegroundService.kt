@@ -92,6 +92,7 @@ class ConnectionForegroundService : Service() {
         controlClient = ControlClient(identityStore, onMessage = ::handleIncomingMessage)
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         createNotificationChannel()
+        NotificationBridge.requestRebindIfNeeded(applicationContext)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -312,6 +313,7 @@ class ConnectionForegroundService : Service() {
                 }
             }
 
+            NotificationBridge.requestRebindIfNeeded(applicationContext)
             pushAppsAndSyncSnapshot()
         }
     }

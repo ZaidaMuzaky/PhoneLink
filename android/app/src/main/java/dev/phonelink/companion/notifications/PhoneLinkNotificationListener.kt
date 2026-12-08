@@ -3,11 +3,13 @@ package dev.phonelink.companion.notifications
 import android.app.Notification
 import android.app.PendingIntent
 import android.app.RemoteInput
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import androidx.core.app.NotificationManagerCompat
 import dev.phonelink.companion.protocol.NotificationItemPayload
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -31,10 +33,33 @@ private data class ExtractedNotification(
     val replyAction: Pair<PendingIntent, RemoteInput>?,
 )
 
+internal fun shouldRequestNotificationRebind(
+    listenerConnected: Boolean,
+    hasNotificationAccess: Boolean,
+): Boolean = !listenerConnected && hasNotificationAccess
+
 object NotificationBridge {
 
     private val _isConnected = MutableStateFlow(false)
     val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
+
+    fun requestRebindIfNeeded(context: Context): Boolean {
+        val appContext = context.applicationContext ?: context
+        val hasAccess = NotificationManagerCompat
+            .getEnabledListenerPackages(appContext)
+            .contains(appContext.packageName)
+        if (!shouldRequestNotificationRebind(isConnected.value, hasAccess)) {
+            return false
+        }
+        val component = ComponentName(
+            appContext,
+            PhoneLinkNotificationListener::class.java,
+        )
+        return runCatching {
+            NotificationListenerService.requestRebind(component)
+            true
+        }.getOrDefault(false)
+    }
 
     private val _events = MutableSharedFlow<NotificationBridgeEvent>(
         replay = 0,
