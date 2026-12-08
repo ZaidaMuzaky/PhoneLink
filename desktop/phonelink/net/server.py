@@ -81,6 +81,9 @@ class ControlServer:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.minimum_version = ssl.TLSVersion.TLSv1_3
         ctx.verify_mode = ssl.CERT_OPTIONAL
+        # Match pinned self-signed leaf certs directly even when multiple Android devices
+        # share the same Subject CN without SKI/AKI extensions (OpenSSL 4.x strict lookup).
+        ctx.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
 
         with tempfile.TemporaryDirectory(prefix="phonelink-tls-") as tmpdir:
             tmp_path = Path(tmpdir)

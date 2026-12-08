@@ -947,3 +947,160 @@ async def test_server_on_pairing_complete_fires_after_qr_and_manual_pairing(tmp_
         assert pairing_complete_snapshots == [1, 2]
     finally:
         await server.stop()
+
+
+def _make_minimal_android_identity(cn: str = "PhoneLink Android Client") -> DeviceIdentity:
+    from datetime import datetime, timedelta, timezone
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    private_key = ec.generate_private_key(ec.SECP256R1())
+    now = datetime.now(timezone.utc)
+    subj = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subj)
+        .issuer_name(issuer)
+        .public_key(private_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=5))
+        .not_valid_after(now + timedelta(days=3650))
+        .sign(private_key, hashes.SHA256())
+    )
+    cert_pem = cert.public_bytes(serialization.Encoding.PEM)
+    key_pem = private_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+    return DeviceIdentity(
+        cert_pem=cert_pem,
+        key_pem=key_pem,
+        sha256_hex=cert.fingerprint(hashes.SHA256()).hex().lower(),
+    )
+
+
+async def test_server_accepts_multiple_pinned_minimal_client_certs_with_same_cn(tmp_path: Path):
+    desktop_id = load_or_create_identity(tmp_path / "desktop")
+    phone_old = _make_minimal_android_identity("PhoneLink Android Client")
+    phone_new = _make_minimal_android_identity("PhoneLink Android Client")
+    phone_live = _make_minimal_android_identity("PhoneLink Android Client")
+    phone_unpinned = _make_minimal_android_identity("PhoneLink Android Client")
+
+    trust = TrustStore(tmp_path / "trusted.json")
+    trust.pin(phone_old.sha256_hex, "Xiaomi Old", phone_old.cert_pem)
+    trust.pin(phone_new.sha256_hex, "Xiaomi New", phone_new.cert_pem)
+    pairing = PairingSession()
+
+    async def on_message(msg: dict) -> None:
+        pass
+
+    async def on_conn_change(connected: bool, device_id: str | None) -> None:
+        pass
+
+    async def on_manual_confirm(device_id: str, device_name: str, code: str) -> bool:
+        return False
+
+    server = ControlServer(
+        identity=desktop_id,
+        trust_store=trust,
+        pairing=pairing,
+        on_message=on_message,
+        on_connection_change=on_conn_change,
+        on_manual_confirm_request=on_manual_confirm,
+        ping_interval=0.5,
+        idle_timeout=2.0,
+        handshake_timeout=1.0,
+        pair_fail_backoff=0.01,
+    )
+    port = await server.start(host="127.0.0.1", port=0)
+    try:
+        async def _connect_and_hello(client_id: DeviceIdentity, session_id: str) -> None:
+            ctx = _make_client_ssl_ctx(desktop_id, client_id, tmp_path)
+            reader, writer = await asyncio.open_connection("127.0.0.1", port, ssl=ctx)
+            try:
+                await _send_frame(
+                    writer,
+                    _envelope(
+                        "hello",
+                        {
+                            "channel": "control",
+                            "session_id": session_id,
+                            "device_id": client_id.sha256_hex,
+                            "device_name": "Xiaomi 12",
+                            "app_version": "0.1.0",
+                            "capabilities": [],
+                        },
+                    ),
+                )
+                server_hello = await asyncio.wait_for(read_frame(reader), timeout=1.0)
+                assert server_hello["type"] == "hello"
+                assert server_hello["payload"]["device_id"] == desktop_id.sha256_hex
+            finally:
+                writer.close()
+                await asyncio.gather(writer.wait_closed(), return_exceptions=True)
+
+        await _connect_and_hello(phone_old, "sess-old")
+        await _connect_and_hello(phone_new, "sess-new")
+
+        # Live QR pairing with another minimal identity sharing the same CN
+        bundle = pairing.start(desktop_id, port=port, host="fedora-test", ips=["127.0.0.1"])
+        token = json.loads(bundle.qr_json)["token"]
+        certless_ctx = _make_client_ssl_ctx(desktop_id, None)
+        reader, writer = await asyncio.open_connection("127.0.0.1", port, ssl=certless_ctx)
+        try:
+            await _send_frame(
+                writer,
+                _envelope(
+                    "pair_request",
+                    {
+                        "mode": "qr",
+                        "credential": token,
+                        "device_id": phone_live.sha256_hex,
+                        "device_name": "Xiaomi Live",
+                        "client_cert_pem": phone_live.cert_pem.decode("utf-8"),
+                    },
+                ),
+            )
+            result = await asyncio.wait_for(read_frame(reader), timeout=1.0)
+            assert result["type"] == "pair_result"
+            assert result["payload"]["accepted"] is True
+        finally:
+            writer.close()
+            await asyncio.gather(writer.wait_closed(), return_exceptions=True)
+
+        await _connect_and_hello(phone_live, "sess-live")
+
+        # Unpinned client cert with same CN must still be rejected
+        unpinned_ctx = _make_client_ssl_ctx(desktop_id, phone_unpinned, tmp_path)
+        rejected = False
+        try:
+            r_unp, w_unp = await asyncio.open_connection("127.0.0.1", port, ssl=unpinned_ctx)
+            try:
+                await _send_frame(
+                    w_unp,
+                    _envelope(
+                        "hello",
+                        {
+                            "channel": "control",
+                            "session_id": "sess-unpinned",
+                            "device_id": phone_unpinned.sha256_hex,
+                            "device_name": "Rogue",
+                            "app_version": "0.1.0",
+                            "capabilities": [],
+                        },
+                    ),
+                )
+                with pytest.raises((ProtocolError, ConnectionError, ssl.SSLError)):
+                    await asyncio.wait_for(read_frame(r_unp), timeout=1.0)
+                rejected = True
+            finally:
+                w_unp.close()
+                await asyncio.gather(w_unp.wait_closed(), return_exceptions=True)
+        except (ssl.SSLError, ConnectionError, OSError):
+            rejected = True
+        assert rejected
+    finally:
+        await server.stop()
