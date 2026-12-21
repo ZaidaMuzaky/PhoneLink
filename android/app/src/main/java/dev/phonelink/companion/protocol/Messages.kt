@@ -27,6 +27,12 @@ object MessageTypes {
     const val NOTIFICATION_REPLY = "notification_reply"
     const val NOTIFICATION_APPS = "notification_apps"
     const val NOTIFICATION_FILTER_UPDATE = "notification_filter_update"
+
+    const val SCREEN_START = "screen_start"
+    const val SCREEN_STOP = "screen_stop"
+    const val SCREEN_CONFIG = "screen_config"
+    const val REQUEST_KEYFRAME = "request_keyframe"
+    const val INPUT_EVENT = "input_event"
 }
 
 @Serializable

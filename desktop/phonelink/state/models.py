@@ -464,3 +464,389 @@ def build_notification_filter_update(
         msg_id=msg_id,
         ts=ts,
     )
+
+
+# --- Plan 3: Screen Mirroring & Remote Control ---
+
+NORM_COORD_MAX = 10_000
+MAX_TEXT_INPUT_CHARS = 512
+
+SCREEN_MAX_SIZE_MIN = 360
+SCREEN_MAX_SIZE_MAX = 2_160
+SCREEN_FPS_MIN = 15
+SCREEN_FPS_MAX = 60
+SCREEN_BITRATE_MIN = 500_000
+SCREEN_BITRATE_MAX = 12_000_000
+SCREEN_DIM_MAX = 4_320
+
+TAP_DURATION_MIN_MS = 10
+SWIPE_DURATION_MIN_MS = 20
+SCROLL_DURATION_MIN_MS = 20
+GESTURE_DURATION_MAX_MS = 2_000
+
+PLAN3_MESSAGE_TYPES = frozenset({
+    "screen_start",
+    "screen_stop",
+    "screen_config",
+    "request_keyframe",
+    "input_event",
+})
+
+SCREEN_STOP_REASONS = frozenset({
+    "user_stopped",
+    "projection_stopped",
+    "permission_denied",
+    "phone_locked",
+    "encoder_error",
+    "disconnected",
+})
+
+SCREEN_STATES = frozenset({
+    "idle",
+    "awaiting_permission",
+    "streaming",
+    "stopped",
+    "error",
+})
+
+SCREEN_ROTATIONS = frozenset({0, 90, 180, 270})
+
+INPUT_EVENT_KINDS = frozenset({
+    "tap",
+    "swipe",
+    "scroll",
+    "nav_action",
+    "text_input",
+})
+
+NAV_ACTIONS = frozenset({"back", "home", "recents"})
+INPUT_KEYS = frozenset({"", "backspace", "enter", "tab"})
+
+
+@dataclass(frozen=True)
+class ScreenStartRequest:
+    """Parameters sent by Desktop to start screen mirroring on Android."""
+
+    max_size: int
+    fps: int
+    bitrate_bps: int
+
+
+@dataclass(frozen=True)
+class ScreenStopNotice:
+    """Stop reason exchanged in `screen_stop`."""
+
+    reason: str
+
+
+@dataclass(frozen=True)
+class ScreenConfig:
+    """Current screen mirroring stream state and geometry reported by Android."""
+
+    active: bool
+    width: int
+    height: int
+    rotation: int
+    accessibility_enabled: bool
+    state: str
+    reason: str = ""
+
+    @classmethod
+    def idle(cls) -> ScreenConfig:
+        """Return the canonical idle screen mirroring configuration."""
+        return cls(
+            active=False,
+            width=0,
+            height=0,
+            rotation=0,
+            accessibility_enabled=False,
+            state="idle",
+            reason="",
+        )
+
+
+@dataclass(frozen=True)
+class InputEvent:
+    """Normalized remote input event sent from Desktop to Android."""
+
+    kind: str
+    x: int = 0
+    y: int = 0
+    end_x: int = 0
+    end_y: int = 0
+    dx: int = 0
+    dy: int = 0
+    duration_ms: int = 0
+    action: str = ""
+    text: str = ""
+    key: str = ""
+
+
+def _validate_int_range(value: object, name: str, min_value: int, max_value: int) -> int:
+    if type(value) is not int:
+        raise ProtocolError(f"Field '{name}' must be an integer")
+    if value < min_value or value > max_value:
+        raise ProtocolError(f"Field '{name}' must be in {min_value}..{max_value}, got {value}")
+    return value
+
+
+def _validate_text_input_xor(text: str, key: str) -> None:
+    if not isinstance(text, str):
+        raise ProtocolError("Field 'text' must be a string")
+    if not isinstance(key, str):
+        raise ProtocolError("Field 'key' must be a string")
+    if len(text) > MAX_TEXT_INPUT_CHARS:
+        raise ProtocolError(
+            f"Field 'text' exceeds {MAX_TEXT_INPUT_CHARS} characters (got {len(text)})"
+        )
+    _require_enum(key, INPUT_KEYS, "key")
+    has_text = bool(text)
+    has_key = bool(key)
+    if has_text == has_key:
+        raise ProtocolError("text_input requires exactly one of 'text' or 'key' to be non-empty")
+
+
+def parse_screen_start(payload: object) -> ScreenStartRequest:
+    """Parse and validate a `screen_start` payload."""
+    data = _require_dict(payload, "screen_start")
+    return ScreenStartRequest(
+        max_size=_require_int(data, "max_size", min_value=SCREEN_MAX_SIZE_MIN, max_value=SCREEN_MAX_SIZE_MAX),
+        fps=_require_int(data, "fps", min_value=SCREEN_FPS_MIN, max_value=SCREEN_FPS_MAX),
+        bitrate_bps=_require_int(data, "bitrate_bps", min_value=SCREEN_BITRATE_MIN, max_value=SCREEN_BITRATE_MAX),
+    )
+
+
+def parse_screen_stop(payload: object) -> ScreenStopNotice:
+    """Parse and validate a `screen_stop` payload."""
+    data = _require_dict(payload, "screen_stop")
+    reason = _require_enum(_require_str(data, "reason"), SCREEN_STOP_REASONS, "screen_stop reason")
+    return ScreenStopNotice(reason=reason)
+
+
+def parse_screen_config(payload: object) -> ScreenConfig:
+    """Parse and validate a `screen_config` payload."""
+    data = _require_dict(payload, "screen_config")
+    rotation = _require_int(data, "rotation")
+    if rotation not in SCREEN_ROTATIONS:
+        raise ProtocolError(
+            f"Invalid rotation {rotation!r}; expected one of {sorted(SCREEN_ROTATIONS)}"
+        )
+    state = _require_enum(_require_str(data, "state"), SCREEN_STATES, "screen state")
+    return ScreenConfig(
+        active=_require_bool(data, "active"),
+        width=_require_int(data, "width", min_value=0, max_value=SCREEN_DIM_MAX),
+        height=_require_int(data, "height", min_value=0, max_value=SCREEN_DIM_MAX),
+        rotation=rotation,
+        accessibility_enabled=_require_bool(data, "accessibility_enabled"),
+        state=state,
+        reason=_optional_str(data, "reason", ""),
+    )
+
+
+def parse_request_keyframe(payload: object) -> None:
+    """Parse and validate a `request_keyframe` payload."""
+    _require_dict(payload, "request_keyframe")
+    return None
+
+
+def parse_input_event(payload: object) -> InputEvent:
+    """Parse and validate an `input_event` payload."""
+    data = _require_dict(payload, "input_event")
+    kind = _require_enum(_require_str(data, "kind"), INPUT_EVENT_KINDS, "input_event kind")
+    if kind == "tap":
+        return InputEvent(
+            kind="tap",
+            x=_require_int(data, "x", min_value=0, max_value=NORM_COORD_MAX),
+            y=_require_int(data, "y", min_value=0, max_value=NORM_COORD_MAX),
+            duration_ms=_require_int(
+                data, "duration_ms", min_value=TAP_DURATION_MIN_MS, max_value=GESTURE_DURATION_MAX_MS
+            ),
+        )
+    if kind == "swipe":
+        return InputEvent(
+            kind="swipe",
+            x=_require_int(data, "x", min_value=0, max_value=NORM_COORD_MAX),
+            y=_require_int(data, "y", min_value=0, max_value=NORM_COORD_MAX),
+            end_x=_require_int(data, "end_x", min_value=0, max_value=NORM_COORD_MAX),
+            end_y=_require_int(data, "end_y", min_value=0, max_value=NORM_COORD_MAX),
+            duration_ms=_require_int(
+                data, "duration_ms", min_value=SWIPE_DURATION_MIN_MS, max_value=GESTURE_DURATION_MAX_MS
+            ),
+        )
+    if kind == "scroll":
+        return InputEvent(
+            kind="scroll",
+            x=_require_int(data, "x", min_value=0, max_value=NORM_COORD_MAX),
+            y=_require_int(data, "y", min_value=0, max_value=NORM_COORD_MAX),
+            dx=_require_int(data, "dx", min_value=-NORM_COORD_MAX, max_value=NORM_COORD_MAX),
+            dy=_require_int(data, "dy", min_value=-NORM_COORD_MAX, max_value=NORM_COORD_MAX),
+            duration_ms=_require_int(
+                data, "duration_ms", min_value=SCROLL_DURATION_MIN_MS, max_value=GESTURE_DURATION_MAX_MS
+            ),
+        )
+    if kind == "nav_action":
+        action = _require_enum(_require_str(data, "action"), NAV_ACTIONS, "nav_action")
+        return InputEvent(kind="nav_action", action=action)
+
+    text = _optional_str(data, "text", "")
+    key = _optional_str(data, "key", "")
+    _validate_text_input_xor(text, key)
+    return InputEvent(kind="text_input", text=text, key=key)
+
+
+def build_screen_start(
+    max_size: int = 1080,
+    fps: int = 30,
+    bitrate_bps: int = 4_000_000,
+    *,
+    msg_id: str | None = None,
+    ts: int | None = None,
+) -> dict:
+    """Build a canonical `screen_start` control message."""
+    return make_message(
+        "screen_start",
+        {
+            "max_size": _validate_int_range(max_size, "max_size", SCREEN_MAX_SIZE_MIN, SCREEN_MAX_SIZE_MAX),
+            "fps": _validate_int_range(fps, "fps", SCREEN_FPS_MIN, SCREEN_FPS_MAX),
+            "bitrate_bps": _validate_int_range(bitrate_bps, "bitrate_bps", SCREEN_BITRATE_MIN, SCREEN_BITRATE_MAX),
+        },
+        msg_id=msg_id,
+        ts=ts,
+    )
+
+
+def build_screen_stop(
+    reason: str = "user_stopped",
+    *,
+    msg_id: str | None = None,
+    ts: int | None = None,
+) -> dict:
+    """Build a canonical `screen_stop` control message."""
+    if not isinstance(reason, str):
+        raise ProtocolError("Field 'reason' must be a string")
+    _require_enum(reason, SCREEN_STOP_REASONS, "screen_stop reason")
+    return make_message("screen_stop", {"reason": reason}, msg_id=msg_id, ts=ts)
+
+
+def build_request_keyframe(
+    *,
+    msg_id: str | None = None,
+    ts: int | None = None,
+) -> dict:
+    """Build a canonical `request_keyframe` control message."""
+    return make_message("request_keyframe", {}, msg_id=msg_id, ts=ts)
+
+
+def build_input_tap(
+    x: int,
+    y: int,
+    duration_ms: int = 50,
+    *,
+    msg_id: str | None = None,
+    ts: int | None = None,
+) -> dict:
+    """Build a canonical `input_event` (`tap`) control message."""
+    return make_message(
+        "input_event",
+        {
+            "kind": "tap",
+            "x": _validate_int_range(x, "x", 0, NORM_COORD_MAX),
+            "y": _validate_int_range(y, "y", 0, NORM_COORD_MAX),
+            "duration_ms": _validate_int_range(
+                duration_ms, "duration_ms", TAP_DURATION_MIN_MS, GESTURE_DURATION_MAX_MS
+            ),
+        },
+        msg_id=msg_id,
+        ts=ts,
+    )
+
+
+def build_input_swipe(
+    x: int,
+    y: int,
+    end_x: int,
+    end_y: int,
+    duration_ms: int = 250,
+    *,
+    msg_id: str | None = None,
+    ts: int | None = None,
+) -> dict:
+    """Build a canonical `input_event` (`swipe`) control message."""
+    return make_message(
+        "input_event",
+        {
+            "kind": "swipe",
+            "x": _validate_int_range(x, "x", 0, NORM_COORD_MAX),
+            "y": _validate_int_range(y, "y", 0, NORM_COORD_MAX),
+            "end_x": _validate_int_range(end_x, "end_x", 0, NORM_COORD_MAX),
+            "end_y": _validate_int_range(end_y, "end_y", 0, NORM_COORD_MAX),
+            "duration_ms": _validate_int_range(
+                duration_ms, "duration_ms", SWIPE_DURATION_MIN_MS, GESTURE_DURATION_MAX_MS
+            ),
+        },
+        msg_id=msg_id,
+        ts=ts,
+    )
+
+
+def build_input_scroll(
+    x: int,
+    y: int,
+    dx: int,
+    dy: int,
+    duration_ms: int = 150,
+    *,
+    msg_id: str | None = None,
+    ts: int | None = None,
+) -> dict:
+    """Build a canonical `input_event` (`scroll`) control message."""
+    return make_message(
+        "input_event",
+        {
+            "kind": "scroll",
+            "x": _validate_int_range(x, "x", 0, NORM_COORD_MAX),
+            "y": _validate_int_range(y, "y", 0, NORM_COORD_MAX),
+            "dx": _validate_int_range(dx, "dx", -NORM_COORD_MAX, NORM_COORD_MAX),
+            "dy": _validate_int_range(dy, "dy", -NORM_COORD_MAX, NORM_COORD_MAX),
+            "duration_ms": _validate_int_range(
+                duration_ms, "duration_ms", SCROLL_DURATION_MIN_MS, GESTURE_DURATION_MAX_MS
+            ),
+        },
+        msg_id=msg_id,
+        ts=ts,
+    )
+
+
+def build_input_nav_action(
+    action: str,
+    *,
+    msg_id: str | None = None,
+    ts: int | None = None,
+) -> dict:
+    """Build a canonical `input_event` (`nav_action`) control message."""
+    if not isinstance(action, str):
+        raise ProtocolError("Field 'action' must be a string")
+    _require_enum(action, NAV_ACTIONS, "nav_action")
+    return make_message(
+        "input_event",
+        {"kind": "nav_action", "action": action},
+        msg_id=msg_id,
+        ts=ts,
+    )
+
+
+def build_input_text(
+    text: str = "",
+    key: str = "",
+    *,
+    msg_id: str | None = None,
+    ts: int | None = None,
+) -> dict:
+    """Build a canonical `input_event` (`text_input`) control message."""
+    _validate_text_input_xor(text, key)
+    return make_message(
+        "input_event",
+        {"kind": "text_input", "text": text, "key": key},
+        msg_id=msg_id,
+        ts=ts,
+    )

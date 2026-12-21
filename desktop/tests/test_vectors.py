@@ -21,12 +21,28 @@ PLAN2_TYPES = {
 }
 
 
+PLAN3_TYPES = {
+    "screen_start",
+    "screen_stop",
+    "screen_config",
+    "request_keyframe",
+    "input_event",
+}
+
+
 def test_control_frames_vectors_schema_and_non_ascii():
     vectors = json.loads((ROOT / "shared/test-vectors/control_frames.json").read_text(encoding="utf-8"))
-    assert len(vectors["valid"]) == 19
+    assert len(vectors["valid"]) == 28
     present_types = {case["message"]["type"] for case in vectors["valid"]}
     assert PLAN2_TYPES <= present_types
+    assert PLAN3_TYPES <= present_types
     assert any(not case["message"]["payload"].get("device_name", "").isascii() for case in vectors["valid"])
+    assert any(
+        case["message"]["type"] == "input_event"
+        and case["message"]["payload"].get("kind") == "text_input"
+        and not case["message"]["payload"].get("text", "").isascii()
+        for case in vectors["valid"]
+    )
     for case in vectors["valid"]:
         assert set(case.keys()) == {"name", "message", "frame_hex"}
         assert list(case["message"].keys()) == ["v", "id", "type", "ts", "payload"]
@@ -39,6 +55,27 @@ def test_control_frames_vectors_schema_and_non_ascii():
             override_keys = list(case["message"]["payload"]["overrides"].keys())
             assert override_keys == sorted(override_keys)
     assert set(vectors["invalid_frame_lengths"]) >= {0, 1_048_577, 2_147_483_648}
+
+
+def test_media_frames_vectors_schema():
+    vectors = json.loads((ROOT / "shared/test-vectors/media_frames.json").read_text(encoding="utf-8"))
+    assert len(vectors["valid"]) == 3
+    names = [case["name"] for case in vectors["valid"]]
+    assert names == ["config_sps_pps", "keyframe_idr", "delta_slice"]
+    for case in vectors["valid"]:
+        assert set(case.keys()) == {"name", "flags", "pts_us", "data_hex", "frame_hex"}
+        assert (case["flags"] & ~0x03) == 0
+        assert type(case["pts_us"]) is int and case["pts_us"] >= 0
+        data = bytes.fromhex(case["data_hex"])
+        raw = bytes.fromhex(case["frame_hex"])
+        assert len(data) >= 1
+        frame_len = int.from_bytes(raw[:4], "big")
+        assert frame_len == 9 + len(data)
+        assert raw[4] == case["flags"]
+        assert int.from_bytes(raw[5:13], "big") == case["pts_us"]
+        assert raw[13:] == data
+    assert vectors["invalid_frame_lengths"] == [0, 9, 4_194_305, 2_147_483_648]
+    assert vectors["invalid_flags"] == [4, 255]
 
 
 def test_pairing_and_sas_vectors_schema():

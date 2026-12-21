@@ -1,6 +1,6 @@
 # PhoneLink Wire Protocol Specification (v1)
 
-**Status:** Active (Phase 1, Plan 2)  
+**Status:** Active (Phase 1, Plan 3)  
 **Single Source of Truth:** Every wire message, frame format, pairing formula, and discovery record MUST match this document and `shared/test-vectors/`.
 
 ---
@@ -267,6 +267,100 @@ Plan 2 extends the authenticated `control` channel with device status, lock stat
 
 ---
 
+## 3c. Plan 3 Control Message Payloads (Screen Mirroring & Remote Control)
+
+Plan 3 extends the authenticated `control` channel with screen mirroring lifecycle, codec configuration updates, keyframe requests, and normalized remote input injection.
+
+### 1. `screen_start` (Desktop → Android)
+
+```json
+{"max_size":1080,"fps":30,"bitrate_bps":4000000}
+```
+
+- Key order: `max_size`, `fps`, `bitrate_bps`.
+- `max_size`: integer `360..2160` (longest edge target in pixels).
+- `fps`: integer `15..60`.
+- `bitrate_bps`: integer `500_000..12_000_000`.
+
+### 2. `screen_stop` (Desktop ↔ Android)
+
+```json
+{"reason":"user_stopped"}
+```
+
+- Key order: `reason`.
+- `reason`: `"user_stopped" | "projection_stopped" | "permission_denied" | "phone_locked" | "encoder_error" | "disconnected"`.
+
+### 3. `screen_config` (Android → Desktop)
+
+```json
+{"active":true,"width":720,"height":1600,"rotation":0,"accessibility_enabled":true,"state":"streaming","reason":""}
+```
+
+- Key order: `active`, `width`, `height`, `rotation`, `accessibility_enabled`, `state`, `reason`.
+- `active`: boolean.
+- `width`: integer `0..4320`.
+- `height`: integer `0..4320`.
+- `rotation`: integer in `{0, 90, 180, 270}`.
+- `accessibility_enabled`: boolean.
+- `state`: `"idle" | "awaiting_permission" | "streaming" | "stopped" | "error"`.
+- `reason`: string (empty `""` when no error/stop reason applies).
+
+### 4. `request_keyframe` (Desktop → Android)
+
+```json
+{}
+```
+
+- Empty JSON object. Requests an immediate IDR keyframe from the Android `MediaCodec` encoder.
+
+### 5. `input_event` (Desktop → Android)
+
+All coordinate values are normalized integers in `0..10000` (representing `0.0%..100.0%` of the mirrored video frame). Delta values (`dx`, `dy`) are normalized integers in `-10000..10000`.
+
+- **`tap`:**
+  ```json
+  {"kind":"tap","x":5000,"y":5000,"duration_ms":50}
+  ```
+  - Key order: `kind`, `x`, `y`, `duration_ms`.
+  - `x`, `y`: integer `0..10000`.
+  - `duration_ms`: integer `10..2000`.
+
+- **`swipe`:**
+  ```json
+  {"kind":"swipe","x":5000,"y":8000,"end_x":5000,"end_y":2000,"duration_ms":250}
+  ```
+  - Key order: `kind`, `x`, `y`, `end_x`, `end_y`, `duration_ms`.
+  - `x`, `y`, `end_x`, `end_y`: integer `0..10000`.
+  - `duration_ms`: integer `20..2000`.
+
+- **`scroll`:**
+  ```json
+  {"kind":"scroll","x":5000,"y":5000,"dx":0,"dy":-1500,"duration_ms":150}
+  ```
+  - Key order: `kind`, `x`, `y`, `dx`, `dy`, `duration_ms`.
+  - `x`, `y`: integer `0..10000`.
+  - `dx`, `dy`: integer `-10000..10000`.
+  - `duration_ms`: integer `20..2000`.
+
+- **`nav_action`:**
+  ```json
+  {"kind":"nav_action","action":"back"}
+  ```
+  - Key order: `kind`, `action`.
+  - `action`: `"back" | "home" | "recents"`.
+
+- **`text_input`:**
+  ```json
+  {"kind":"text_input","text":"Hello 你好","key":""}
+  ```
+  - Key order: `kind`, `text`, `key`.
+  - `text`: string, `len(text) <= 512` characters (UTF-8, non-ASCII allowed).
+  - `key`: `"" | "backspace" | "enter" | "tab"`.
+  - **XOR Rule:** Exactly one of `text` or `key` MUST be non-empty.
+
+---
+
 ## 4. QR Payload, SAS Formula & Pairing Security
 
 ### QR Code Payload JSON
@@ -324,9 +418,9 @@ expected_code = f"{code_int:06d}"
 
 ---
 
-## 6. Reserved Media-Channel Binary Framing (Plan 3)
+## 6. Media-Channel Binary Framing (Active — Plan 3)
 
-After completing mTLS and sending `hello` with `"channel": "media"` on port `54870`, the media stream switches from JSON control framing to binary H.264 NAL framing:
+After completing mTLS and sending `hello` with `"channel": "media"` on port `54870`, the media stream switches from JSON control framing to binary H.264 Annex-B NAL framing:
 
 ```text
 +------------+----------+------------+-------------------+
@@ -335,22 +429,30 @@ After completing mTLS and sending `hello` with `"channel": "media"` on port `548
 +------------+----------+------------+-------------------+
 ```
 
-- `flags`:
+- **`HEADER_OVERHEAD`:** `9` bytes (`1` byte `flags` + `8` bytes `u64_be pts_us`).
+- **`min_len`:** `10` bytes (`9` header bytes + at least `1` byte of H.264 NAL payload).
+- **`MAX_MEDIA_FRAME_BYTES`:** `4_194_304` (4 MiB).
+- **Length validation:** Receivers MUST check `10 <= length <= 4_194_304` **before** allocating payload buffers.
+  - Lengths `0`, `< 10`, `> 4_194_304`, or `>= 2_147_483_648` (`0x80000000`, which reads negative in JVM signed `Int`) MUST raise `ProtocolError` / `ProtocolException` and close the socket immediately.
+- **`flags` (`u8`):**
   - Bit 0 (`0x01`): keyframe (IDR slice)
   - Bit 1 (`0x02`): codec configuration (`SPS`/`PPS`)
+  - Bits 2..7 (`~0x03`): reserved — MUST be `0`. Receivers MUST validate `(flags & ~0x03) == 0` **before** allocating the payload buffer.
+- **`pts_us` (`u64_be`):** Presentation timestamp in microseconds (`>= 0`).
 - Codec target: H.264 Constrained Baseline profile, `KEY_MAX_B_FRAMES = 0` for stock Fedora `openh264dec` compatibility.
 
 ---
 
-## 7. Reserved Phase 1 Message Types (Plan 3)
+## 7. Control Message Types Summary
 
-Reserved `type` names for upcoming Phase 1 Plan 3 (exact payload schemas will be added here and in `shared/test-vectors/` before implementation):
-
-- **Screen Mirroring & Remote Input:** `screen_start`, `screen_stop`, `screen_config`, `request_keyframe`, `input_event` (`tap`, `swipe`, `scroll`, `nav_action`, `text_input`)
+- **Plan 1 (Core & Pairing):** `pair_request`, `pair_confirm`, `pair_result`, `hello`, `ping`, `pong`.
+- **Plan 2 (Status, Media, Notifications & Filters):** `device_status`, `lock_state`, `quick_toggle`, `quick_toggle_state`, `media_metadata`, `media_action`, `notification_sync`, `notification_post`, `notification_dismiss`, `notification_reply`, `notification_apps`, `notification_filter_update`.
+- **Plan 3 (Screen Mirroring & Remote Control):** `screen_start`, `screen_stop`, `screen_config`, `request_keyframe`, `input_event` (`tap`, `swipe`, `scroll`, `nav_action`, `text_input`).
 
 ---
 
 ## 8. Shared Test Vectors
 
-- `shared/test-vectors/control_frames.json`: Canonical Plan 1 and Plan 2 control frame byte parity (including non-ASCII UTF-8 strings) and invalid frame lengths (`0`, `1048577`, `2147483648`).
+- `shared/test-vectors/control_frames.json`: Canonical Plan 1, Plan 2, and Plan 3 control frame byte parity (28 valid vectors including non-ASCII UTF-8 strings) and invalid frame lengths (`0`, `1048577`, `2147483648`).
+- `shared/test-vectors/media_frames.json`: Canonical Plan 3 binary media frame vectors (`config_sps_pps`, `keyframe_idr`, `delta_slice`), invalid frame lengths (`0`, `9`, `4194305`, `2147483648`), and invalid flags (`4`, `255`).
 - `shared/test-vectors/pairing_payload.json`: Valid/invalid QR pairing payloads and canonical SAS test vectors.
