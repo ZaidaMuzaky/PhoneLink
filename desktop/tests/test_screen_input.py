@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import math
+import os
+from pathlib import Path
+import subprocess
 import sys
 
 from phonelink.state.models import NORM_COORD_MAX
@@ -19,8 +22,20 @@ from phonelink.ui.screen_input import (
 
 
 def test_no_gi_imported():
-    assert "gi" not in sys.modules
-    assert "gi.repository" not in sys.modules
+    desktop_dir = Path(__file__).resolve().parents[1]
+    env = os.environ.copy()
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{desktop_dir}{os.pathsep}{existing_pp}" if existing_pp else str(desktop_dir)
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, phonelink.ui.screen_input; "
+            "assert 'gi' not in sys.modules and 'gi.repository' not in sys.modules",
+        ],
+        env=env,
+        check=True,
+    )
 
 
 def test_constants():

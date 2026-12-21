@@ -684,9 +684,14 @@ def test_main_window_screen_tab_plan3_callbacks():
     win.set_screen_paintable(None)
     assert win._screen_view._picture.get_paintable() is None
 
-    # close-request fires on_window_hidden and returns False so hide-on-close proceeds
-    res = win.emit("close-request")
+    # _on_close_request returns False so GTK's default hide-on-close handler hides the window
+    assert win._on_close_request(win) is False
     assert hidden == [True]
-    assert res is False
+
+    win.present()
+    win.emit("close-request")
+    _drain_events()
+    assert hidden == [True, True]
+    assert not win.get_visible()
 
     win.destroy()
