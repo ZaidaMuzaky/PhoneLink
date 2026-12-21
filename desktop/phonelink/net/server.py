@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from phonelink.protocol.framing import ProtocolError, encode_frame, make_message, read_frame
+from phonelink.protocol.media_framing import MediaPacket, read_media_frame
 from phonelink.security.identity import DeviceIdentity, TrustStore
 from phonelink.security.pairing import PairingSession, PairingState
 
@@ -58,6 +59,9 @@ class ControlServer:
         handshake_timeout: float = 10.0,
         pair_fail_backoff: float = 0.5,
         host_name: str | None = None,
+        on_media_frame: Callable[[str, MediaPacket], Awaitable[None]] | None = None,
+        on_media_connection_change: Callable[[bool, str | None], Awaitable[None]] | None = None,
+        media_idle_timeout: float = 30.0,
     ) -> None:
         self._identity = identity
         self._trust_store = trust_store
@@ -71,6 +75,9 @@ class ControlServer:
         self._handshake_timeout = handshake_timeout
         self._pair_fail_backoff = pair_fail_backoff
         self._host_name = host_name or socket.gethostname()
+        self._on_media_frame = on_media_frame
+        self._on_media_connection_change = on_media_connection_change
+        self._media_idle_timeout = media_idle_timeout
 
         self._ssl_ctx: ssl.SSLContext | None = None
         self._server: asyncio.AbstractServer | None = None
@@ -328,6 +335,7 @@ class ControlServer:
     ) -> None:
         conn: _ClientConnection | None = None
         key: tuple[str, str] | None = None
+        channel: str | None = None
         ping_task: asyncio.Task[None] | None = None
 
         try:
@@ -369,20 +377,33 @@ class ControlServer:
                 },
             )
             await conn.send_message(server_hello)
-            await self._on_connection_change(True, peer_fp)
-            await self._on_message(hello)
 
-            ping_task = asyncio.create_task(self._ping_loop(conn))
+            if channel == "media":
+                if self._on_media_connection_change is not None:
+                    await self._on_media_connection_change(True, peer_fp)
 
-            while True:
-                msg = await asyncio.wait_for(read_frame(reader), timeout=self._idle_timeout)
-                msg_type = msg["type"]
-                if msg_type == "ping":
-                    await conn.send_message(make_message("pong", {}))
-                elif msg_type == "pong":
-                    continue
-                else:
-                    await self._on_message(msg)
+                while True:
+                    packet = await asyncio.wait_for(
+                        read_media_frame(reader),
+                        timeout=self._media_idle_timeout,
+                    )
+                    if self._on_media_frame is not None:
+                        await self._on_media_frame(peer_fp, packet)
+            else:
+                await self._on_connection_change(True, peer_fp)
+                await self._on_message(hello)
+
+                ping_task = asyncio.create_task(self._ping_loop(conn))
+
+                while True:
+                    msg = await asyncio.wait_for(read_frame(reader), timeout=self._idle_timeout)
+                    msg_type = msg["type"]
+                    if msg_type == "ping":
+                        await conn.send_message(make_message("pong", {}))
+                    elif msg_type == "pong":
+                        continue
+                    else:
+                        await self._on_message(msg)
         except (asyncio.TimeoutError, ProtocolError, ConnectionError, OSError, ssl.SSLError, asyncio.CancelledError):
             pass
         finally:
@@ -395,8 +416,13 @@ class ControlServer:
 
             if key is not None and conn is not None and self._active.get(key) is conn:
                 del self._active[key]
-                with contextlib.suppress(Exception):
-                    await self._on_connection_change(False, peer_fp)
+                if channel == "media":
+                    if self._on_media_connection_change is not None:
+                        with contextlib.suppress(Exception):
+                            await self._on_media_connection_change(False, peer_fp)
+                else:
+                    with contextlib.suppress(Exception):
+                        await self._on_connection_change(False, peer_fp)
 
     async def send(
         self,
@@ -415,6 +441,12 @@ class ControlServer:
             raise ConnectionError("No active connection")
         for conn in targets:
             await conn.send_message(message)
+
+    def close_media_connections(self) -> None:
+        """Close active media-channel connections without touching control connections."""
+        for (_dev_id, ch), conn in list(self._active.items()):
+            if ch == "media":
+                conn.close()
 
     async def reset_connections(self) -> None:
         """Close all active client connections (e.g. on system suspend/wake)."""
