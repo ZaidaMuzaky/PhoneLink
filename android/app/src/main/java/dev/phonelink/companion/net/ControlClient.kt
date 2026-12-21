@@ -358,53 +358,23 @@ class ControlClient(
         }
     }
 
-    private fun buildSslContext(
-        keyManagers: Array<KeyManager>?,
-        trustManager: X509TrustManager,
-    ): SSLContext = SSLContext.getInstance(TLS_PROTOCOL).apply {
-        init(keyManagers, arrayOf<TrustManager>(trustManager), SecureRandom())
-    }
-
-    private fun openTlsSocket(
-        sslContext: SSLContext,
-        host: String,
-        port: Int,
-        network: Network?,
-        connectTimeout: Int,
-        readTimeout: Int,
-    ): SSLSocket {
-        val address = resolvePreferredAddress(host, network)
-        val rawSocket = network?.socketFactory?.createSocket() ?: Socket()
-        try {
-            rawSocket.connect(InetSocketAddress(address, port), connectTimeout)
-            val sslSocket = sslContext.socketFactory.createSocket(
-                rawSocket,
-                host,
-                port,
-                true,
-            ) as SSLSocket
-            sslSocket.enabledProtocols = arrayOf(TLS_PROTOCOL)
-            sslSocket.soTimeout = readTimeout
-            sslSocket.startHandshake()
-            return sslSocket
-        } catch (e: Exception) {
-            runCatching { rawSocket.close() }
-            throw e
+    private class TofuCapturingTrustManager(
+        private val capturedFp: AtomicReference<String?>,
+    ) : X509TrustManager {
+        override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+            throw CertificateException("Client authentication not supported by client TrustManager")
         }
-    }
 
-    private fun resolvePreferredAddress(host: String, network: Network?): InetAddress {
-        val addresses = if (network != null) {
-            network.getAllByName(host)
-        } else {
-            InetAddress.getAllByName(host)
+        override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+            val leaf = chain?.firstOrNull()
+                ?: throw CertificateException("Server presented an empty certificate chain")
+            capturedFp.set(certSha256Hex(leaf.encoded))
         }
-        return addresses.firstOrNull { it is Inet4Address }
-            ?: addresses.firstOrNull()
-            ?: throw IOException("Unable to resolve host: $host")
+
+        override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
     }
 
-    private class PinnedClientKeyManager(
+    internal class PinnedClientKeyManager(
         private val identityStore: IdentityStore,
     ) : X509ExtendedKeyManager() {
         override fun getClientAliases(keyType: String?, issuers: Array<out Principal>?): Array<String>? =
@@ -454,7 +424,7 @@ class ControlClient(
             keyType != null && keyType.startsWith("EC", ignoreCase = true)
     }
 
-    private class PinnedServerTrustManager(
+    internal class PinnedServerTrustManager(
         expectedSha256Hex: String,
     ) : X509TrustManager {
         private val expected = expectedSha256Hex.lowercase(Locale.ROOT)
@@ -475,22 +445,6 @@ class ControlClient(
         override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
     }
 
-    private class TofuCapturingTrustManager(
-        private val capturedFp: AtomicReference<String?>,
-    ) : X509TrustManager {
-        override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
-            throw CertificateException("Client authentication not supported by client TrustManager")
-        }
-
-        override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
-            val leaf = chain?.firstOrNull()
-                ?: throw CertificateException("Server presented an empty certificate chain")
-            capturedFp.set(certSha256Hex(leaf.encoded))
-        }
-
-        override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-    }
-
     companion object {
         const val TLS_PROTOCOL = "TLSv1.3"
         const val DEFAULT_CONNECT_TIMEOUT_MS = 3_000
@@ -498,7 +452,53 @@ class ControlClient(
         const val DEFAULT_IDLE_TIMEOUT_MS = 90_000
         private const val MANUAL_CONFIRM_TIMEOUT_MS = 180_000
 
-        private fun defaultDeviceName(): String {
+        internal fun buildSslContext(
+            keyManagers: Array<KeyManager>?,
+            trustManager: X509TrustManager,
+        ): SSLContext = SSLContext.getInstance(TLS_PROTOCOL).apply {
+            init(keyManagers, arrayOf<TrustManager>(trustManager), SecureRandom())
+        }
+
+        internal fun openTlsSocket(
+            sslContext: SSLContext,
+            host: String,
+            port: Int,
+            network: Network?,
+            connectTimeout: Int,
+            readTimeout: Int,
+        ): SSLSocket {
+            val address = resolvePreferredAddress(host, network)
+            val rawSocket = network?.socketFactory?.createSocket() ?: Socket()
+            try {
+                rawSocket.connect(InetSocketAddress(address, port), connectTimeout)
+                val sslSocket = sslContext.socketFactory.createSocket(
+                    rawSocket,
+                    host,
+                    port,
+                    true,
+                ) as SSLSocket
+                sslSocket.enabledProtocols = arrayOf(TLS_PROTOCOL)
+                sslSocket.soTimeout = readTimeout
+                sslSocket.startHandshake()
+                return sslSocket
+            } catch (e: Exception) {
+                runCatching { rawSocket.close() }
+                throw e
+            }
+        }
+
+        internal fun resolvePreferredAddress(host: String, network: Network?): InetAddress {
+            val addresses = if (network != null) {
+                network.getAllByName(host)
+            } else {
+                InetAddress.getAllByName(host)
+            }
+            return addresses.firstOrNull { it is Inet4Address }
+                ?: addresses.firstOrNull()
+                ?: throw IOException("Unable to resolve host: $host")
+        }
+
+        internal fun defaultDeviceName(): String {
             val manufacturer = Build.MANUFACTURER?.trim().orEmpty()
             val model = Build.MODEL?.trim().orEmpty()
             return when {
