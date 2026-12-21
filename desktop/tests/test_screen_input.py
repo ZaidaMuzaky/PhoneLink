@@ -120,7 +120,7 @@ def test_translate_scroll_event():
     # Zero delta -> None
     assert translate_scroll_event(400.0, 400.0, 0.0, 0.0, 800.0, 800.0, 720, 1600) is None
 
-    # Normal scroll
+    # Normal scroll (GTK4 wheel-up is -dy -> positive wire dy)
     msg = translate_scroll_event(400.0, 400.0, 0.0, -1.0, 800.0, 800.0, 720, 1600)
     assert msg is not None
     assert msg["type"] == "input_event"
@@ -129,15 +129,15 @@ def test_translate_scroll_event():
         "x": 5000,
         "y": 5000,
         "dx": 0,
-        "dy": -SCROLL_STEP_NORM,
+        "dy": SCROLL_STEP_NORM,
         "duration_ms": 150,
     }
 
-    # Huge delta clamped to -10000..10000
+    # Huge delta clamped to -10000..10000 (negated relative to GTK4 deltas)
     msg_clamped = translate_scroll_event(400.0, 400.0, 20.0, -20.0, 800.0, 800.0, 720, 1600)
     assert msg_clamped is not None
-    assert msg_clamped["payload"]["dx"] == NORM_COORD_MAX
-    assert msg_clamped["payload"]["dy"] == -NORM_COORD_MAX
+    assert msg_clamped["payload"]["dx"] == -NORM_COORD_MAX
+    assert msg_clamped["payload"]["dy"] == NORM_COORD_MAX
 
 
 def test_translate_key_event():

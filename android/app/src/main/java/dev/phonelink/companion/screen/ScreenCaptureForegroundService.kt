@@ -80,7 +80,10 @@ class ScreenCaptureForegroundService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 val reason = intent.getStringExtra(EXTRA_STOP_REASON) ?: "user_stopped"
-                teardownAndStop(reason = reason, emitStopped = true, stopService = true)
+                val hadActiveSession = synchronized(pipelineLock) {
+                    mediaProjection != null || mediaClient != null || mediaCodec != null || encoderThread != null
+                }
+                teardownAndStop(reason = reason, emitStopped = hadActiveSession, stopService = true)
                 return START_NOT_STICKY
             }
 

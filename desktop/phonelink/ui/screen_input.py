@@ -132,8 +132,8 @@ def translate_scroll_event(
     if pos is None:
         return None
     nx, ny = pos
-    ndx = _clamp_int(round(dx * SCROLL_STEP_NORM), -NORM_COORD_MAX, NORM_COORD_MAX)
-    ndy = _clamp_int(round(dy * SCROLL_STEP_NORM), -NORM_COORD_MAX, NORM_COORD_MAX)
+    ndx = _clamp_int(round(-dx * SCROLL_STEP_NORM), -NORM_COORD_MAX, NORM_COORD_MAX)
+    ndy = _clamp_int(round(-dy * SCROLL_STEP_NORM), -NORM_COORD_MAX, NORM_COORD_MAX)
     if ndx == 0 and ndy == 0:
         return None
     return build_input_scroll(nx, ny, ndx, ndy, 150)

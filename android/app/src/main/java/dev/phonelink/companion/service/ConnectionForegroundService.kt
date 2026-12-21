@@ -328,19 +328,25 @@ class ConnectionForegroundService : Service() {
 
                         is ScreenSessionEvent.Stopped -> {
                             cancelCapturePromptNotification()
-                            sendSafely(ScreenStopPayload(event.reason).toEnvelope())
-                            val updated = updateScreenConfig {
-                                ScreenConfigPayload(
-                                    active = false,
-                                    width = 0,
-                                    height = 0,
-                                    rotation = 0,
-                                    accessibilityEnabled = AccessibilityInputBridge.isEnabled.value,
-                                    state = "stopped",
-                                    reason = event.reason,
-                                )
+                            val updated = synchronized(screenConfigLock) {
+                                if (latestScreenConfig.state == "stopped" && latestScreenConfig.reason == event.reason) {
+                                    null
+                                } else {
+                                    ScreenConfigPayload(
+                                        active = false,
+                                        width = 0,
+                                        height = 0,
+                                        rotation = 0,
+                                        accessibilityEnabled = AccessibilityInputBridge.isEnabled.value,
+                                        state = "stopped",
+                                        reason = event.reason,
+                                    ).also { latestScreenConfig = it }
+                                }
                             }
-                            sendSafely(updated.toEnvelope())
+                            if (updated != null) {
+                                sendSafely(ScreenStopPayload(event.reason).toEnvelope())
+                                sendSafely(updated.toEnvelope())
+                            }
                         }
                     }
                 }
@@ -460,6 +466,11 @@ class ConnectionForegroundService : Service() {
                             )
                         }
                         sendSafely(lockedConfig.toEnvelope())
+                    } else if (ScreenSessionBridge.isStreaming.value) {
+                        val liveConfig = updateScreenConfig {
+                            it.copy(accessibilityEnabled = AccessibilityInputBridge.isEnabled.value)
+                        }
+                        sendSafely(liveConfig.toEnvelope())
                     } else {
                         val awaitingConfig = updateScreenConfig {
                             ScreenConfigPayload(
