@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import sys
 import types
 from pathlib import Path
@@ -10,7 +11,6 @@ from pathlib import Path
 from phonelink.protocol.framing import make_message
 from phonelink.protocol.media_framing import MEDIA_FLAG_CONFIG, MEDIA_FLAG_KEYFRAME, MediaPacket
 from phonelink.state.models import ScreenConfig
-
 
 _IDLE_QUEUE: list[tuple] = []
 _USING_STUBS = False
@@ -100,7 +100,8 @@ def _drain_idle(idle_queue: list[tuple]) -> None:
     if _USING_STUBS:
         while idle_queue:
             fn, args = idle_queue.pop(0)
-            fn(*args)
+            res = fn(*args)
+            assert not res, f"GLib.idle_add callback {fn!r} returned truthy {res!r}"
         return
     from gi.repository import GLib
 
@@ -181,27 +182,42 @@ class _FakePipeline:
 class _FakeLoop:
     def __init__(self) -> None:
         self.callbacks: list = []
+        self.stopped = False
 
     def is_running(self) -> bool:
-        return True
+        return not self.stopped
 
     def call_soon_threadsafe(self, fn, *args) -> None:
         self.callbacks.append((fn, args))
         fn(*args)
 
+    def stop(self) -> None:
+        self.stopped = True
+
 
 class _FakeServer:
     def __init__(self) -> None:
         self.media_closes = 0
+        self.sent_messages: list[dict] = []
+        self.stopped = False
 
     def close_media_connections(self) -> None:
         self.media_closes += 1
 
+    async def send(self, message: dict, *, channel: str = "control", device_id: str | None = None) -> None:
+        self.sent_messages.append(message)
 
+    async def stop(self) -> None:
+        self.stopped = True
+
+
+@contextlib.contextmanager
 def _make_app(tmp_path: Path = Path("/tmp/phonelink-plan3-test")):
     idle_queue = _install_gi_stubs_if_missing()
     import phonelink.app as app_mod
 
+    orig_video_pipeline = app_mod.VideoPipeline
+    orig_idle_add = app_mod.GLib.idle_add
     app = app_mod.PhoneLinkApp(config_dir=tmp_path / "cfg", port=0, autostart_dir=tmp_path / "auto")
     win = _FakeMainWindow()
     loop = _FakeLoop()
@@ -220,127 +236,190 @@ def _make_app(tmp_path: Path = Path("/tmp/phonelink-plan3-test")):
     app._server = server  # type: ignore[assignment]
     app._connected = True
     app.send_control_safe = lambda msg: (sent.append(msg), True)[1]  # type: ignore[method-assign]
-    return app, win, server, sent, pipelines, idle_queue
+    try:
+        yield app_mod, app, win, server, sent, pipelines, idle_queue
+    finally:
+        app_mod.VideoPipeline = orig_video_pipeline
+        app_mod.GLib.idle_add = orig_idle_add
 
 
 def test_app_plan3_screen_config_and_stop_flow():
-    app, win, server, sent, pipelines, idle_queue = _make_app()
-
-    # Inbound screen_config(active=True) is dispatched through GLib.idle_add
-    asyncio.run(
-        app._on_message(
-            make_message(
-                "screen_config",
-                {
-                    "active": True,
-                    "width": 1080,
-                    "height": 2400,
-                    "rotation": 0,
-                    "accessibility_enabled": True,
-                    "state": "streaming",
-                    "reason": "",
-                },
+    with _make_app() as (_app_mod, app, win, server, sent, pipelines, idle_queue):
+        # Inbound screen_config(active=True) is dispatched through GLib.idle_add
+        asyncio.run(
+            app._on_message(
+                make_message(
+                    "screen_config",
+                    {
+                        "active": True,
+                        "width": 1080,
+                        "height": 2400,
+                        "rotation": 0,
+                        "accessibility_enabled": True,
+                        "state": "streaming",
+                        "reason": "",
+                    },
+                )
             )
         )
-    )
-    assert app._store.screen_config.active is False
-    _drain_idle(idle_queue)
-    assert app._store.screen_config.active is True
-    assert len(pipelines) == 1
-    assert pipelines[0].is_running is True
-    assert win.paintables[-1] is pipelines[0].paintable
-    assert win.screen_configs[-1].state == "streaming"
+        assert app._store.screen_config.active is False
+        _drain_idle(idle_queue)
+        assert app._store.screen_config.active is True
+        assert len(pipelines) == 1
+        assert pipelines[0].is_running is True
+        assert win.paintables[-1] is pipelines[0].paintable
+        assert win.screen_configs[-1].state == "streaming"
 
-    # Inbound screen_stop preserves accessibility_enabled and stops pipeline
-    asyncio.run(app._on_message(make_message("screen_stop", {"reason": "user_stopped"})))
-    _drain_idle(idle_queue)
-    assert app._store.screen_config.active is False
-    assert app._store.screen_config.state == "stopped"
-    assert app._store.screen_config.accessibility_enabled is True
-    assert pipelines[0].stop_calls == 1
-    assert win.paintables[-1] is None
+        # Inbound screen_stop preserves accessibility_enabled and stops pipeline
+        asyncio.run(app._on_message(make_message("screen_stop", {"reason": "user_stopped"})))
+        _drain_idle(idle_queue)
+        assert app._store.screen_config.active is False
+        assert app._store.screen_config.state == "stopped"
+        assert app._store.screen_config.accessibility_enabled is True
+        assert pipelines[0].stop_calls == 1
+        assert win.paintables[-1] is None
 
 
 def test_app_plan3_media_frame_fast_path_skips_glib_idle():
-    app, _win, _server, sent, pipelines, idle_queue = _make_app()
+    with _make_app() as (app_mod, app, _win, _server, sent, pipelines, _idle_queue):
+        recorded_idle: list[tuple] = []
+        app_mod.GLib.idle_add = lambda fn, *args: (recorded_idle.append((fn, args)), 1)[1]  # type: ignore[attr-defined]
 
-    app._on_screen_start_from_ui()
-    assert sent[-1]["type"] == "screen_start"
-    assert len(pipelines) == 1
-    assert pipelines[0].is_running is True
+        app._on_screen_start_from_ui()
+        assert sent[-1]["type"] == "screen_start"
+        assert len(pipelines) == 1
+        assert pipelines[0].is_running is True
 
-    sent.clear()
-    asyncio.run(app._on_media_connection_change(True, "a" * 64))
-    assert app._media_connected is True
-    assert pipelines[0].reset_calls == 1
-    assert sent[-1]["type"] == "request_keyframe"
-    assert idle_queue == []
+        sent.clear()
+        asyncio.run(app._on_media_connection_change(True, "a" * 64))
+        assert app._media_connected is True
+        assert pipelines[0].reset_calls == 1
+        assert sent[-1]["type"] == "request_keyframe"
+        assert recorded_idle == []
 
-    pkt = MediaPacket(pts_us=1000, flags=MEDIA_FLAG_CONFIG | MEDIA_FLAG_KEYFRAME, data=b"\x00\x00\x00\x01\x67")
-    asyncio.run(app._on_media_frame("a" * 64, pkt))
-    # Must NOT enqueue onto GLib main loop!
-    assert idle_queue == []
-    assert pipelines[0].pushed_packets == [pkt]
+        pkt = MediaPacket(pts_us=1000, flags=MEDIA_FLAG_CONFIG | MEDIA_FLAG_KEYFRAME, data=b"\x00\x00\x00\x01\x67")
+        asyncio.run(app._on_media_frame("a" * 64, pkt))
+        # Must NOT enqueue onto GLib main loop!
+        assert recorded_idle == []
+        assert pipelines[0].pushed_packets == [pkt]
 
-    # Media disconnect resets pipeline without disconnecting control channel
-    asyncio.run(app._on_media_connection_change(False, "a" * 64))
-    assert app._media_connected is False
-    assert app._connected is True
-    assert pipelines[0].reset_calls == 2
+        # Media disconnect resets pipeline without disconnecting control channel
+        asyncio.run(app._on_media_connection_change(False, "a" * 64))
+        assert app._media_connected is False
+        assert app._connected is True
+        assert pipelines[0].reset_calls == 2
+
+
+def test_app_plan3_media_connect_without_pipeline_starts_and_requests_keyframe_after():
+    with _make_app() as (app_mod, app, _win, _server, sent, pipelines, _idle_queue):
+        recorded_idle: list[tuple] = []
+        app_mod.GLib.idle_add = lambda fn, *args: (recorded_idle.append((fn, args)), 1)[1]  # type: ignore[attr-defined]
+
+        # 1. Media connects while pipeline is None -> must NOT send request_keyframe prematurely;
+        #    must queue a one-shot callback returning False that starts pipeline and then requests keyframe.
+        asyncio.run(app._on_media_connection_change(True, "a" * 64))
+        assert app._media_connected is True
+        assert pipelines == []
+        assert sent == []
+        assert len(recorded_idle) == 1
+
+        fn, args = recorded_idle.pop(0)
+        ret = fn(*args)
+        assert ret is False
+        assert len(pipelines) == 1
+        assert pipelines[0].is_running is True
+        assert [m["type"] for m in sent] == ["request_keyframe"]
+
+        # 2. Immediate connect then disconnect before queued callback runs -> must NOT start stray pipeline.
+        pipelines[0].stop()
+        sent.clear()
+        asyncio.run(app._on_media_connection_change(True, "a" * 64))
+        asyncio.run(app._on_media_connection_change(False, "a" * 64))
+        assert len(recorded_idle) == 1
+        fn2, args2 = recorded_idle.pop(0)
+        ret2 = fn2(*args2)
+        assert ret2 is False
+        assert pipelines[0].is_running is False
+        assert sent == []
 
 
 def test_app_plan3_pipeline_error_stops_sends_error_and_updates_banner():
-    app, win, server, sent, pipelines, idle_queue = _make_app()
-    app._on_screen_start_from_ui()
-    sent.clear()
+    with _make_app() as (_app_mod, app, win, server, sent, pipelines, idle_queue):
+        app._on_screen_start_from_ui()
+        sent.clear()
 
-    assert pipelines[0].on_error is not None
-    pipelines[0].on_error("decoder crashed")
-    _drain_idle(idle_queue)
+        assert pipelines[0].on_error is not None
+        pipelines[0].on_error("decoder crashed")
+        _drain_idle(idle_queue)
 
-    assert pipelines[0].stop_calls == 1
-    assert win.paintables[-1] is None
-    assert server.media_closes == 1
-    assert sent[-1]["type"] == "screen_stop"
-    assert sent[-1]["payload"] == {"reason": "encoder_error"}
-    assert app._store.screen_config.state == "error"
-    assert win.screen_configs[-1].state == "error"
-    assert win.banner_errors and "decoder crashed" in win.banner_errors[-1]
+        assert pipelines[0].stop_calls == 1
+        assert win.paintables[-1] is None
+        assert server.media_closes == 1
+        assert sent[-1]["type"] == "screen_stop"
+        assert sent[-1]["payload"] == {"reason": "encoder_error"}
+        assert app._store.screen_config.state == "error"
+        assert win.screen_configs[-1].state == "error"
+        assert win.banner_errors and "decoder crashed" in win.banner_errors[-1]
 
 
 def test_app_plan3_pipeline_need_keyframe_sends_request():
-    app, _win, _server, sent, pipelines, _idle_queue = _make_app()
-    app._on_screen_start_from_ui()
-    sent.clear()
+    with _make_app() as (_app_mod, app, _win, _server, sent, pipelines, _idle_queue):
+        app._on_screen_start_from_ui()
+        sent.clear()
 
-    assert pipelines[0].on_need_keyframe is not None
-    pipelines[0].on_need_keyframe()
-    assert sent[-1]["type"] == "request_keyframe"
+        assert pipelines[0].on_need_keyframe is not None
+        pipelines[0].on_need_keyframe()
+        assert sent[-1]["type"] == "request_keyframe"
 
 
 def test_app_plan3_ui_callbacks_and_auto_stop_on_hide_and_disconnect():
-    app, win, server, sent, pipelines, idle_queue = _make_app()
+    with _make_app() as (_app_mod, app, win, server, sent, pipelines, idle_queue):
+        # Input event forwards verbatim
+        input_msg = make_message("input_event", {"kind": "nav_action", "action": "back"})
+        app._on_input_event_from_ui(input_msg)
+        assert sent[-1] == input_msg
 
-    # Input event forwards verbatim
-    input_msg = make_message("input_event", {"kind": "nav_action", "action": "back"})
-    app._on_input_event_from_ui(input_msg)
-    assert sent[-1] == input_msg
+        # Window hidden stops active mirroring
+        app._on_screen_start_from_ui()
+        sent.clear()
+        app._on_window_hidden()
+        assert pipelines[0].stop_calls == 1
+        assert server.media_closes == 1
+        assert sent[-1]["type"] == "screen_stop"
+        assert sent[-1]["payload"] == {"reason": "user_stopped"}
 
-    # Window hidden stops active mirroring
-    app._on_screen_start_from_ui()
-    sent.clear()
-    app._on_window_hidden()
-    assert pipelines[0].stop_calls == 1
-    assert server.media_closes == 1
-    assert sent[-1]["type"] == "screen_stop"
-    assert sent[-1]["payload"] == {"reason": "user_stopped"}
+        # Control disconnect stops pipeline & resets screen config to idle without sending screen_stop
+        app._on_screen_start_from_ui()
+        sent.clear()
+        asyncio.run(app._on_connection_change(False, "a" * 64))
+        _drain_idle(idle_queue)
+        assert pipelines[0].stop_calls == 2
+        assert app._store.screen_config == ScreenConfig.idle()
+        assert win.paintables[-1] is None
+        assert sent == []
 
-    # Control disconnect stops pipeline & resets screen config to idle without sending screen_stop
-    app._on_screen_start_from_ui()
-    sent.clear()
-    asyncio.run(app._on_connection_change(False, "a" * 64))
-    _drain_idle(idle_queue)
-    assert pipelines[0].stop_calls == 2
-    assert app._store.screen_config == ScreenConfig.idle()
-    assert win.paintables[-1] is None
-    assert sent == []
+
+def test_app_plan3_do_shutdown_flushes_screen_stop_when_mirroring():
+    with _make_app() as (app_mod, app, _win, server, _sent, pipelines, _idle_queue):
+        orig_rct = app_mod.asyncio.run_coroutine_threadsafe
+
+        class _DoneFuture:
+            def result(self, timeout=None):
+                return None
+
+        def _sync_rct(coro, _loop):
+            asyncio.run(coro)
+            return _DoneFuture()
+
+        app_mod.asyncio.run_coroutine_threadsafe = _sync_rct  # type: ignore[assignment]
+        try:
+            app._on_screen_start_from_ui()
+            app.do_shutdown()
+        finally:
+            app_mod.asyncio.run_coroutine_threadsafe = orig_rct  # type: ignore[assignment]
+
+        assert pipelines[0].stop_calls == 1
+        assert server.media_closes == 1
+        assert server.stopped is True
+        assert [m["type"] for m in server.sent_messages] == ["screen_stop"]
+        assert server.sent_messages[0]["payload"] == {"reason": "user_stopped"}

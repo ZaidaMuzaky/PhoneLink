@@ -518,18 +518,25 @@ class PhoneLinkApp(Adw.Application):
         if pipeline is not None and pipeline.is_running:
             pipeline.push_packet(packet)
 
+    def _ensure_video_pipeline_on_media_connect(self) -> bool:
+        if self._connected and (self._media_connected or self._store.screen_config.active):
+            pipeline = self._ensure_video_pipeline_started()
+            if pipeline is not None and self._media_connected:
+                self.send_control_safe(build_request_keyframe())
+        return False
+
     async def _on_media_connection_change(self, connected: bool, _device_id: str | None) -> None:
         self._media_connected = connected
         pipeline = self._video_pipeline
         if connected:
-            if pipeline is not None:
+            if pipeline is not None and pipeline.is_running:
                 pipeline.reset()
-                if not pipeline.is_running:
-                    GLib.idle_add(self._ensure_video_pipeline_started)
+                if self._connected:
+                    self.send_control_safe(build_request_keyframe())
             else:
-                GLib.idle_add(self._ensure_video_pipeline_started)
-            if self._connected:
-                self.send_control_safe(build_request_keyframe())
+                if pipeline is not None:
+                    pipeline.reset()
+                GLib.idle_add(self._ensure_video_pipeline_on_media_connect)
         elif pipeline is not None:
             pipeline.reset()
 
@@ -706,13 +713,16 @@ class PhoneLinkApp(Adw.Application):
     def _on_input_event_from_ui(self, message: dict) -> None:
         self.send_control_safe(message)
 
-    def _on_window_hidden(self) -> None:
-        if (
+    def _is_mirroring_active(self) -> bool:
+        return (
             self._store.screen_config.active
             or self._store.screen_config.state == "awaiting_permission"
             or self._media_connected
             or (self._video_pipeline is not None and self._video_pipeline.is_running)
-        ):
+        )
+
+    def _on_window_hidden(self) -> None:
+        if self._is_mirroring_active():
             self._stop_mirroring(reason="user_stopped", send_stop=True)
 
     def _on_quick_toggle_from_ui(self, target: str, value: str) -> None:
@@ -763,6 +773,24 @@ class PhoneLinkApp(Adw.Application):
         self.send_control_safe(build_notification_filter_update(default_allow, overrides))
 
     def do_shutdown(self) -> None:
+        mirroring_active = self._is_mirroring_active()
+        if (
+            mirroring_active
+            and self._connected
+            and self._loop is not None
+            and self._loop.is_running()
+            and self._server is not None
+        ):
+            try:
+                stop_msg_future = asyncio.run_coroutine_threadsafe(
+                    self._server.send(build_screen_stop("user_stopped")),
+                    self._loop,
+                )
+                stop_msg_future.result(timeout=1.0)
+            except Exception:
+                logger.debug("Failed to flush screen_stop during shutdown")
+            self._close_media_connections_safe()
+
         self._stop_video_pipeline()
 
         if self._sleep_monitor is not None:
