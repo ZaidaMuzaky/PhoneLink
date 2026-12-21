@@ -112,6 +112,15 @@ fun OnboardingScreen(
         )
 
         PermissionStatusCard(
+            title = "Accessibility Service",
+            description = "Enables remote touch, swipe, scroll, navigation, and text input during screen mirroring. If disabled on a sideloaded APK, complete 'Allow Restricted Settings' in App Info first.",
+            badgeText = if (status.accessibilityEnabled) "Enabled" else "Not enabled",
+            isPositive = status.accessibilityEnabled,
+            actionLabel = if (status.accessibilityEnabled) null else "Open Settings",
+            onAction = { PermissionChecker.openAccessibilitySettings(context) },
+        )
+
+        PermissionStatusCard(
             title = "Battery Saver: \"No restrictions\"",
             description = "Prevents HyperOS from killing the background Wi-Fi sync service.",
             badgeText = if (status.batteryUnrestricted) "Unrestricted" else "Restricted",
@@ -157,20 +166,11 @@ fun OnboardingScreen(
 
         ManualChecklistCard(
             title = "Display Pop-up Windows in Background",
-            description = "In Other Permissions, allow background pop-up windows for future screen mirroring & replies.",
+            description = "In Other Permissions, allow background pop-up windows for screen mirroring & replies.",
             checked = backgroundPopupDone,
             onCheckedChange = { backgroundPopupDone = it },
             actionLabel = "Other Perms",
             onAction = { PermissionChecker.openMiuiOtherPermissions(context) },
-        )
-
-        HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
-        SectionHeader("Upcoming Features")
-
-        UpcomingFeatureCard(
-            title = "Accessibility Service",
-            description = "Remote touch, swipe, and navigation input during screen mirroring.",
-            badgeText = "Coming in Plan 3",
         )
 
         Spacer(modifier = Modifier.height(8.dp))
@@ -329,43 +329,6 @@ private fun ManualChecklistCard(
             OutlinedButton(onClick = onAction) {
                 Text(actionLabel)
             }
-        }
-    }
-}
-
-@Composable
-private fun UpcomingFeatureCard(
-    title: String,
-    description: String,
-    badgeText: String,
-) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-    ) {
-        Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.weight(1f),
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                StatusBadge(text = badgeText, isPositive = false, isNeutral = true)
-            }
-            Text(
-                text = description,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
         }
     }
 }

@@ -17,6 +17,7 @@ class PermissionCheckerTest {
             batteryUnrestricted = true,
             paired = false,
             notificationAccess = true,
+            accessibilityEnabled = true,
         )
 
         assertFalse(status.isReadyForPhase1Pairing())
@@ -37,6 +38,7 @@ class PermissionCheckerTest {
             batteryUnrestricted = false,
             paired = false,
             notificationAccess = false,
+            accessibilityEnabled = false,
         )
 
         assertTrue(status.isReadyForPhase1Pairing())
@@ -44,6 +46,7 @@ class PermissionCheckerTest {
             listOf(
                 OnboardingStep.NOTIFICATION_ACCESS,
                 OnboardingStep.DND_ACCESS,
+                OnboardingStep.ACCESSIBILITY_SERVICE,
                 OnboardingStep.BATTERY_UNRESTRICTED,
                 OnboardingStep.PAIR_DESKTOP,
             ),
@@ -58,12 +61,31 @@ class PermissionCheckerTest {
             dndAccess = true,
             batteryUnrestricted = true,
             paired = true,
+            accessibilityEnabled = true,
         )
 
         assertFalse(status.notificationAccess)
         assertTrue(status.isReadyForPhase1Pairing())
         assertEquals(
             listOf(OnboardingStep.NOTIFICATION_ACCESS),
+            status.missingSteps(),
+        )
+    }
+
+    @Test
+    fun missingAccessibilityServiceAppearsInMissingStepsAndDoesNotBlockPairing() {
+        val status = OnboardingStatus(
+            postNotifications = true,
+            dndAccess = true,
+            batteryUnrestricted = true,
+            paired = true,
+            notificationAccess = true,
+        )
+
+        assertFalse(status.accessibilityEnabled)
+        assertTrue(status.isReadyForPhase1Pairing())
+        assertEquals(
+            listOf(OnboardingStep.ACCESSIBILITY_SERVICE),
             status.missingSteps(),
         )
     }
@@ -76,6 +98,7 @@ class PermissionCheckerTest {
             batteryUnrestricted = false,
             paired = false,
             notificationAccess = false,
+            accessibilityEnabled = false,
         )
 
         assertFalse(status.isReadyForPhase1Pairing())
@@ -84,6 +107,7 @@ class PermissionCheckerTest {
                 OnboardingStep.POST_NOTIFICATIONS,
                 OnboardingStep.NOTIFICATION_ACCESS,
                 OnboardingStep.DND_ACCESS,
+                OnboardingStep.ACCESSIBILITY_SERVICE,
                 OnboardingStep.BATTERY_UNRESTRICTED,
                 OnboardingStep.PAIR_DESKTOP,
             ),
@@ -99,6 +123,7 @@ class PermissionCheckerTest {
             batteryUnrestricted = true,
             paired = true,
             notificationAccess = true,
+            accessibilityEnabled = true,
         )
 
         assertTrue(status.isReadyForPhase1Pairing())

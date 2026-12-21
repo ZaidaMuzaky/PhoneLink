@@ -13,12 +13,15 @@ import android.os.PowerManager
 import android.provider.Settings
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import dev.phonelink.companion.input.AccessibilityInputBridge
+import dev.phonelink.companion.input.PhoneLinkAccessibilityService
 import dev.phonelink.companion.security.IdentityStore
 
 enum class OnboardingStep {
     POST_NOTIFICATIONS,
     NOTIFICATION_ACCESS,
     DND_ACCESS,
+    ACCESSIBILITY_SERVICE,
     BATTERY_UNRESTRICTED,
     PAIR_DESKTOP,
 }
@@ -29,6 +32,7 @@ data class OnboardingStatus(
     val batteryUnrestricted: Boolean,
     val paired: Boolean,
     val notificationAccess: Boolean = false,
+    val accessibilityEnabled: Boolean = false,
 ) {
     /**
      * Phase 1 pairing only requires POST_NOTIFICATIONS so that the connectedDevice
@@ -41,6 +45,7 @@ data class OnboardingStatus(
         if (!postNotifications) add(OnboardingStep.POST_NOTIFICATIONS)
         if (!notificationAccess) add(OnboardingStep.NOTIFICATION_ACCESS)
         if (!dndAccess) add(OnboardingStep.DND_ACCESS)
+        if (!accessibilityEnabled) add(OnboardingStep.ACCESSIBILITY_SERVICE)
         if (!batteryUnrestricted) add(OnboardingStep.BATTERY_UNRESTRICTED)
         if (!paired) add(OnboardingStep.PAIR_DESKTOP)
     }
@@ -72,13 +77,39 @@ object PermissionChecker {
         val notificationAccess =
             NotificationManagerCompat.getEnabledListenerPackages(context).contains(context.packageName)
 
+        val accessibilityEnabled = isAccessibilityServiceEnabled(context)
+
         return OnboardingStatus(
             postNotifications = postNotifications,
             dndAccess = dndAccess,
             batteryUnrestricted = batteryUnrestricted,
             paired = identityStore.isPaired(),
             notificationAccess = notificationAccess,
+            accessibilityEnabled = accessibilityEnabled,
         )
+    }
+
+    fun isAccessibilityServiceEnabled(context: Context): Boolean {
+        if (AccessibilityInputBridge.isEnabled.value) return true
+        val expectedComponent = ComponentName(context, PhoneLinkAccessibilityService::class.java)
+        val expectedFull = expectedComponent.flattenToString()
+        val expectedShort = expectedComponent.flattenToShortString()
+        val enabledRaw = runCatching {
+            Settings.Secure.getString(
+                context.contentResolver,
+                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+            )
+        }.getOrNull() ?: return false
+        return enabledRaw.split(':').any { entry ->
+            val trimmed = entry.trim()
+            if (trimmed.isEmpty()) {
+                false
+            } else {
+                trimmed.equals(expectedFull, ignoreCase = true) ||
+                    trimmed.equals(expectedShort, ignoreCase = true) ||
+                    ComponentName.unflattenFromString(trimmed) == expectedComponent
+            }
+        }
     }
 
     fun openAppInfo(context: Context) {
@@ -106,6 +137,13 @@ object PermissionChecker {
 
     fun openDndSettings(context: Context) {
         val intent = Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)
+        if (!startActivitySafely(context, intent)) {
+            openAppInfo(context)
+        }
+    }
+
+    fun openAccessibilitySettings(context: Context) {
+        val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
         if (!startActivitySafely(context, intent)) {
             openAppInfo(context)
         }

@@ -19,6 +19,7 @@ import dev.phonelink.companion.R
 import dev.phonelink.companion.device.AndroidSystemToggleAdapter
 import dev.phonelink.companion.device.DeviceStatusMonitor
 import dev.phonelink.companion.device.QuickToggleController
+import dev.phonelink.companion.input.AccessibilityInputBridge
 import dev.phonelink.companion.media.MediaSessionBridge
 import dev.phonelink.companion.net.ConnectionState
 import dev.phonelink.companion.net.ControlClient
@@ -29,6 +30,7 @@ import dev.phonelink.companion.notifications.NotificationBridgeEvent
 import dev.phonelink.companion.notifications.NotificationFilterStore
 import dev.phonelink.companion.notifications.PhoneLinkNotificationListener
 import dev.phonelink.companion.protocol.Envelope
+import dev.phonelink.companion.protocol.InputEventPayload
 import dev.phonelink.companion.protocol.MediaActionPayload
 import dev.phonelink.companion.protocol.MessageTypes
 import dev.phonelink.companion.protocol.NotificationDismissPayload
@@ -37,6 +39,13 @@ import dev.phonelink.companion.protocol.NotificationPostPayload
 import dev.phonelink.companion.protocol.NotificationReplyPayload
 import dev.phonelink.companion.protocol.NotificationSyncPayload
 import dev.phonelink.companion.protocol.QuickTogglePayload
+import dev.phonelink.companion.protocol.ScreenConfigPayload
+import dev.phonelink.companion.protocol.ScreenStartPayload
+import dev.phonelink.companion.protocol.ScreenStopPayload
+import dev.phonelink.companion.screen.ScreenCaptureActivity
+import dev.phonelink.companion.screen.ScreenCaptureForegroundService
+import dev.phonelink.companion.screen.ScreenSessionBridge
+import dev.phonelink.companion.screen.ScreenSessionEvent
 import dev.phonelink.companion.security.IdentityStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -72,6 +81,9 @@ class ConnectionForegroundService : Service() {
     private lateinit var appCatalogProvider: AppCatalogProvider
 
     private val snapshotPushMutex = Mutex()
+    private val screenConfigLock = Any()
+    @Volatile
+    private var latestScreenConfig: ScreenConfigPayload = ScreenConfigPayload.IDLE
     private var connectionLoopJob: Job? = null
     private var activeSessionJob: Job? = null
 
@@ -269,6 +281,10 @@ class ConnectionForegroundService : Service() {
             sendSafely(deviceStatusMonitor.deviceStatus.value.toEnvelope())
             sendSafely(deviceStatusMonitor.lockState.value.toEnvelope())
             sendSafely(mediaSessionBridge.mediaMetadata.value.toEnvelope())
+            val initialScreenConfig = updateScreenConfig {
+                ScreenConfigPayload.IDLE.copy(accessibilityEnabled = AccessibilityInputBridge.isEnabled.value)
+            }
+            sendSafely(initialScreenConfig.toEnvelope())
 
             launch {
                 deviceStatusMonitor.deviceStatus.drop(1).collect { status ->
@@ -283,6 +299,50 @@ class ConnectionForegroundService : Service() {
             launch {
                 mediaSessionBridge.mediaMetadata.drop(1).collect { metadata ->
                     sendSafely(metadata.toEnvelope())
+                }
+            }
+            launch {
+                AccessibilityInputBridge.isEnabled.drop(1).collect { enabled ->
+                    val updated = updateScreenConfig { it.copy(accessibilityEnabled = enabled) }
+                    sendSafely(updated.toEnvelope())
+                }
+            }
+            launch {
+                ScreenSessionBridge.events.collect { event ->
+                    when (event) {
+                        is ScreenSessionEvent.ConfigChanged -> {
+                            if (
+                                event.config.active ||
+                                event.config.state == "stopped" ||
+                                event.config.state == "error"
+                            ) {
+                                cancelCapturePromptNotification()
+                            }
+                            val updated = updateScreenConfig {
+                                event.config.copy(
+                                    accessibilityEnabled = AccessibilityInputBridge.isEnabled.value,
+                                )
+                            }
+                            sendSafely(updated.toEnvelope())
+                        }
+
+                        is ScreenSessionEvent.Stopped -> {
+                            cancelCapturePromptNotification()
+                            sendSafely(ScreenStopPayload(event.reason).toEnvelope())
+                            val updated = updateScreenConfig {
+                                ScreenConfigPayload(
+                                    active = false,
+                                    width = 0,
+                                    height = 0,
+                                    rotation = 0,
+                                    accessibilityEnabled = AccessibilityInputBridge.isEnabled.value,
+                                    state = "stopped",
+                                    reason = event.reason,
+                                )
+                            }
+                            sendSafely(updated.toEnvelope())
+                        }
+                    }
                 }
             }
             launch {
@@ -382,9 +442,128 @@ class ConnectionForegroundService : Service() {
                     val req = NotificationFilterUpdatePayload.fromJsonObject(envelope.payload)
                     notificationFilterStore.applyUpdate(req.defaultAllow, req.overrides)
                 }
+
+                MessageTypes.SCREEN_START -> {
+                    val req = ScreenStartPayload.fromJsonObject(envelope.payload)
+                    if (deviceStatusMonitor.lockState.value.locked) {
+                        cancelCapturePromptNotification()
+                        sendSafely(ScreenStopPayload("phone_locked").toEnvelope())
+                        val lockedConfig = updateScreenConfig {
+                            ScreenConfigPayload(
+                                active = false,
+                                width = 0,
+                                height = 0,
+                                rotation = 0,
+                                accessibilityEnabled = AccessibilityInputBridge.isEnabled.value,
+                                state = "stopped",
+                                reason = "phone_locked",
+                            )
+                        }
+                        sendSafely(lockedConfig.toEnvelope())
+                    } else {
+                        val awaitingConfig = updateScreenConfig {
+                            ScreenConfigPayload(
+                                active = false,
+                                width = 0,
+                                height = 0,
+                                rotation = 0,
+                                accessibilityEnabled = AccessibilityInputBridge.isEnabled.value,
+                                state = "awaiting_permission",
+                                reason = "tap_phone_notification",
+                            )
+                        }
+                        sendSafely(awaitingConfig.toEnvelope())
+                        launchCapturePrompt(req)
+                    }
+                }
+
+                MessageTypes.SCREEN_STOP -> {
+                    val req = ScreenStopPayload.fromJsonObject(envelope.payload)
+                    cancelCapturePromptNotification()
+                    val wasStreaming = ScreenSessionBridge.isStreaming.value
+                    val wasAwaiting = synchronized(screenConfigLock) {
+                        latestScreenConfig.state == "awaiting_permission"
+                    }
+                    if (wasStreaming) {
+                        ScreenSessionBridge.requestStop(req.reason)
+                    } else {
+                        if (wasAwaiting) {
+                            runCatching {
+                                ScreenCaptureForegroundService.stopCapture(applicationContext, req.reason)
+                            }
+                        }
+                        val stoppedConfig = updateScreenConfig {
+                            ScreenConfigPayload(
+                                active = false,
+                                width = 0,
+                                height = 0,
+                                rotation = 0,
+                                accessibilityEnabled = AccessibilityInputBridge.isEnabled.value,
+                                state = "stopped",
+                                reason = req.reason,
+                            )
+                        }
+                        sendSafely(stoppedConfig.toEnvelope())
+                    }
+                }
+
+                MessageTypes.REQUEST_KEYFRAME -> {
+                    ScreenSessionBridge.requestKeyframe()
+                }
+
+                MessageTypes.INPUT_EVENT -> {
+                    val event = InputEventPayload.fromJsonObject(envelope.payload)
+                    AccessibilityInputBridge.dispatch(event)
+                }
             }
         }.onFailure { err ->
             if (err is CancellationException) throw err
+        }
+    }
+
+    private fun updateScreenConfig(
+        transform: (ScreenConfigPayload) -> ScreenConfigPayload,
+    ): ScreenConfigPayload = synchronized(screenConfigLock) {
+        val updated = transform(latestScreenConfig)
+        latestScreenConfig = updated
+        updated
+    }
+
+    private fun launchCapturePrompt(req: ScreenStartPayload) {
+        val intent = ScreenCaptureActivity.createIntent(
+            context = this,
+            maxSize = req.maxSize,
+            fps = req.fps,
+            bitrateBps = req.bitrateBps,
+        )
+        val pendingIntent = PendingIntent.getActivity(
+            this,
+            ScreenSessionBridge.CAPTURE_PROMPT_NOTIF_ID,
+            intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val notification = NotificationCompat.Builder(this, CAPTURE_PROMPT_CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.presence_video_online)
+            .setContentTitle("Screen sharing requested")
+            .setContentText("Tap to start screen sharing with your desktop")
+            .setContentIntent(pendingIntent)
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_REMINDER)
+            .build()
+        runCatching {
+            notificationManager.notify(ScreenSessionBridge.CAPTURE_PROMPT_NOTIF_ID, notification)
+        }
+        runCatching {
+            startActivity(intent)
+        }
+    }
+
+    private fun cancelCapturePromptNotification() {
+        if (::notificationManager.isInitialized) {
+            runCatching {
+                notificationManager.cancel(ScreenSessionBridge.CAPTURE_PROMPT_NOTIF_ID)
+            }
         }
     }
 
@@ -397,6 +576,13 @@ class ConnectionForegroundService : Service() {
     private fun stopActiveSession() {
         activeSessionJob?.cancel()
         activeSessionJob = null
+        cancelCapturePromptNotification()
+        if (ScreenSessionBridge.isStreaming.value) {
+            ScreenSessionBridge.requestStop("disconnected")
+        }
+        updateScreenConfig {
+            ScreenConfigPayload.IDLE.copy(accessibilityEnabled = AccessibilityInputBridge.isEnabled.value)
+        }
     }
 
     private fun createNotificationChannel() {
@@ -408,7 +594,15 @@ class ConnectionForegroundService : Service() {
             description = "Maintains encrypted Wi-Fi connection to your paired desktop"
             setShowBadge(false)
         }
+        val capturePromptChannel = NotificationChannel(
+            CAPTURE_PROMPT_CHANNEL_ID,
+            "Screen Mirroring Requests",
+            NotificationManager.IMPORTANCE_HIGH,
+        ).apply {
+            description = "Prompts you to approve screen sharing requested from your desktop"
+        }
         notificationManager.createNotificationChannel(channel)
+        notificationManager.createNotificationChannel(capturePromptChannel)
     }
 
     private fun promoteToForeground(statusText: String) {
@@ -454,6 +648,7 @@ class ConnectionForegroundService : Service() {
         const val ACTION_UNPAIR = "dev.phonelink.companion.action.UNPAIR"
 
         const val CHANNEL_ID = "phonelink_connection"
+        const val CAPTURE_PROMPT_CHANNEL_ID = "phonelink_capture_prompt"
         const val NOTIF_ID = 1001
 
         private const val INITIAL_BACKOFF_MS = 2_000L
