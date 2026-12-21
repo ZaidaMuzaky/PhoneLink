@@ -495,3 +495,198 @@ def test_main_window_controls_echo_guard_and_state_views():
     assert row_special.get_title() == "Docs & Sheets <Work>"
 
     win.destroy()
+
+
+@pytest.mark.skipif(not _gtk_available(), reason="GTK4 display unavailable")
+def test_screen_view_states_callbacks_and_accessibility_gate():
+    from phonelink.state.models import ScreenConfig
+    from phonelink.ui.screen_view import ScreenView
+
+    opened_pairing: list[bool] = []
+    started: list[bool] = []
+    stopped: list[bool] = []
+    inputs: list[dict] = []
+
+    view = ScreenView(
+        on_open_pairing=lambda: opened_pairing.append(True),
+        on_start_mirroring=lambda: started.append(True),
+        on_stop_mirroring=lambda: stopped.append(True),
+        on_input_event=inputs.append,
+    )
+
+    # Unpaired -> Pair Device button
+    view.set_connection_status(False, None, has_paired_devices=False)
+    assert view._stack.get_visible_child_name() == "status"
+    assert view._status_page.get_title() == "No Phone Paired"
+    assert view._action_button.get_visible() is True
+    assert view._action_button.get_label() == "Pair Device"
+    view._action_button.emit("clicked")
+    assert opened_pairing == [True]
+
+    # Disconnected with paired devices -> action hidden
+    view.set_connection_status(False, "Xiaomi 12", has_paired_devices=True)
+    assert view._stack.get_visible_child_name() == "status"
+    assert view._status_page.get_title() == "Phone Disconnected"
+    assert view._action_button.get_visible() is False
+
+    # Connected & locked -> Unlock prompt, action hidden
+    view.set_connection_status(True, "Xiaomi 12", has_paired_devices=True)
+    view.set_lock_state(LockState(locked=True, screen_on=False))
+    assert view._status_page.get_title() == "Unlock Xiaomi 12 to view screen"
+    assert view._action_button.get_visible() is False
+
+    # Connected & unlocked & idle -> Start Screen Mirroring
+    view.set_lock_state(LockState(locked=False, screen_on=True))
+    view.set_screen_config(ScreenConfig.idle())
+    assert view._stack.get_visible_child_name() == "status"
+    assert view._status_page.get_title() == "Xiaomi 12 Ready"
+    assert view._action_button.get_visible() is True
+    assert view._action_button.get_label() == "Start Screen Mirroring"
+    view._action_button.emit("clicked")
+    assert started == [True]
+
+    # Awaiting permission -> Cancel calls stop
+    view.set_screen_config(
+        ScreenConfig(
+            active=False,
+            width=0,
+            height=0,
+            rotation=0,
+            accessibility_enabled=False,
+            state="awaiting_permission",
+            reason="",
+        )
+    )
+    assert view._stack.get_visible_child_name() == "status"
+    assert view._status_page.get_title() == "Waiting for phone permission"
+    assert view._action_button.get_label() == "Cancel"
+    view._action_button.emit("clicked")
+    assert stopped == [True]
+
+    # Error -> Retry calls start
+    view.set_screen_config(
+        ScreenConfig(
+            active=False,
+            width=0,
+            height=0,
+            rotation=0,
+            accessibility_enabled=True,
+            state="error",
+            reason="encoder_error",
+        )
+    )
+    assert view._stack.get_visible_child_name() == "status"
+    assert view._status_page.get_title() == "Screen Mirroring Error"
+    assert "encoder_error" in view._status_page.get_description()
+    assert view._action_button.get_label() == "Retry"
+    view._action_button.emit("clicked")
+    assert started == [True, True]
+
+    # Streaming without accessibility -> view-only banner revealed, nav disabled
+    view.set_screen_config(
+        ScreenConfig(
+            active=True,
+            width=720,
+            height=1600,
+            rotation=0,
+            accessibility_enabled=False,
+            state="streaming",
+            reason="",
+        )
+    )
+    assert view._stack.get_visible_child_name() == "stream"
+    assert view._resolution_label.get_label() == "720×1600"
+    assert view._accessibility_banner.get_revealed() is True
+    assert view._nav_back_btn.get_sensitive() is False
+    assert view._nav_home_btn.get_sensitive() is False
+    assert view._nav_recents_btn.get_sensitive() is False
+
+    # Streaming with accessibility -> banner hidden, nav enabled and emits nav_action
+    view.set_screen_config(
+        ScreenConfig(
+            active=True,
+            width=720,
+            height=1600,
+            rotation=0,
+            accessibility_enabled=True,
+            state="streaming",
+            reason="",
+        )
+    )
+    assert view._accessibility_banner.get_revealed() is False
+    assert view._nav_back_btn.get_sensitive() is True
+    view._nav_back_btn.emit("clicked")
+    view._nav_home_btn.emit("clicked")
+    view._nav_recents_btn.emit("clicked")
+    assert [m["payload"] for m in inputs] == [
+        {"kind": "nav_action", "action": "back"},
+        {"kind": "nav_action", "action": "home"},
+        {"kind": "nav_action", "action": "recents"},
+    ]
+
+    # Stop button emits stop callback
+    view._stop_button.emit("clicked")
+    assert stopped == [True, True]
+
+    # Paintable setter accepts Gdk.Texture or None
+    from phonelink.ui.helpers import png_bytes_to_texture
+
+    tex = png_bytes_to_texture(VALID_1X1_PNG)
+    view.set_paintable(tex)
+    assert view._picture.get_paintable() is tex
+    view.set_paintable(None)
+    assert view._picture.get_paintable() is None
+
+
+@pytest.mark.skipif(not _gtk_available(), reason="GTK4 display unavailable")
+def test_main_window_screen_tab_plan3_callbacks():
+    from phonelink.state.models import ScreenConfig
+    from phonelink.ui.main_window import MainWindow
+
+    app = Adw.Application(application_id="dev.phonelink.TestUiPlan3")
+    starts: list[bool] = []
+    stops: list[bool] = []
+    inputs: list[dict] = []
+    hidden: list[bool] = []
+
+    win = MainWindow(
+        application=app,
+        on_quick_toggle=lambda _t, _v: None,
+        on_media_action=lambda _a, _p: None,
+        on_dismiss_notification=lambda _k: None,
+        on_reply_notification=lambda _k, _t: None,
+        on_clear_all_notifications=lambda: None,
+        on_open_filter=lambda: None,
+        on_open_pairing=lambda: None,
+        on_screen_start=lambda: starts.append(True),
+        on_screen_stop=lambda: stops.append(True),
+        on_input_event=inputs.append,
+        on_window_hidden=lambda: hidden.append(True),
+    )
+
+    win.set_connection_status(True, "Xiaomi 12")
+    win.set_lock_state(LockState(locked=False, screen_on=True))
+    win.set_screen_config(
+        ScreenConfig(
+            active=True,
+            width=720,
+            height=1600,
+            rotation=0,
+            accessibility_enabled=True,
+            state="streaming",
+            reason="",
+        )
+    )
+    assert win._screen_view._stack.get_visible_child_name() == "stream"
+    win._screen_view._nav_home_btn.emit("clicked")
+    assert [m["payload"] for m in inputs] == [{"kind": "nav_action", "action": "home"}]
+
+    win.set_screen_paintable(None)
+    assert win._screen_view._picture.get_paintable() is None
+
+    # close-request fires on_window_hidden and returns False so hide-on-close proceeds
+    res = win.emit("close-request")
+    assert hidden == [True]
+    assert res is False
+
+    win.destroy()

@@ -17,6 +17,7 @@ from phonelink.state.models import (
     MediaMetadata,
     NotificationFilterState,
     NotificationItem,
+    ScreenConfig,
 )
 from phonelink.ui.filter_dialog import NotificationFilterDialog
 from phonelink.ui.helpers import (
@@ -28,6 +29,7 @@ from phonelink.ui.helpers import (
 )
 from phonelink.ui.notification_list import NotificationList
 from phonelink.ui.now_playing import NowPlayingBar
+from phonelink.ui.screen_view import ScreenView
 
 
 class MainWindow(Adw.ApplicationWindow):
@@ -44,10 +46,18 @@ class MainWindow(Adw.ApplicationWindow):
         on_clear_all_notifications: Callable[[], None],
         on_open_filter: Callable[[], None],
         on_open_pairing: Callable[[], None],
+        on_screen_start: Callable[[], None] | None = None,
+        on_screen_stop: Callable[[], None] | None = None,
+        on_input_event: Callable[[dict], None] | None = None,
+        on_window_hidden: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(application=application)
         self._on_quick_toggle = on_quick_toggle
         self._on_open_pairing = on_open_pairing
+        self._on_screen_start = on_screen_start or (lambda: None)
+        self._on_screen_stop = on_screen_stop or (lambda: None)
+        self._on_input_event = on_input_event or (lambda _msg: None)
+        self._on_window_hidden = on_window_hidden
 
         self._updating = False
         self._connected = False
@@ -61,6 +71,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.set_title("PhoneLink")
         self.set_default_size(980, 680)
         self.set_hide_on_close(True)
+        self.connect("close-request", self._on_close_request)
 
         self._toast_overlay = Adw.ToastOverlay()
         self.set_content(self._toast_overlay)
@@ -101,15 +112,16 @@ class MainWindow(Adw.ApplicationWindow):
         self._split_view.set_sidebar(sidebar_box)
 
         # Screen tab
-        self._screen_status_page = Adw.StatusPage()
-        self._screen_pair_button = Gtk.Button(label="Pair Device")
-        self._screen_pair_button.add_css_class("pill")
-        self._screen_pair_button.add_css_class("suggested-action")
-        self._screen_pair_button.set_halign(Gtk.Align.CENTER)
-        self._screen_pair_button.connect("clicked", lambda _b: self._on_open_pairing())
-        self._screen_status_page.set_child(self._screen_pair_button)
+        self._screen_view = ScreenView(
+            on_open_pairing=self._on_open_pairing,
+            on_start_mirroring=self._on_screen_start,
+            on_stop_mirroring=self._on_screen_stop,
+            on_input_event=self._on_input_event,
+        )
+        self._screen_status_page = self._screen_view._status_page
+        self._screen_pair_button = self._screen_view._action_button
 
-        screen_page = self._view_stack.add_titled(self._screen_status_page, "screen", "Screen")
+        screen_page = self._view_stack.add_titled(self._screen_view, "screen", "Screen")
         screen_page.set_icon_name("phone-symbolic")
 
         # Device tab
@@ -270,38 +282,26 @@ class MainWindow(Adw.ApplicationWindow):
         next_mode = next_ringer_mode(self._ringer_mode)
         self._on_quick_toggle("ringer", next_mode)
 
-    def _refresh_screen_status_page(self) -> None:
-        device_name = self._device_label or "Phone"
-        if not self._connected:
-            if not self._has_paired_devices:
-                self._screen_status_page.set_icon_name("phone-symbolic")
-                self._screen_status_page.set_title("No Phone Paired")
-                self._screen_status_page.set_description(
-                    "Pair your Android phone to sync notifications, status, media, and screen."
-                )
-                self._screen_pair_button.set_visible(True)
-            else:
-                self._screen_status_page.set_icon_name("network-offline-symbolic")
-                self._screen_status_page.set_title("Phone Disconnected")
-                self._screen_status_page.set_description(
-                    f"Waiting for {device_name} to reconnect over Wi-Fi."
-                )
-                self._screen_pair_button.set_visible(False)
-            return
+    def _on_close_request(self, _window: Adw.ApplicationWindow) -> bool:
+        if self._on_window_hidden is not None:
+            self._on_window_hidden()
+        return False
 
-        self._screen_pair_button.set_visible(False)
-        if self._lock_state is not None and self._lock_state.locked:
-            self._screen_status_page.set_icon_name("system-lock-screen-symbolic")
-            self._screen_status_page.set_title(f"Unlock {device_name} to view screen")
-            self._screen_status_page.set_description(
-                "Unlock your phone to start mirroring in Plan 3."
-            )
-        else:
-            self._screen_status_page.set_icon_name("video-display-symbolic")
-            self._screen_status_page.set_title(f"{device_name} Ready")
-            self._screen_status_page.set_description(
-                "Phone is unlocked and ready for screen mirroring (Plan 3)."
-            )
+    def _refresh_screen_status_page(self) -> None:
+        self._screen_view.set_connection_status(
+            self._connected,
+            self._device_label,
+            self._has_paired_devices,
+        )
+        self._screen_view.set_lock_state(self._lock_state)
+
+    def set_screen_config(self, config: ScreenConfig) -> None:
+        """Update the Screen tab mirroring state and remote control capabilities."""
+        self._screen_view.set_screen_config(config)
+
+    def set_screen_paintable(self, paintable: object) -> None:
+        """Set the active `Gdk.Paintable` video frame source on the Screen tab."""
+        self._screen_view.set_paintable(paintable)
 
     def set_connection_status(
         self,
