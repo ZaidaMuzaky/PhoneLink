@@ -1,7 +1,7 @@
 # PhoneLink Progress Tracker
 
-**Active Phase:** Phase 1 — Plan 2 (Notifications, Per-App Filter, Quick Toggles & Now Playing)  
-**Branch:** `feat/phase1-plan2`
+**Active Phase:** Phase 1 — Plan 3 (Screen Mirroring & Remote Control)  
+**Branch:** `feat/phase1-plan3`
 
 ## Plan 1 Tasks Checklist (Tasks 0–7 — Complete)
 
@@ -41,9 +41,44 @@
     - Android: `./android/gradlew -p android -Dorg.gradle.java.home=/home/helel/.local/opt/jdk-21 testDebugUnitTest assembleDebug` → **39 passed, 0 skipped, 0 failures, 0 errors**.
   - Optional manual-only checks not triggered during automated probe: live messaging app `RemoteInput` inline reply send (UI reply entry rendered cleanly on `can_reply=true` notification) and live music playback `media_metadata` / `media_action` (`media_metadata.active` was `false` during probe).
 
+## Plan 3 Tasks Checklist (Tasks 1–8)
+
+- [x] **Task 1: Wire Protocol v1 Plan 3 Extensions, Shared Test Vectors & Typed Models / Media Codecs** (`146cb79`)
+  - Updated `docs/protocol.md` (Section 3c: `screen_start`, `screen_stop`, `screen_config`, `request_keyframe`, `input_event`; Section 6 active binary framing `MAX_MEDIA_FRAME_BYTES = 4_194_304`, `min_len = 10`, reserved flag mask `0x03`).
+  - Extended `shared/test-vectors/control_frames.json` (`19` → `28` valid vectors) and created `shared/test-vectors/media_frames.json` (`3` valid + invalid lengths/flags).
+  - Added `desktop/phonelink/protocol/media_framing.py`, Plan 3 dataclasses/parsers/builders in `desktop/phonelink/state/models.py`, `MessageTypes` in `Messages.kt`, `Plan3Messages.kt`, `MediaFrameCodec.kt`, and parity tests (`test_vectors.py`, `test_plan3_protocol.py`, `FrameCodecTest.kt`, `Plan3MessagesTest.kt`, `MediaFrameCodecTest.kt`).
+- [x] **Task 2: Desktop `ControlServer` Media Channel Routing & GStreamer `VideoPipeline`** (`d91bdf7`, fix `6bea988`)
+  - Extended `desktop/phonelink/net/server.py` with isolated `channel="media"` binary framing callbacks (`on_media_frame`, `on_media_connection_change`, `media_idle_timeout`) and `close_media_connections()`.
+  - Added `desktop/phonelink/media/video_pipeline.py` (`H264StreamGate`, `select_h264_decoder_name`, lazy-`gi` GStreamer `VideoPipeline` with `vah264dec` → `openh264dec` fallback and stale-bus guard) plus `test_media_channel.py` and `test_video_pipeline.py`.
+- [x] **Task 3: Desktop `screen_input.py`, GTK4 `ScreenView` & `MainWindow` Screen Tab** (`036fef2`, fix `6e64f87`)
+  - Added pure-Python `desktop/phonelink/ui/screen_input.py` (`CONTAIN` letterboxing, integer `0..10000` coords, tap/swipe/scroll/key translators), `desktop/phonelink/ui/screen_view.py`, lazy `__getattr__` in `desktop/phonelink/ui/__init__.py`, and integrated `ScreenView` + `close-request` hide hook into `main_window.py`.
+  - Added `test_screen_input.py` (subprocess `gi`-isolation check) and extended `test_ui_widgets.py` (fixed GTK4 `close-request` assertion).
+- [x] **Task 4: Android `ScreenEncoderConfig`, `ScreenSessionBridge`, `MediaClient`, `ScreenCaptureActivity` & `ScreenCaptureForegroundService`** (`e6c9c8b`, fix `80a965d`)
+  - Extracted shared internal mTLS 1.3 helpers from `ControlClient.kt` for reuse by `MediaClient.kt` (`tcpNoDelay = true`, bounded config-preserving queue).
+  - Added `ScreenEncoderConfig.kt` (16px-aligned sizing, `KEY_MAX_B_FRAMES = 0`, Constrained Baseline → Baseline fallback), `ScreenSessionBridge.kt`, `ScreenCaptureActivity.kt` (`createConfigForDefaultDisplay()` on API 34+), `ScreenCaptureForegroundService.kt` (`startForeground` before `getMediaProjection`, rotation reconfiguration, generation-guarded drain loop & atomic CAS teardown), and `ScreenEncoderConfigTest.kt`.
+- [x] **Task 5: Android `InputGestureMapper` & `PhoneLinkAccessibilityService`** (`19afb19`)
+  - Added `accessibility_service_config.xml`, pure `InputGestureMapper.kt` (with Unicode code-point-safe backspace) + identity-guarded `AccessibilityInputBridge`, `PhoneLinkAccessibilityService.kt` (`dispatchGesture`, global nav, `ACTION_SET_TEXT` / `ACTION_IME_ENTER` + clipboard `ACTION_PASTE` fallback), and `InputGestureMapperTest.kt`.
+- [x] **Task 6: Desktop `PhoneStateStore` & `PhoneLinkApp` Plan 3 Wiring** (`730c0ef`, fix `f472f71`)
+  - Added `StoreEvents.screen_changed` and `PhoneStateStore.screen_config` (preserving `accessibility_enabled` on `screen_stop`, resetting on disconnect).
+  - Wired `PhoneLinkApp` for fast-path asyncio-thread media pushing, `GLib.idle_add` lifecycle wrapper (always returning `False`), `request_keyframe` after pipeline start, error teardown calling `pipeline.stop()`, auto-stop on hide/disconnect/shutdown (`screen_stop("user_stopped")`), and isolated `test_app_plan3.py`.
+- [x] **Task 7: Android Manifest, `ConnectionForegroundService`, Live Accessibility Onboarding & APK Build** (`95d5b88`)
+  - Declared `FOREGROUND_SERVICE_MEDIA_PROJECTION`, `ScreenCaptureActivity`, `ScreenCaptureForegroundService` (`mediaProjection`), and `PhoneLinkAccessibilityService` (`BIND_ACCESSIBILITY_SERVICE` + `@string/accessibility_service_description`).
+  - Added live `ACCESSIBILITY_SERVICE` status to `PermissionChecker.kt`, `OnboardingScreen.kt` (removed "Upcoming Features"), and `PermissionCheckerTest.kt`.
+  - Wired `ConnectionForegroundService.kt` (`latestScreenConfig` with live `accessibilityEnabled`, `phone_locked` rejection, HyperOS 3 high-priority prompt notification + `startActivity`, `SCREEN_STOP`, `REQUEST_KEYFRAME`, `INPUT_EVENT`, disconnect cleanup).
+- [x] **Final Whole-Branch Review Fix Wave** (`df8b083`)
+  - Negated GTK4 scroll `dx`/`dy` in `desktop/phonelink/ui/screen_input.py` (+ `test_screen_input.py`) to match `docs/protocol.md` §3c / Android `InputGestureMapper` touch-delta semantics.
+  - Gated `ScreenCaptureForegroundService.onStartCommand(ACTION_STOP)` `emitStopped` on `hadActiveSession` and deduplicated `ScreenSessionEvent.Stopped` in `ConnectionForegroundService.kt`.
+  - Guarded `SCREEN_START` while `ScreenSessionBridge.isStreaming.value` so duplicate start requests refresh live config instead of clobbering it with `awaiting_permission`.
+  - **Verification inside Flatpak session (`df8b083`):**
+    - Android: `JAVA_HOME="$HOME/.local/opt/jdk-21" ./android/gradlew -p android -Dorg.gradle.java.home=/home/helel/.local/opt/jdk-21 testDebugUnitTest assembleDebug --offline` → **BUILD SUCCESSFUL, 63 passed, 0 failures, 0 errors, 0 skipped**; `android/app/build/outputs/apk/debug/app-debug.apk` (**27M**, `27919511` bytes).
+    - Desktop (Flatpak lacks host `pytest`, `gi`, `cryptography`, `gst`): `python3 -m py_compile` → **OK (20 `.py` files)**; pure-stdlib Python test runner → **41 passed, 0 failed** (`test_vectors.py`: 3, `test_plan3_protocol.py`: 3, `test_video_pipeline.py`: 6, `test_screen_input.py`: 8, `test_state_store.py`: 14, `test_app_plan3.py`: 7).
+- [ ] **Task 8: Host Fedora 45 `pytest` & Real-Hardware Verification (Pending User)**
+  - Run full Desktop suite on Fedora Workstation 45 host: `cd desktop && python3 -m pytest -v`.
+  - Sideload `android/app/build/outputs/apk/debug/app-debug.apk` to Xiaomi 12, enable **Accessibility Service** in Onboarding (after *Allow restricted settings* if prompted), and verify locked/unlocked mirroring, HyperOS prompt notification fallback, portrait/landscape rotation, tap/swipe/scroll/nav/text input, and stop/hide/disconnect teardown.
+
 ## Real-Hardware Verification Status
-- **Fedora Workstation 45:** Plan 1 & Plan 2 verified live (`73 passed` Wayland pytest, `desktop-file-validate` exit `0`, live `PhoneLinkApp` probe + GTK4 PNG snapshots).
-- **Xiaomi 12 (HyperOS 3):** Plan 1 & Plan 2 verified live (`39 passed` unit tests, `e510bb2` debug APK sideloaded cleanly, live mTLS 1.3 + Plan 2 protocol & UI screens verified).
+- **Fedora Workstation 45:** Plan 1 & Plan 2 verified live (`73 passed` Wayland pytest, `desktop-file-validate` exit `0`). Plan 3 Tasks 1–7 implemented and verified with `py_compile` (20 files) + 41 pure-stdlib tests inside Flatpak; full host `pytest` (`test_media_channel.py`, `test_ui_widgets.py`, `test_app_plan2.py`, GStreamer `fakesink`) and live mirroring pending Task 8 on host.
+- **Xiaomi 12 (HyperOS 3):** Plan 1 & Plan 2 verified live. Plan 3 Tasks 1–7 implemented and verified (`63 passed` unit tests, `df8b083` `app-debug.apk` 27M built cleanly); sideloading and live mirroring/input verification pending Task 8.
 
 ## Key Decisions & Gotchas
 - **APK Size & Bandwidth Budget:** `notification_apps` caps 32×32 PNG icons at `<= 8_192` raw bytes and enforces a `<= 768_000`-byte total frame budget (dropping overflow icons while keeping every app entry); `notification_sync` caps at `100` items with empty `icon_png_b64`.
@@ -57,5 +92,10 @@
 - **Fast `ControlServer.stop()` (Python 3.13+):** `ControlServer.stop()` closes listening sockets and active clients (`close_clients()` + `await reset_connections()`) before `await self._server.wait_closed()`, preventing 5s shutdown hangs (`e510bb2`).
 - **`NotificationListenerService.requestRebind` & HyperOS 3 `AutoStartManagerService` (`MIUIOP(10008)`):** `NotificationBridge.requestRebindIfNeeded` invokes `NotificationListenerService.requestRebind(...)` on service/activity startup (`e510bb2`). On Xiaomi HyperOS 3, `AutoStartManagerService` rejects listener binding on cold-start or APK updates unless **HyperOS Background Autostart** (`MIUIOP(10008)`) is enabled via **HyperOS Setup Checklist → Background Autostart**.
 
+- **Plan 3 Integer-Only Coordinates & Touch-Delta Scroll Sign:** Normalized `input_event` coordinates use fixed-point integers `0..10000` (scroll deltas `-10000..10000`) to preserve canonical wire JSON. `docs/protocol.md` §3c and `InputGestureMapper.kt` define touch-delta sign (`dy=-1500` drags finger up to scroll down), so desktop `screen_input.py` negates GTK4 `EventControllerScroll` `dx`/`dy`.
+- **Plan 3 `mediaProjection` FGS & HyperOS 3 Prompt Fallback:** `ScreenCaptureActivity` uses `MediaProjectionConfig.createConfigForDefaultDisplay()` on API 34+ and starts `ScreenCaptureForegroundService` only after `RESULT_OK`, calling `ServiceCompat.startForeground(..., FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)` **before** `getMediaProjection(...)`. Because HyperOS 3 blocks background activity launches by default, `ConnectionForegroundService` posts a high-priority heads-up notification (`CAPTURE_PROMPT_NOTIF_ID`) alongside attempting `startActivity(...)`.
+- **Plan 3 `GLib.idle_add` & Pure-Python Separation:** `PhoneLinkApp` schedules a wrapper returning `False` (never a method returning a truthy `VideoPipeline`) onto `GLib.idle_add`. `desktop/phonelink/ui/__init__.py` uses lazy `__getattr__` and `VideoPipeline` lazy-imports `gi`/`Gst` so pure helpers test cleanly without `gi`.
+- **Flatpak Host-Pytest Deferral:** Antigravity ran inside Flatpak without Fedora host RPMs (`pytest`, `gi`, `cryptography`, `gst`); desktop syntax + pure-stdlib tests passed here, while full `pytest` and GStreamer smoke checks run on Fedora Workstation 45 host in Task 8.
+
 ## Next Task
-- **Phase 1, Plan 3:** Implement Screen Mirroring & Remote Control (`screen_start`, `screen_stop`, `screen_config`, `request_keyframe`, `input_event`, binary H.264 media channel with `MediaCodec` + GStreamer `openh264dec` / GTK4 `Gtk.Video`, and Android `AccessibilityService` input injection).
+- **Phase 1, Plan 3 — Task 8:** On Fedora Workstation 45 host, run `cd desktop && python3 -m pytest -v`, sideload `android/app/build/outputs/apk/debug/app-debug.apk` to Xiaomi 12, and execute live screen mirroring & remote control verification (portrait/landscape rotation, HyperOS prompt fallback, locked-phone prompt, Accessibility input, and stop/hide/disconnect teardown).
