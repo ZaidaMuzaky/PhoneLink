@@ -16,6 +16,7 @@ from phonelink.state.models import (
     MediaMetadata,
     NotificationFilterState,
     NotificationItem,
+    ScreenConfig,
     parse_device_status,
     parse_lock_state,
     parse_media_metadata,
@@ -25,6 +26,8 @@ from phonelink.state.models import (
     parse_notification_post,
     parse_notification_sync,
     parse_quick_toggle_state,
+    parse_screen_config,
+    parse_screen_stop,
 )
 
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
@@ -77,6 +80,7 @@ class StoreEvents:
     lock_changed: bool = False
     media_changed: bool = False
     apps_changed: bool = False
+    screen_changed: bool = False
 
 
 class PhoneStateStore:
@@ -90,6 +94,7 @@ class PhoneStateStore:
         self._notifications: dict[str, NotificationItem] = {}
         self._sorted_notifications: list[NotificationItem] = []
         self._filter_state: NotificationFilterState = NotificationFilterState()
+        self._screen_config: ScreenConfig = ScreenConfig.idle()
         self._icon_cache: OrderedDict[str, bytes] = OrderedDict()
         self._subscribers: list[Callable[[StoreEvents], None]] = []
 
@@ -117,6 +122,11 @@ class PhoneStateStore:
     def filter_state(self) -> NotificationFilterState:
         """Current per-app notification filter state."""
         return self._filter_state
+
+    @property
+    def screen_config(self) -> ScreenConfig:
+        """Current screen mirroring state and stream geometry."""
+        return self._screen_config
 
     def get_icon_png(self, package_name: str) -> bytes | None:
         """Return cached PNG bytes for `package_name` (refreshing LRU recency), or None."""
@@ -260,6 +270,21 @@ class PhoneStateStore:
             default_allow, overrides = parse_notification_filter_update(payload)
             self._update_filter_state(default_allow, overrides)
             events = StoreEvents(apps_changed=True)
+        elif msg_type == "screen_config":
+            self._screen_config = parse_screen_config(payload)
+            events = StoreEvents(screen_changed=True)
+        elif msg_type == "screen_stop":
+            stop = parse_screen_stop(payload)
+            self._screen_config = replace(
+                self._screen_config,
+                active=False,
+                width=0,
+                height=0,
+                rotation=0,
+                state="stopped",
+                reason=stop.reason,
+            )
+            events = StoreEvents(screen_changed=True)
         else:
             return StoreEvents()
 
@@ -289,20 +314,35 @@ class PhoneStateStore:
         """Apply a local per-app filter update immediately."""
         self._update_filter_state(default_allow, overrides)
 
+    def set_screen_state_local(self, state: str, reason: str = "") -> ScreenConfig:
+        """Update local screen mirroring state while preserving `accessibility_enabled`."""
+        self._screen_config = replace(
+            self._screen_config,
+            active=False,
+            width=0,
+            height=0,
+            rotation=0,
+            state=state,
+            reason=reason,
+        )
+        return self._screen_config
+
     def on_disconnected(self) -> StoreEvents:
-        """Clear transient notifications and reset phone status, lock, and media state."""
+        """Clear transient notifications and reset phone status, lock, media, and screen state."""
         cleared_keys = tuple(item.key for item in self._sorted_notifications)
         self._notifications.clear()
         self._sorted_notifications = []
         self._media_metadata = MediaMetadata.inactive()
         self._device_status = _default_device_status()
         self._lock_state = LockState(locked=False, screen_on=True)
+        self._screen_config = ScreenConfig.idle()
         events = StoreEvents(
             withdrawn_keys=cleared_keys,
             notifications_changed=bool(cleared_keys),
             status_changed=True,
             lock_changed=True,
             media_changed=True,
+            screen_changed=True,
         )
         self._notify(events)
         return events

@@ -64,6 +64,8 @@ class FakeMainWindow:
         self.banner_errors: list[str] = []
         self.toasts: list[str] = []
         self.focused_reply_keys: list[str] = []
+        self.screen_configs: list[object] = []
+        self.screen_paintables: list[object] = []
 
     def present(self) -> None:
         self.presented += 1
@@ -109,6 +111,12 @@ class FakeMainWindow:
 
     def update_filter_dialog_if_open(self, filter_state, icon_lookup) -> None:
         self.filter_dialog_updates.append(filter_state)
+
+    def set_screen_config(self, config) -> None:
+        self.screen_configs.append(config)
+
+    def set_screen_paintable(self, paintable: object) -> None:
+        self.screen_paintables.append(paintable)
 
 
 class SpyNotifications:

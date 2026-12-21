@@ -20,19 +20,25 @@ from gi.repository import Adw, Gio, GLib
 
 from phonelink.desktop_integration.autostart import AutostartManager
 from phonelink.desktop_integration.notifications import GnomeNotificationBridge
+from phonelink.media.video_pipeline import VideoPipeline
 from phonelink.net.avahi import AvahiPublisher
 from phonelink.net.server import ControlServer
 from phonelink.net.sleep_monitor import SleepMonitor
 from phonelink.protocol.framing import ProtocolError
+from phonelink.protocol.media_framing import MediaPacket
 from phonelink.security.identity import DeviceIdentity, TrustStore, load_or_create_identity
 from phonelink.security.pairing import PairingSession, list_candidate_lan_ips
 from phonelink.state.models import (
     PLAN2_MESSAGE_TYPES,
+    PLAN3_MESSAGE_TYPES,
     build_media_action,
     build_notification_dismiss,
     build_notification_filter_update,
     build_notification_reply,
     build_quick_toggle,
+    build_request_keyframe,
+    build_screen_start,
+    build_screen_stop,
 )
 from phonelink.state.store import PhoneStateStore, StoreEvents
 from phonelink.ui.main_window import MainWindow
@@ -109,6 +115,8 @@ class PhoneLinkApp(Adw.Application):
 
         self._window: PairingWindow | None = None
         self._main_window: MainWindow | None = None
+        self._video_pipeline: VideoPipeline | None = None
+        self._media_connected = False
         self._connected = False
         self._connected_device_id: str | None = None
         self._device_names: dict[str, str] = {}
@@ -177,6 +185,8 @@ class PhoneLinkApp(Adw.Application):
             on_manual_confirm_request=self._on_manual_confirm_request,
             on_pairing_complete=self._on_pairing_complete,
             host_name=self._hostname,
+            on_media_frame=self._on_media_frame,
+            on_media_connection_change=self._on_media_connection_change,
         )
 
         self._start_network_thread()
@@ -248,6 +258,10 @@ class PhoneLinkApp(Adw.Application):
                 on_clear_all_notifications=self._on_clear_all_notifications,
                 on_open_filter=lambda: self.activate_action("notification-filter", None),
                 on_open_pairing=self._open_pairing_window,
+                on_screen_start=self._on_screen_start_from_ui,
+                on_screen_stop=self._on_screen_stop_from_ui,
+                on_input_event=self._on_input_event_from_ui,
+                on_window_hidden=self._on_window_hidden,
             )
             self._sync_main_window_all()
         return self._main_window
@@ -413,6 +427,9 @@ class PhoneLinkApp(Adw.Application):
             self._store.filter_state,
             self._store.get_icon_png,
         )
+        self._main_window.set_screen_config(self._store.screen_config)
+        if self._video_pipeline is not None and self._video_pipeline.is_running:
+            self._main_window.set_screen_paintable(self._video_pipeline.paintable)
 
     def _sync_window_status(self) -> bool:
         if self._window is not None:
@@ -450,6 +467,12 @@ class PhoneLinkApp(Adw.Application):
                 self._store.filter_state,
                 self._store.get_icon_png,
             )
+        if events.screen_changed:
+            self._main_window.set_screen_config(self._store.screen_config)
+            if self._store.screen_config.active:
+                self._ensure_video_pipeline_started()
+            elif self._store.screen_config.state in ("idle", "stopped", "error"):
+                self._stop_video_pipeline()
         if events.toggle_error is not None:
             self._main_window.show_banner_error(events.toggle_error)
 
@@ -465,6 +488,8 @@ class PhoneLinkApp(Adw.Application):
     def _handle_connection_change_on_main(self, connected: bool) -> bool:
         self._sync_window_status()
         if not connected:
+            self._media_connected = False
+            self._stop_video_pipeline()
             events = self._store.on_disconnected()
             self._apply_store_events(events)
         if self._main_window is not None:
@@ -485,8 +510,28 @@ class PhoneLinkApp(Adw.Application):
                 self._device_names[dev_id.lower()] = dev_name.strip()
                 GLib.idle_add(self._sync_window_status)
             return
-        if msg_type in PLAN2_MESSAGE_TYPES:
+        if msg_type in PLAN2_MESSAGE_TYPES or msg_type in PLAN3_MESSAGE_TYPES:
             GLib.idle_add(self._handle_plan2_message_on_main, message)
+
+    async def _on_media_frame(self, _device_id: str, packet: MediaPacket) -> None:
+        pipeline = self._video_pipeline
+        if pipeline is not None and pipeline.is_running:
+            pipeline.push_packet(packet)
+
+    async def _on_media_connection_change(self, connected: bool, _device_id: str | None) -> None:
+        self._media_connected = connected
+        pipeline = self._video_pipeline
+        if connected:
+            if pipeline is not None:
+                pipeline.reset()
+                if not pipeline.is_running:
+                    GLib.idle_add(self._ensure_video_pipeline_started)
+            else:
+                GLib.idle_add(self._ensure_video_pipeline_started)
+            if self._connected:
+                self.send_control_safe(build_request_keyframe())
+        elif pipeline is not None:
+            pipeline.reset()
 
     async def _on_connection_change(self, connected: bool, device_id: str | None) -> None:
         self._connected = connected
@@ -587,6 +632,89 @@ class PhoneLinkApp(Adw.Application):
         future.add_done_callback(self._on_send_future_done)
         return True
 
+    def _ensure_video_pipeline_started(self) -> VideoPipeline | None:
+        if self._video_pipeline is None:
+            self._video_pipeline = VideoPipeline(
+                on_error=self._on_pipeline_error,
+                on_need_keyframe=self._on_pipeline_need_keyframe,
+            )
+        if not self._video_pipeline.is_running:
+            try:
+                self._video_pipeline.start()
+            except Exception as exc:
+                logger.warning("Failed to start VideoPipeline: %s", exc)
+                self._store.set_screen_state_local("error", "encoder_error")
+                if self._main_window is not None:
+                    self._main_window.set_screen_paintable(None)
+                    self._main_window.set_screen_config(self._store.screen_config)
+                    self._main_window.show_banner_error(f"Screen mirroring error: {exc}")
+                return None
+        if self._main_window is not None:
+            self._main_window.set_screen_paintable(self._video_pipeline.paintable)
+        return self._video_pipeline
+
+    def _stop_video_pipeline(self) -> None:
+        if self._video_pipeline is not None and self._video_pipeline.is_running:
+            try:
+                self._video_pipeline.stop()
+            except Exception:
+                logger.exception("Error stopping VideoPipeline")
+        if self._main_window is not None:
+            self._main_window.set_screen_paintable(None)
+
+    def _close_media_connections_safe(self) -> None:
+        if self._server is None or self._loop is None or not self._loop.is_running():
+            return
+        try:
+            self._loop.call_soon_threadsafe(self._server.close_media_connections)
+        except RuntimeError:
+            pass
+
+    def _stop_mirroring(self, *, reason: str = "user_stopped", send_stop: bool = True) -> None:
+        self._stop_video_pipeline()
+        self._close_media_connections_safe()
+        if send_stop:
+            self.send_control_safe(build_screen_stop(reason))
+            self._store.set_screen_state_local("stopped", reason)
+            if self._main_window is not None:
+                self._main_window.set_screen_config(self._store.screen_config)
+
+    def _on_pipeline_error(self, detail: str) -> None:
+        GLib.idle_add(self._handle_pipeline_error_on_main, detail)
+
+    def _handle_pipeline_error_on_main(self, detail: str) -> bool:
+        self._stop_video_pipeline()
+        self.send_control_safe(build_screen_stop("encoder_error"))
+        self._close_media_connections_safe()
+        self._store.set_screen_state_local("error", "encoder_error")
+        if self._main_window is not None:
+            self._main_window.set_screen_config(self._store.screen_config)
+            self._main_window.show_banner_error(f"Screen mirroring error: {detail}")
+        return False
+
+    def _on_pipeline_need_keyframe(self) -> None:
+        self.send_control_safe(build_request_keyframe())
+
+    def _on_screen_start_from_ui(self) -> None:
+        if self._ensure_video_pipeline_started() is None:
+            return
+        self.send_control_safe(build_screen_start())
+
+    def _on_screen_stop_from_ui(self) -> None:
+        self._stop_mirroring(reason="user_stopped", send_stop=True)
+
+    def _on_input_event_from_ui(self, message: dict) -> None:
+        self.send_control_safe(message)
+
+    def _on_window_hidden(self) -> None:
+        if (
+            self._store.screen_config.active
+            or self._store.screen_config.state == "awaiting_permission"
+            or self._media_connected
+            or (self._video_pipeline is not None and self._video_pipeline.is_running)
+        ):
+            self._stop_mirroring(reason="user_stopped", send_stop=True)
+
     def _on_quick_toggle_from_ui(self, target: str, value: str) -> None:
         self.send_control_safe(build_quick_toggle(target, value))
 
@@ -635,6 +763,8 @@ class PhoneLinkApp(Adw.Application):
         self.send_control_safe(build_notification_filter_update(default_allow, overrides))
 
     def do_shutdown(self) -> None:
+        self._stop_video_pipeline()
+
         if self._sleep_monitor is not None:
             try:
                 self._sleep_monitor.stop()

@@ -10,6 +10,7 @@ from phonelink.state.models import (
     LockState,
     MediaMetadata,
     NotificationItem,
+    ScreenConfig,
 )
 from phonelink.state.store import PhoneStateStore, StoreEvents
 
@@ -471,3 +472,107 @@ def test_on_disconnected_resets_transient_state_and_notifies():
         ringer_mode="normal",
         dnd_access=False,
     )
+
+
+def test_screen_config_initial_default():
+    store = PhoneStateStore()
+    assert store.screen_config == ScreenConfig.idle()
+    assert store.screen_config.active is False
+    assert store.screen_config.state == "idle"
+    assert store.screen_config.accessibility_enabled is False
+
+
+def test_screen_config_and_screen_stop_preserve_accessibility_enabled():
+    store = PhoneStateStore()
+    received: list[StoreEvents] = []
+    store.subscribe(received.append)
+
+    e1 = store.apply_message(
+        _msg(
+            "screen_config",
+            {
+                "active": True,
+                "width": 1080,
+                "height": 2400,
+                "rotation": 90,
+                "accessibility_enabled": True,
+                "state": "streaming",
+                "reason": "",
+            },
+        )
+    )
+    assert e1 == StoreEvents(screen_changed=True)
+    assert store.screen_config == ScreenConfig(
+        active=True,
+        width=1080,
+        height=2400,
+        rotation=90,
+        accessibility_enabled=True,
+        state="streaming",
+        reason="",
+    )
+
+    e2 = store.apply_message(_msg("screen_stop", {"reason": "phone_locked"}))
+    assert e2 == StoreEvents(screen_changed=True)
+    assert store.screen_config == ScreenConfig(
+        active=False,
+        width=0,
+        height=0,
+        rotation=0,
+        accessibility_enabled=True,
+        state="stopped",
+        reason="phone_locked",
+    )
+    assert len(received) == 2
+
+
+def test_screen_config_resets_to_idle_on_disconnected():
+    store = PhoneStateStore()
+    store.apply_message(
+        _msg(
+            "screen_config",
+            {
+                "active": True,
+                "width": 1080,
+                "height": 2400,
+                "rotation": 0,
+                "accessibility_enabled": True,
+                "state": "streaming",
+                "reason": "",
+            },
+        )
+    )
+
+    ev = store.on_disconnected()
+    assert ev.screen_changed is True
+    assert store.screen_config == ScreenConfig.idle()
+
+
+def test_set_screen_state_local_preserves_accessibility_enabled():
+    store = PhoneStateStore()
+    store.apply_message(
+        _msg(
+            "screen_config",
+            {
+                "active": True,
+                "width": 1080,
+                "height": 2400,
+                "rotation": 180,
+                "accessibility_enabled": True,
+                "state": "streaming",
+                "reason": "",
+            },
+        )
+    )
+
+    updated = store.set_screen_state_local("error", "encoder_error")
+    assert updated == ScreenConfig(
+        active=False,
+        width=0,
+        height=0,
+        rotation=0,
+        accessibility_enabled=True,
+        state="error",
+        reason="encoder_error",
+    )
+    assert store.screen_config == updated
