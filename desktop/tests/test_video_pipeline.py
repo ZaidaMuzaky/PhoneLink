@@ -85,6 +85,46 @@ def test_select_h264_decoder_name_priority_order():
     assert select_h264_decoder_name(lambda _name: False) is None
 
 
+def test_video_pipeline_on_bus_error_ignores_stale_or_stopped_bus():
+    errors: list[str] = []
+    need_keyframes: list[bool] = []
+    pipeline = VideoPipeline(
+        use_fakesink=True,
+        on_error=errors.append,
+        on_need_keyframe=lambda: need_keyframes.append(True),
+    )
+
+    class _FakeErr:
+        message = "boom"
+
+    class _FakeMessage:
+        def parse_error(self):
+            return _FakeErr(), "debug"
+
+    current_bus = object()
+    stale_bus = object()
+    msg = _FakeMessage()
+
+    # Stopped pipeline must ignore bus errors even on matching bus reference
+    pipeline._running = False
+    pipeline._bus = current_bus
+    pipeline._on_bus_error(current_bus, msg)
+    assert errors == []
+    assert need_keyframes == []
+
+    # Running pipeline must ignore bus errors from a stale/replaced bus
+    pipeline._running = True
+    pipeline._bus = current_bus
+    pipeline._on_bus_error(stale_bus, msg)
+    assert errors == []
+    assert need_keyframes == []
+
+    # Current bus while running still reports the error
+    pipeline._on_bus_error(current_bus, msg)
+    assert errors == ["boom (debug)"]
+    assert need_keyframes == []
+
+
 def test_video_pipeline_fakesink_smoke_when_gst_available():
     try:
         import gi  # type: ignore

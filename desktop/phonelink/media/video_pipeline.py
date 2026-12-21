@@ -189,13 +189,15 @@ class VideoPipeline:
         self._running = False
         self._gate.reset()
 
-    def _on_bus_error(self, _bus, message) -> None:
+    def _on_bus_error(self, bus, message) -> None:
         err, debug = message.parse_error()
         detail = f"{err.message} ({debug})" if debug else err.message
         need_keyframe = False
         error_to_report: str | None = None
 
         with self._lock:
+            if not self._running or bus is not self._bus:
+                return
             gst_mod = self._gst
             can_fallback = (
                 gst_mod is not None
