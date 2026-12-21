@@ -44,11 +44,11 @@ class ScreenCaptureForegroundService : Service() {
     private lateinit var projectionManager: MediaProjectionManager
 
     private val sessionGeneration = AtomicLong(0L)
-    private val drainRunning = AtomicBoolean(false)
     private val pipelineLock = Any()
 
     private var encoderThread: HandlerThread? = null
     private var encoderHandler: Handler? = null
+    private var activeDrainRunning: AtomicBoolean? = null
     private var drainThread: Thread? = null
 
     private var mediaClient: MediaClient? = null
@@ -169,17 +169,23 @@ class ScreenCaptureForegroundService : Service() {
             identityStore = identityStore,
             onKeyframeNeeded = { requestSyncFrame() },
             onError = {
-                if (generation == sessionGeneration.get()) {
-                    teardownAndStop(reason = "disconnected", emitStopped = true, stopService = true)
-                }
+                teardownAndStop(
+                    reason = "disconnected",
+                    emitStopped = true,
+                    stopService = true,
+                    expectedGeneration = generation,
+                )
             },
         )
         val connectResult = client.connect()
         if (connectResult.isFailure) {
             client.close()
-            if (generation == sessionGeneration.get()) {
-                teardownAndStop(reason = "disconnected", emitStopped = true, stopService = true)
-            }
+            teardownAndStop(
+                reason = "disconnected",
+                emitStopped = true,
+                stopService = true,
+                expectedGeneration = generation,
+            )
             return
         }
         if (generation != sessionGeneration.get()) {
@@ -192,17 +198,23 @@ class ScreenCaptureForegroundService : Service() {
         }.getOrNull()
         if (projection == null) {
             client.close()
-            if (generation == sessionGeneration.get()) {
-                teardownAndStop(reason = "projection_stopped", emitStopped = true, stopService = true)
-            }
+            teardownAndStop(
+                reason = "projection_stopped",
+                emitStopped = true,
+                stopService = true,
+                expectedGeneration = generation,
+            )
             return
         }
 
         val callback = object : MediaProjection.Callback() {
             override fun onStop() {
-                if (generation == sessionGeneration.get()) {
-                    teardownAndStop(reason = "projection_stopped", emitStopped = true, stopService = true)
-                }
+                teardownAndStop(
+                    reason = "projection_stopped",
+                    emitStopped = true,
+                    stopService = true,
+                    expectedGeneration = generation,
+                )
             }
         }
         projection.registerCallback(callback, handler)
@@ -218,9 +230,12 @@ class ScreenCaptureForegroundService : Service() {
             runCatching { projection.unregisterCallback(callback) }
             runCatching { projection.stop() }
             client.close()
-            if (generation == sessionGeneration.get()) {
-                teardownAndStop(reason = "encoder_error", emitStopped = true, stopService = true)
-            }
+            teardownAndStop(
+                reason = "encoder_error",
+                emitStopped = true,
+                stopService = true,
+                expectedGeneration = generation,
+            )
             return
         }
         val (codec, surface) = codecPair
@@ -242,9 +257,12 @@ class ScreenCaptureForegroundService : Service() {
             runCatching { projection.unregisterCallback(callback) }
             runCatching { projection.stop() }
             client.close()
-            if (generation == sessionGeneration.get()) {
-                teardownAndStop(reason = "encoder_error", emitStopped = true, stopService = true)
-            }
+            teardownAndStop(
+                reason = "encoder_error",
+                emitStopped = true,
+                stopService = true,
+                expectedGeneration = generation,
+            )
             return
         }
 
@@ -285,23 +303,28 @@ class ScreenCaptureForegroundService : Service() {
         ScreenSessionBridge.registerActiveCallbacks(
             onKeyframeRequest = { requestSyncFrame() },
             onStopRequest = { reason ->
-                if (generation == sessionGeneration.get()) {
-                    teardownAndStop(reason = reason, emitStopped = true, stopService = true)
-                }
+                teardownAndStop(
+                    reason = reason,
+                    emitStopped = true,
+                    stopService = true,
+                    expectedGeneration = generation,
+                )
             },
         )
         startDrainLoop(generation, codec, client)
-        ScreenSessionBridge.emitConfig(
-            ScreenConfigPayload(
-                active = true,
-                width = encW,
-                height = encH,
-                rotation = metrics.rotationDegrees,
-                accessibilityEnabled = false,
-                state = "streaming",
-                reason = "",
-            ),
-        )
+        if (generation == sessionGeneration.get()) {
+            ScreenSessionBridge.emitConfig(
+                ScreenConfigPayload(
+                    active = true,
+                    width = encW,
+                    height = encH,
+                    rotation = metrics.rotationDegrees,
+                    accessibilityEnabled = false,
+                    state = "streaming",
+                    reason = "",
+                ),
+            )
+        }
     }
 
     private fun reconfigureIfNeeded(generation: Long) {
@@ -338,9 +361,12 @@ class ScreenCaptureForegroundService : Service() {
 
         val codecPair = createAndStartEncoder(newW, newH, activeFps, activeBitrateBps)
         if (codecPair == null) {
-            if (generation == sessionGeneration.get()) {
-                teardownAndStop(reason = "encoder_error", emitStopped = true, stopService = true)
-            }
+            teardownAndStop(
+                reason = "encoder_error",
+                emitStopped = true,
+                stopService = true,
+                expectedGeneration = generation,
+            )
             return
         }
         val (newCodec, newSurface) = codecPair
@@ -350,9 +376,12 @@ class ScreenCaptureForegroundService : Service() {
             display.setSurface(newSurface)
         }.onFailure {
             releaseCodecAndSurface(newCodec, newSurface)
-            if (generation == sessionGeneration.get()) {
-                teardownAndStop(reason = "encoder_error", emitStopped = true, stopService = true)
-            }
+            teardownAndStop(
+                reason = "encoder_error",
+                emitStopped = true,
+                stopService = true,
+                expectedGeneration = generation,
+            )
             return
         }
 
@@ -370,17 +399,19 @@ class ScreenCaptureForegroundService : Service() {
         }
 
         startDrainLoop(generation, newCodec, client)
-        ScreenSessionBridge.emitConfig(
-            ScreenConfigPayload(
-                active = true,
-                width = newW,
-                height = newH,
-                rotation = newRotation,
-                accessibilityEnabled = false,
-                state = "streaming",
-                reason = "",
-            ),
-        )
+        if (generation == sessionGeneration.get()) {
+            ScreenSessionBridge.emitConfig(
+                ScreenConfigPayload(
+                    active = true,
+                    width = newW,
+                    height = newH,
+                    rotation = newRotation,
+                    accessibilityEnabled = false,
+                    state = "streaming",
+                    reason = "",
+                ),
+            )
+        }
     }
 
     private fun createAndStartEncoder(
@@ -419,13 +450,12 @@ class ScreenCaptureForegroundService : Service() {
     }
 
     private fun startDrainLoop(generation: Long, codec: MediaCodec, client: MediaClient) {
-        stopDrainLoop()
-        drainRunning.set(true)
+        val loopRunning = AtomicBoolean(true)
         val thread = Thread(
             {
                 val bufferInfo = MediaCodec.BufferInfo()
                 try {
-                    while (drainRunning.get() && generation == sessionGeneration.get()) {
+                    while (loopRunning.get() && generation == sessionGeneration.get()) {
                         val outputIndex = codec.dequeueOutputBuffer(bufferInfo, DEQUEUE_TIMEOUT_US)
                         when {
                             outputIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> Unit
@@ -475,19 +505,45 @@ class ScreenCaptureForegroundService : Service() {
         ).apply {
             isDaemon = true
         }
+
+        val previousFlag: AtomicBoolean?
+        val previousThread: Thread?
         synchronized(pipelineLock) {
+            if (generation != sessionGeneration.get()) return
+            previousFlag = activeDrainRunning
+            previousThread = drainThread
+            activeDrainRunning = loopRunning
             drainThread = thread
         }
-        thread.start()
+
+        previousFlag?.set(false)
+        if (previousThread != null && Thread.currentThread() !== previousThread) {
+            runCatching { previousThread.join(DRAIN_JOIN_TIMEOUT_MS) }
+        }
+        if (loopRunning.get() && generation == sessionGeneration.get()) {
+            thread.start()
+        } else {
+            synchronized(pipelineLock) {
+                if (activeDrainRunning === loopRunning) {
+                    activeDrainRunning = null
+                }
+                if (drainThread === thread) {
+                    drainThread = null
+                }
+            }
+        }
     }
 
     private fun stopDrainLoop() {
-        drainRunning.set(false)
-        val thread = synchronized(pipelineLock) {
-            val t = drainThread
+        val flag: AtomicBoolean?
+        val thread: Thread?
+        synchronized(pipelineLock) {
+            flag = activeDrainRunning
+            thread = drainThread
+            activeDrainRunning = null
             drainThread = null
-            t
         }
+        flag?.set(false)
         if (thread != null && Thread.currentThread() !== thread) {
             runCatching { thread.join(DRAIN_JOIN_TIMEOUT_MS) }
         }
@@ -507,8 +563,15 @@ class ScreenCaptureForegroundService : Service() {
         reason: String,
         emitStopped: Boolean,
         stopService: Boolean,
+        expectedGeneration: Long? = null,
     ) {
-        sessionGeneration.incrementAndGet()
+        if (expectedGeneration != null) {
+            if (!sessionGeneration.compareAndSet(expectedGeneration, expectedGeneration + 1L)) {
+                return
+            }
+        } else {
+            sessionGeneration.incrementAndGet()
+        }
         teardownResourcesOnly()
         if (emitStopped) {
             ScreenSessionBridge.emitStopped(reason)
