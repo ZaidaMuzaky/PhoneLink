@@ -28,6 +28,7 @@ DEFAULT_CAPABILITIES = [
     "media",
     "screen",
     "files",
+    "clipboard",
 ]
 
 

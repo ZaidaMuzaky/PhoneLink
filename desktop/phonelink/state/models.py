@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass, field
 
@@ -1130,6 +1131,152 @@ def build_transfer_complete(
             "sha256": sha256,
             "saved_name": saved_name,
             "error": error,
+        },
+        msg_id=msg_id,
+        ts=ts,
+    )
+
+
+# --- Phase 2 Plan 2: Shared Clipboard ---
+
+MAX_CLIPBOARD_TEXT_BYTES = 262_144
+MAX_CLIPBOARD_IMAGE_BYTES = 20_971_520
+
+PHASE2_PLAN2_MESSAGE_TYPES = frozenset({"clipboard_sync"})
+CLIPBOARD_CONTENT_TYPES = frozenset({"text", "image"})
+CLIPBOARD_IMAGE_MIME_TYPES = frozenset({"image/png", "image/jpeg", "image/webp"})
+CLIPBOARD_SOURCES = frozenset({"desktop", "android"})
+
+
+@dataclass(frozen=True)
+class ClipboardSyncPayload:
+    """Validated `clipboard_sync` message payload."""
+
+    content_type: str
+    text: str
+    mime_type: str
+    size_bytes: int
+    content_hash: str
+    transfer_id: str
+    source: str
+
+
+def _validate_clipboard_sync(
+    content_type: object,
+    text: object,
+    mime_type: object,
+    size_bytes: object,
+    content_hash: object,
+    transfer_id: object,
+    source: object,
+) -> ClipboardSyncPayload:
+    if not isinstance(content_type, str):
+        raise ProtocolError("Field 'content_type' must be a string")
+    _require_enum(content_type, CLIPBOARD_CONTENT_TYPES, "clipboard content_type")
+
+    if not isinstance(text, str):
+        raise ProtocolError("Field 'text' must be a string")
+    if not isinstance(mime_type, str):
+        raise ProtocolError("Field 'mime_type' must be a string")
+    if not isinstance(transfer_id, str):
+        raise ProtocolError("Field 'transfer_id' must be a string")
+    if not isinstance(content_hash, str) or _SHA256_HEX_RE.match(content_hash) is None:
+        raise ProtocolError(
+            f"Field 'content_hash' must be 64 lowercase hex chars, got {content_hash!r}"
+        )
+    if not isinstance(source, str):
+        raise ProtocolError("Field 'source' must be a string")
+    _require_enum(source, CLIPBOARD_SOURCES, "clipboard source")
+
+    if content_type == "text":
+        if mime_type != "text/plain":
+            raise ProtocolError(
+                f"Text clipboard_sync requires mime_type 'text/plain', got {mime_type!r}"
+            )
+        if transfer_id != "":
+            raise ProtocolError(
+                f"Text clipboard_sync requires empty transfer_id, got {transfer_id!r}"
+            )
+        encoded = text.encode("utf-8")
+        actual_size = len(encoded)
+        if actual_size > MAX_CLIPBOARD_TEXT_BYTES:
+            raise ProtocolError(
+                f"Text clipboard_sync exceeds {MAX_CLIPBOARD_TEXT_BYTES} UTF-8 bytes (got {actual_size})"
+            )
+        _validate_int_range(size_bytes, "size_bytes", 0, MAX_CLIPBOARD_TEXT_BYTES)
+        if size_bytes != actual_size:
+            raise ProtocolError(
+                f"Text clipboard_sync size_bytes {size_bytes} does not match UTF-8 length {actual_size}"
+            )
+        expected_hash = hashlib.sha256(encoded).hexdigest()
+        if content_hash != expected_hash:
+            raise ProtocolError(
+                f"Text clipboard_sync content_hash mismatch: expected {expected_hash}, got {content_hash}"
+            )
+    else:
+        if text != "":
+            raise ProtocolError("Image clipboard_sync requires empty 'text'")
+        _require_enum(mime_type, CLIPBOARD_IMAGE_MIME_TYPES, "clipboard image mime_type")
+        _validate_int_range(size_bytes, "size_bytes", 1, MAX_CLIPBOARD_IMAGE_BYTES)
+        _validate_transfer_id(transfer_id)
+
+    return ClipboardSyncPayload(
+        content_type=content_type,
+        text=text,
+        mime_type=mime_type,
+        size_bytes=size_bytes,  # type: ignore[arg-type]
+        content_hash=content_hash,
+        transfer_id=transfer_id,
+        source=source,
+    )
+
+
+def parse_clipboard_sync(payload: object) -> ClipboardSyncPayload:
+    """Parse and validate a `clipboard_sync` payload."""
+    data = _require_dict(payload, "clipboard_sync")
+    return _validate_clipboard_sync(
+        content_type=data.get("content_type"),
+        text=data.get("text"),
+        mime_type=data.get("mime_type"),
+        size_bytes=data.get("size_bytes"),
+        content_hash=data.get("content_hash"),
+        transfer_id=data.get("transfer_id"),
+        source=data.get("source"),
+    )
+
+
+def build_clipboard_sync(
+    content_type: str,
+    text: str,
+    mime_type: str,
+    size_bytes: int,
+    content_hash: str,
+    transfer_id: str = "",
+    source: str = "desktop",
+    *,
+    msg_id: str | None = None,
+    ts: int | None = None,
+) -> dict:
+    """Build a canonical `clipboard_sync` control message."""
+    validated = _validate_clipboard_sync(
+        content_type=content_type,
+        text=text,
+        mime_type=mime_type,
+        size_bytes=size_bytes,
+        content_hash=content_hash,
+        transfer_id=transfer_id,
+        source=source,
+    )
+    return make_message(
+        "clipboard_sync",
+        {
+            "content_type": validated.content_type,
+            "text": validated.text,
+            "mime_type": validated.mime_type,
+            "size_bytes": validated.size_bytes,
+            "content_hash": validated.content_hash,
+            "transfer_id": validated.transfer_id,
+            "source": validated.source,
         },
         msg_id=msg_id,
         ts=ts,

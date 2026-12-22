@@ -1,6 +1,6 @@
 # PhoneLink Wire Protocol Specification (v1)
 
-**Status:** Active (Phase 2, Plan 1)  
+**Status:** Active (Phase 2, Plan 2)  
 **Single Source of Truth:** Every wire message, frame format, pairing formula, and discovery record MUST match this document and `shared/test-vectors/`.
 
 ---
@@ -417,6 +417,45 @@ Phase 2 Plan 1 extends the authenticated `control` channel with file/image trans
 
 ---
 
+## 3e. Phase 2 Plan 2 Control Message Payloads (Shared Clipboard)
+
+Phase 2 Plan 2 extends the authenticated `control` channel with bidirectional text and image clipboard synchronization, reusing the binary `transfer` channel (§6b) with `purpose="clipboard_image"` for image bytes. Clients supporting shared clipboard advertise `"clipboard"` in `hello.capabilities` (e.g., `["notifications", "device_status", "quick_toggles", "media", "screen", "files", "clipboard"]`).
+
+### 1. `clipboard_sync` (Android ↔ Desktop)
+
+```json
+{"content_type":"text","text":"Hello 你好 📋","mime_type":"text/plain","size_bytes":17,"content_hash":"f822536adabd2cf4115a82655cd38fbe3f367a58077a2528ca6f6023b5a3ffb2","transfer_id":"","source":"android"}
+```
+
+```json
+{"content_type":"image","text":"","mime_type":"image/png","size_bytes":65536,"content_hash":"a91182022aac34e39ff2132ae455568083a349e9c639d8c4691225be2a37f64a","transfer_id":"tx-clip-001","source":"desktop"}
+```
+
+- Key order: `content_type`, `text`, `mime_type`, `size_bytes`, `content_hash`, `transfer_id`, `source`.
+- `content_type`: `"text" | "image"`.
+- `text`:
+  - For `content_type == "text"`: UTF-8 string whose UTF-8 byte length is `<= 262_144` bytes (256 KiB).
+  - For `content_type == "image"`: MUST be `""`.
+- `mime_type`:
+  - For `content_type == "text"`: MUST be `"text/plain"`.
+  - For `content_type == "image"`: `"image/png" | "image/jpeg" | "image/webp"`.
+- `size_bytes`:
+  - For `content_type == "text"`: integer `0..262_144`, MUST equal the exact UTF-8 byte length of `text`.
+  - For `content_type == "image"`: integer `1..20_971_520` (20 MiB).
+- `content_hash`: 64-char lowercase hexadecimal SHA-256 digest (`^[0-9a-f]{64}\z`).
+  - For `content_type == "text"`: MUST equal `sha256(text.encode("utf-8")).hexdigest()`.
+  - For `content_type == "image"`: SHA-256 digest of the raw image bytes (verified on transfer completion).
+- `transfer_id`:
+  - For `content_type == "text"`: MUST be `""`.
+  - For `content_type == "image"`: valid transfer ID matching `^[A-Za-z0-9_-]{1,128}$` referencing the paired `transfer_offer(purpose="clipboard_image")`.
+- `source`: `"desktop" | "android"`.
+- **Loop & Privacy Rules:**
+  - Receivers MUST suppress echoing a clip whose SHA-256 matches the last received remote clip (unless explicitly force-sent by the user) or the last sent clip within the duplicate window.
+  - Senders MUST skip clips flagged sensitive (e.g., Android `ClipDescription.EXTRA_IS_SENSITIVE`).
+  - Image bytes MUST be sniffed against PNG (`\x89PNG\r\n\x1a\n`), JPEG (`\xff\xd8\xff`), or WebP (`RIFF....WEBP`) magic bytes before offering or accepting into the clipboard.
+
+---
+
 ## 4. QR Payload, SAS Formula & Pairing Security
 
 ### QR Code Payload JSON
@@ -533,12 +572,13 @@ After completing mTLS and sending `hello` with `"channel": "transfer"` on port `
 - **Plan 2 (Status, Media, Notifications & Filters):** `device_status`, `lock_state`, `quick_toggle`, `quick_toggle_state`, `media_metadata`, `media_action`, `notification_sync`, `notification_post`, `notification_dismiss`, `notification_reply`, `notification_apps`, `notification_filter_update`.
 - **Plan 3 (Screen Mirroring & Remote Control):** `screen_start`, `screen_stop`, `screen_config`, `request_keyframe`, `input_event` (`tap`, `swipe`, `scroll`, `nav_action`, `text_input`).
 - **Phase 2 Plan 1 (File Transfer):** `transfer_offer`, `transfer_accept`, `transfer_cancel`, `transfer_complete`.
+- **Phase 2 Plan 2 (Shared Clipboard):** `clipboard_sync`.
 
 ---
 
 ## 8. Shared Test Vectors
 
-- `shared/test-vectors/control_frames.json`: Canonical Plan 1, Plan 2, Plan 3, and Phase 2 Plan 1 control frame byte parity (32 valid vectors including non-ASCII UTF-8 strings) and invalid frame lengths (`0`, `1048577`, `2147483648`).
+- `shared/test-vectors/control_frames.json`: Canonical Plan 1, Plan 2, Plan 3, Phase 2 Plan 1, and Phase 2 Plan 2 control frame byte parity (34 valid vectors including non-ASCII UTF-8 strings) and invalid frame lengths (`0`, `1048577`, `2147483648`).
 - `shared/test-vectors/media_frames.json`: Canonical Plan 3 binary media frame vectors (`config_sps_pps`, `keyframe_idr`, `delta_slice`), invalid frame lengths (`0`, `9`, `4194305`, `2147483648`), and invalid flags (`4`, `255`).
 - `shared/test-vectors/transfer_frames.json`: Canonical Phase 2 Plan 1 binary transfer frame vectors (`data_chunk`, `eof_sha256`, `abort_stream`), invalid frame lengths (`0`, `8`, `1048577`, `2147483648`), invalid flags (`3`, `4`, `255`), and invalid per-flag payload lengths (`DATA`: `[0]`, `EOF`: `[0, 31, 33]`, `ABORT`: `[1]`).
 - `shared/test-vectors/pairing_payload.json`: Valid/invalid QR pairing payloads and canonical SAS test vectors.

@@ -38,6 +38,8 @@ object MessageTypes {
     const val TRANSFER_ACCEPT = "transfer_accept"
     const val TRANSFER_CANCEL = "transfer_cancel"
     const val TRANSFER_COMPLETE = "transfer_complete"
+
+    const val CLIPBOARD_SYNC = "clipboard_sync"
 }
 
 @Serializable
@@ -92,6 +94,7 @@ fun makeHello(
         "media",
         "screen",
         "files",
+        "clipboard",
     ),
 ): Envelope = makeEnvelope(
     type = MessageTypes.HELLO,
