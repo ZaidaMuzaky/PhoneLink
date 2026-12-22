@@ -827,3 +827,180 @@ def test_send_image_cancels_transfer_when_send_control_fails(tmp_path: Path):
 
     asyncio.run(_run())
 
+
+def test_unfocused_remote_text_preserves_last_remote_canonical_image_hash(tmp_path: Path):
+    reencoded_png = b"\x89PNG\r\n\x1a\n" + b"reencoded-unfocused-check"
+
+    class ReencodingClipboardAdapter(FakeClipboardAdapter):
+        def __init__(self) -> None:
+            super().__init__()
+            self.last_canonical_image_hash: str | None = None
+
+        def set_text(self, text: str) -> bool:
+            ok = super().set_text(text)
+            if ok:
+                self.last_canonical_image_hash = None
+            return ok
+
+        def set_image(self, data: bytes, mime_type: str) -> bool:
+            self.image_calls.append((data, mime_type))
+            if not self.next_set_result:
+                return False
+            self.last_canonical_image_hash = sha256_hex(reencoded_png)
+            self.current_clip = LocalClip(
+                content_type="image",
+                mime_type="image/png",
+                image_bytes=reencoded_png,
+            )
+            return True
+
+    async def _run() -> None:
+        active = True
+        sent_controls: list[dict] = []
+        toasts: list[str] = []
+        store = PhoneStateStore()
+        loop_guard = ClipboardLoopGuard()
+        adapter = ReencodingClipboardAdapter()
+
+        async def _send_control(msg: dict) -> None:
+            sent_controls.append(msg)
+
+        tm = TransferManager(
+            downloads_dir=tmp_path / "downloads",
+            send_control=_send_control,
+            on_update=lambda _rec: None,
+        )
+        clip_mgr = DesktopClipboardManager(
+            transfer_manager=tm,
+            loop_guard=loop_guard,
+            send_control=_send_control,
+            store=store,
+            on_status_toast=toasts.append,
+            clipboard_adapter=adapter,
+            is_window_active=lambda: active,
+            temp_dir=tmp_path / "clip-tmp",
+        )
+
+        # Apply a remote JPEG image while focused -> adapter records canonical re-encoded PNG hash.
+        tid = "tx-clip-canon-unfocused"
+        img_msg = build_clipboard_sync(
+            "image",
+            "",
+            "image/jpeg",
+            len(JPEG_BYTES),
+            sha256_hex(JPEG_BYTES),
+            transfer_id=tid,
+            source="android",
+        )
+        await clip_mgr.handle_clipboard_sync(img_msg["payload"])
+        await _start_loopback_transfer(tm, tid, JPEG_BYTES, filename="clip.jpg", mime_type="image/jpeg")
+        assert clip_mgr._last_remote_canonical_hash == sha256_hex(reencoded_png)
+
+        # Remote text arrives while unfocused -> applied=False, canonical hash MUST be preserved.
+        active = False
+        text = "unfocused text"
+        text_msg = build_clipboard_sync(
+            "text",
+            text,
+            "text/plain",
+            len(text.encode("utf-8")),
+            sha256_hex(text.encode("utf-8")),
+            transfer_id="",
+            source="android",
+        )
+        await clip_mgr.handle_clipboard_sync(text_msg["payload"])
+        assert store.clipboard_state is not None
+        assert store.clipboard_state.content_type == "text"
+        assert store.clipboard_state.applied_to_local is False
+        assert clip_mgr._last_remote_canonical_hash == sha256_hex(reencoded_png)
+
+        # A force=False read of the still-live re-encoded image must NOT echo back.
+        clip_mgr.send_local_clipboard(force=False)
+        await asyncio.sleep(0.02)
+        assert not [m for m in sent_controls if m["type"] == "clipboard_sync"]
+        clip_mgr.cleanup()
+
+    asyncio.run(_run())
+
+
+def test_failed_send_control_does_not_suppress_immediate_retry(tmp_path: Path):
+    async def _run() -> None:
+        sent_controls: list[dict] = []
+        toasts: list[str] = []
+        fail_sync = True
+        store = PhoneStateStore()
+        loop_guard = ClipboardLoopGuard()
+        adapter = FakeClipboardAdapter()
+
+        async def _send_control(msg: dict) -> None:
+            sent_controls.append(msg)
+            if fail_sync and msg["type"] == "clipboard_sync":
+                raise RuntimeError("transient control failure")
+
+        tm = TransferManager(
+            downloads_dir=tmp_path / "downloads",
+            send_control=_send_control,
+            on_update=lambda _rec: None,
+        )
+        clip_mgr = DesktopClipboardManager(
+            transfer_manager=tm,
+            loop_guard=loop_guard,
+            send_control=_send_control,
+            store=store,
+            on_status_toast=toasts.append,
+            clipboard_adapter=adapter,
+            temp_dir=tmp_path / "clip-tmp",
+        )
+
+        # Text: failed send_control must NOT record_sent, so immediate force=False retries.
+        adapter.current_clip = LocalClip(content_type="text", text="retry text", mime_type="text/plain")
+        clip_mgr.send_local_clipboard(force=False)
+        await asyncio.sleep(0.03)
+        assert len([m for m in sent_controls if m["type"] == "clipboard_sync"]) == 1
+
+        fail_sync = False
+        clip_mgr.send_local_clipboard(force=False)
+        await asyncio.sleep(0.03)
+        assert len([m for m in sent_controls if m["type"] == "clipboard_sync"]) == 2
+        assert toasts[-1] == "Clipboard sent"
+
+        # Image: failed send_control must NOT record_sent, so immediate force=False retries.
+        sent_controls.clear()
+        toasts.clear()
+        fail_sync = True
+        adapter.current_clip = LocalClip(
+            content_type="image",
+            mime_type="image/png",
+            image_bytes=PNG_BYTES,
+        )
+        clip_mgr.send_local_clipboard(force=False)
+        await asyncio.sleep(0.05)
+        assert len([m for m in sent_controls if m["type"] == "clipboard_sync"]) == 1
+
+        fail_sync = False
+        clip_mgr.send_local_clipboard(force=False)
+        await asyncio.sleep(0.05)
+        assert len([m for m in sent_controls if m["type"] == "clipboard_sync"]) == 2
+        assert toasts[-1] == "Clipboard image sent"
+
+        # Canonical hash is also cleared only after a successful send.
+        sent_controls.clear()
+        fail_sync = True
+        clip_mgr._last_remote_canonical_hash = sha256_hex(JPEG_BYTES)
+        adapter.current_clip = LocalClip(
+            content_type="text",
+            text="canonical reset test",
+            mime_type="text/plain",
+        )
+        clip_mgr.send_local_clipboard(force=False)
+        await asyncio.sleep(0.03)
+        assert clip_mgr._last_remote_canonical_hash == sha256_hex(JPEG_BYTES)
+
+        fail_sync = False
+        clip_mgr.send_local_clipboard(force=False)
+        await asyncio.sleep(0.03)
+        assert clip_mgr._last_remote_canonical_hash is None
+        clip_mgr.cleanup()
+
+    asyncio.run(_run())
+

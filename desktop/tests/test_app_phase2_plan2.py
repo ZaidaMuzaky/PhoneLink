@@ -352,7 +352,16 @@ def test_app_phase2_plan2_send_clipboard_action_and_accel():
         app._register_actions()
         action = app.lookup_action("send-clipboard")
         assert action is not None
-        assert app.get_accels_for_action("app.send-clipboard") == ["<Primary><Shift>v"]
+        accels = app.get_accels_for_action("app.send-clipboard")
+        if _USING_STUBS:
+            assert accels == ["<Primary><Shift>v"]
+        else:
+            from gi.repository import Gtk
+
+            assert len(accels) == 1
+            actual = Gtk.accelerator_parse(accels[0])
+            expected = Gtk.accelerator_parse("<Primary><Shift>v")
+            assert actual[0] is True and actual == expected
 
         # Disconnected shows helpful toast and does not send.
         app._connected = False

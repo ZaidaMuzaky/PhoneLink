@@ -78,6 +78,39 @@ class ClipboardBridgeTest {
     }
 
     @Test
+    fun pruneCacheDirSkipsTmpFilesAndPreservesOldestKeepFile() {
+        val dir = tempFolder.newFolder("keep-tmp-cache")
+        val baseTime = 1_700_000_000_000L
+        val oldest = File(dir, "clip-1-keep.png").apply {
+            writeText("keep")
+            assertTrue(setLastModified(baseTime))
+        }
+        (2..6).forEach { i ->
+            val f = File(dir, "clip-$i.png")
+            f.writeText("x")
+            assertTrue(f.setLastModified(baseTime + i * 1_000L))
+        }
+        val tmpFile = File(dir, ".clip-in-flight.tmp").apply {
+            writeText("partial")
+            assertTrue(setLastModified(baseTime - 10_000L))
+        }
+
+        ClipboardBridge.pruneCacheDir(dir, maxFiles = 5, keepFile = oldest)
+
+        assertTrue("keepFile must be preserved even when oldest", oldest.exists())
+        assertTrue(".tmp file must not be deleted by pruneCacheDir", tmpFile.exists())
+        assertFalse("second oldest non-keep file must be evicted", File(dir, "clip-2.png").exists())
+        val committedRemaining = dir.listFiles()
+            ?.filter { it.isFile && !it.name.endsWith(".tmp") }
+            ?.map { it.name }
+            ?.sorted()
+        assertEquals(
+            listOf("clip-1-keep.png", "clip-3.png", "clip-4.png", "clip-5.png", "clip-6.png"),
+            committedRemaining,
+        )
+    }
+
+    @Test
     fun extractLocalClipSkipsSensitiveEvenWhenForcedAndDoesNotReadImage() {
         val guard = ClipboardLoopGuard()
         var imageReadCalled = false

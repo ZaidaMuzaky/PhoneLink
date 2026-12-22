@@ -171,6 +171,7 @@ class ConnectionForegroundService : Service() {
         )
         clipboardIncomingDir = File(cacheDir, "clipboard_incoming")
         clipboardOutgoingDir = File(cacheDir, "clipboard_outgoing")
+        cleanupOrphanedFiles(clipboardIncomingDir)
         cleanupOrphanedFiles(clipboardOutgoingDir)
         clipboardLoopGuard = ClipboardLoopGuard()
         clipboardCoordinator = ClipboardSyncCoordinator(

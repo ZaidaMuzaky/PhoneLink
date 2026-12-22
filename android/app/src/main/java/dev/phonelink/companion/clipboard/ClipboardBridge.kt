@@ -65,13 +65,36 @@ object ClipboardBridge {
     const val MAX_CACHED_CLIPBOARD_IMAGES = 5
     const val EXTRA_IS_SENSITIVE_KEY = "android.content.extra.IS_SENSITIVE"
 
-    fun pruneCacheDir(dir: File, maxFiles: Int = MAX_CACHED_CLIPBOARD_IMAGES) {
+    fun pruneCacheDir(
+        dir: File,
+        maxFiles: Int = MAX_CACHED_CLIPBOARD_IMAGES,
+        keepFile: File? = null,
+    ) {
         if (!dir.exists() || !dir.isDirectory) return
-        val files = dir.listFiles()?.filter { it.isFile } ?: return
+        val files = dir.listFiles()?.filter { it.isFile && !it.name.endsWith(".tmp") } ?: return
         val limit = maxFiles.coerceAtLeast(0)
         if (files.size <= limit) return
-        val sorted = files.sortedWith(compareBy<File>({ it.lastModified() }, { it.name }))
-        val toDelete = sorted.size - limit
+        val keepCanonical = keepFile?.let {
+            try {
+                it.canonicalPath
+            } catch (_: IOException) {
+                it.absolutePath
+            }
+        }
+        val candidates = files.filter { f ->
+            if (keepCanonical == null) {
+                true
+            } else {
+                val fCanonical = try {
+                    f.canonicalPath
+                } catch (_: IOException) {
+                    f.absolutePath
+                }
+                fCanonical != keepCanonical
+            }
+        }
+        val sorted = candidates.sortedWith(compareBy<File>({ it.lastModified() }, { it.name }))
+        val toDelete = (files.size - limit).coerceAtMost(sorted.size)
         for (i in 0 until toDelete) {
             sorted[i].delete()
         }
@@ -236,7 +259,7 @@ object ClipboardBridge {
                 return null
             }
             moved = true
-            pruneCacheDir(cacheDir, maxFiles)
+            pruneCacheDir(cacheDir, maxFiles, keepFile = destFile)
             destFile
         } catch (_: Exception) {
             tmpFile.delete()
@@ -312,9 +335,13 @@ object ClipboardBridge {
         if (!Phase2Plan2Limits.SHA256_REGEX.matches(normalized)) return false
         if (sha256Hex(utf8) != normalized) return false
         val cm = context.getSystemService(ClipboardManager::class.java) ?: return false
-        loopGuard.recordRemote(normalized)
-        cm.setPrimaryClip(ClipData.newPlainText("PhoneLink", text))
-        return true
+        return try {
+            loopGuard.recordRemote(normalized)
+            cm.setPrimaryClip(ClipData.newPlainText("PhoneLink", text))
+            true
+        } catch (_: SecurityException) {
+            false
+        }
     }
 
     fun applyRemoteImage(

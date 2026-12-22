@@ -501,7 +501,8 @@ class DesktopClipboardManager:
             def _apply_text() -> None:
                 can_apply = self._is_window_active is None or bool(self._is_window_active())
                 applied = bool(self._adapter.set_text(parsed.text)) if can_apply else False
-                self._last_remote_canonical_hash = None
+                if applied:
+                    self._last_remote_canonical_hash = None
                 self._store.set_clipboard_state(
                     ClipboardState(
                         content_type="text",
@@ -586,8 +587,6 @@ class DesktopClipboardManager:
             digest = sha256_hex(encoded)
             if not self._loop_guard.should_send_local(digest, force=force):
                 return
-            self._last_remote_canonical_hash = None
-            self._loop_guard.record_sent(digest)
             msg = build_clipboard_sync(
                 "text",
                 clip.text,
@@ -597,7 +596,7 @@ class DesktopClipboardManager:
                 transfer_id="",
                 source="desktop",
             )
-            self._spawn_async(self._send_text_message(msg, force=force))
+            self._spawn_async(self._send_text_message(msg, digest, force=force))
             return
 
         if clip.content_type == "image":
@@ -620,8 +619,6 @@ class DesktopClipboardManager:
                 return
             if not self._loop_guard.should_send_local(digest, force=force):
                 return
-            self._last_remote_canonical_hash = None
-            self._loop_guard.record_sent(digest)
             transfer_id = f"tx-clip-{uuid.uuid4().hex[:16]}"
             ext = _MIME_TO_EXT.get(detected, "png")
             filename = f"clipboard.{ext}"
@@ -635,22 +632,37 @@ class DesktopClipboardManager:
                 source="desktop",
             )
             self._spawn_async(
-                self._send_image_message(msg, data, detected, filename, transfer_id, force=force)
+                self._send_image_message(
+                    msg,
+                    digest,
+                    data,
+                    detected,
+                    filename,
+                    transfer_id,
+                    force=force,
+                )
             )
             return
 
-    async def _send_text_message(self, msg: dict, *, force: bool) -> None:
+    async def _send_text_message(self, msg: dict, digest: str, *, force: bool) -> None:
         try:
             await self._send_control(msg)
         except Exception:
             if force:
                 self._run_on_main(lambda: self._on_status_toast("Failed to send clipboard"))
             return
-        self._run_on_main(lambda: self._on_status_toast("Clipboard sent"))
+        self._loop_guard.record_sent(digest)
+
+        def _on_sent() -> None:
+            self._last_remote_canonical_hash = None
+            self._on_status_toast("Clipboard sent")
+
+        self._run_on_main(_on_sent)
 
     async def _send_image_message(
         self,
         msg: dict,
+        digest: str,
         data: bytes,
         mime_type: str,
         filename: str,
@@ -686,7 +698,13 @@ class DesktopClipboardManager:
                 self._run_on_main(lambda: self._on_status_toast("Failed to send clipboard image"))
             return
 
-        self._run_on_main(lambda: self._on_status_toast("Clipboard image sent"))
+        self._loop_guard.record_sent(digest)
+
+        def _on_sent() -> None:
+            self._last_remote_canonical_hash = None
+            self._on_status_toast("Clipboard image sent")
+
+        self._run_on_main(_on_sent)
 
     def on_disconnected(self) -> None:
         """Clear pending clipboard image correlations and remove orphaned temp files."""
