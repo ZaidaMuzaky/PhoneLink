@@ -29,6 +29,7 @@ from phonelink.protocol.media_framing import MediaPacket
 from phonelink.security.identity import DeviceIdentity, TrustStore, load_or_create_identity
 from phonelink.security.pairing import PairingSession, list_candidate_lan_ips
 from phonelink.state.models import (
+    PHASE2_PLAN1_MESSAGE_TYPES,
     PLAN2_MESSAGE_TYPES,
     PLAN3_MESSAGE_TYPES,
     build_media_action,
@@ -41,6 +42,7 @@ from phonelink.state.models import (
     build_screen_stop,
 )
 from phonelink.state.store import PhoneStateStore, StoreEvents
+from phonelink.transfer.manager import TransferManager, TransferRecord
 from phonelink.ui.main_window import MainWindow
 from phonelink.ui.pairing_window import PairingWindow
 
@@ -50,6 +52,16 @@ APP_ID = "dev.phonelink.Desktop"
 DEFAULT_PORT = 54870
 SHUTDOWN_TIMEOUT_SECONDS = 5.0
 MANUAL_CONFIRM_TIMEOUT_SECONDS = 120.0
+
+
+def _default_downloads_dir() -> Path:
+    """Resolve the user's Downloads/PhoneLink directory via GLib with a home fallback."""
+    get_dir = getattr(GLib, "get_user_special_dir", None)
+    user_dirs = getattr(GLib, "UserDirectory", None)
+    base = None
+    if callable(get_dir) and user_dirs is not None:
+        base = get_dir(user_dirs.DIRECTORY_DOWNLOAD)
+    return Path(base or (Path.home() / "Downloads")) / "PhoneLink"
 
 
 def build_avahi_txt_records(hostname: str, identity: DeviceIdentity) -> list[bytes]:
@@ -87,12 +99,16 @@ class PhoneLinkApp(Adw.Application):
         config_dir: Path | None = None,
         port: int = DEFAULT_PORT,
         autostart_dir: Path | None = None,
+        downloads_dir: Path | None = None,
     ) -> None:
         super().__init__(
             application_id=APP_ID,
             flags=Gio.ApplicationFlags.DEFAULT_FLAGS,
         )
         self._config_dir = config_dir or (Path(GLib.get_user_config_dir()) / "phonelink")
+        self._downloads_dir = (
+            Path(downloads_dir) if downloads_dir is not None else _default_downloads_dir()
+        )
         self._port = int(port)
         self._bound_port = self._port
         self._hostname = socket.gethostname()
@@ -112,6 +128,12 @@ class PhoneLinkApp(Adw.Application):
         self._store = PhoneStateStore()
         self._notifications = GnomeNotificationBridge(self)
         self._autostart = AutostartManager(autostart_dir=autostart_dir)
+        self._transfer_manager = TransferManager(
+            downloads_dir=self._downloads_dir,
+            send_control=self._send_control_async,
+            on_update=self._on_transfer_update,
+            on_completed=self._on_transfer_completed,
+        )
 
         self._window: PairingWindow | None = None
         self._main_window: MainWindow | None = None
@@ -187,6 +209,7 @@ class PhoneLinkApp(Adw.Application):
             host_name=self._hostname,
             on_media_frame=self._on_media_frame,
             on_media_connection_change=self._on_media_connection_change,
+            on_transfer_connected=self._on_transfer_connected,
         )
 
         self._start_network_thread()
@@ -262,6 +285,10 @@ class PhoneLinkApp(Adw.Application):
                 on_screen_stop=self._on_screen_stop_from_ui,
                 on_input_event=self._on_input_event_from_ui,
                 on_window_hidden=self._on_window_hidden,
+                on_send_files=self._on_send_files_from_ui,
+                on_cancel_transfer=self._on_cancel_transfer_from_ui,
+                on_clear_finished_transfers=self._on_clear_finished_transfers_from_ui,
+                on_open_downloads=self._on_open_downloads_from_ui,
             )
             self._sync_main_window_all()
         return self._main_window
@@ -428,6 +455,7 @@ class PhoneLinkApp(Adw.Application):
             self._store.get_icon_png,
         )
         self._main_window.set_screen_config(self._store.screen_config)
+        self._main_window.set_transfers(self._store.transfers)
         if self._video_pipeline is not None and self._video_pipeline.is_running:
             self._main_window.set_screen_paintable(self._video_pipeline.paintable)
 
@@ -510,6 +538,9 @@ class PhoneLinkApp(Adw.Application):
                 self._device_names[dev_id.lower()] = dev_name.strip()
                 GLib.idle_add(self._sync_window_status)
             return
+        if msg_type in PHASE2_PLAN1_MESSAGE_TYPES:
+            await self._transfer_manager.handle_control_message(message)
+            return
         if msg_type in PLAN2_MESSAGE_TYPES or msg_type in PLAN3_MESSAGE_TYPES:
             GLib.idle_add(self._handle_plan2_message_on_main, message)
 
@@ -540,9 +571,116 @@ class PhoneLinkApp(Adw.Application):
         elif pipeline is not None:
             pipeline.reset()
 
+    async def _send_control_async(self, message: dict) -> None:
+        if self._server is None:
+            raise ConnectionError("Control server is not running")
+        await self._server.send(message)
+
+    async def _on_transfer_connected(
+        self,
+        device_id: str,
+        transfer_id: str,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        await self._transfer_manager.handle_transfer_socket(
+            device_id,
+            transfer_id,
+            reader,
+            writer,
+        )
+
+    def _on_transfer_update(self, record: TransferRecord) -> None:
+        GLib.idle_add(self._handle_transfer_update_on_main, record)
+
+    def _handle_transfer_update_on_main(self, record: TransferRecord) -> bool:
+        self._store.upsert_transfer(record)
+        if self._main_window is not None:
+            self._main_window.set_transfers(self._store.transfers)
+        return False
+
+    def _on_transfer_completed(self, record: TransferRecord) -> None:
+        GLib.idle_add(self._handle_transfer_completed_on_main, record)
+
+    def _handle_transfer_completed_on_main(self, record: TransferRecord) -> bool:
+        if record.purpose != "file":
+            return False
+        if record.state == "completed":
+            if record.direction == "phone_to_desktop":
+                notif = Gio.Notification.new("File received")
+                notif.set_body(record.filename)
+                if hasattr(Gio, "ThemedIcon"):
+                    notif.set_icon(Gio.ThemedIcon.new("folder-download-symbolic"))
+                self.send_notification(f"transfer-{record.transfer_id}", notif)
+                if self._main_window is not None:
+                    self._main_window.show_toast(f"Received {record.filename}")
+            elif record.direction == "desktop_to_phone":
+                if self._main_window is not None:
+                    self._main_window.show_toast(f"Sent {record.filename}")
+        elif record.state == "failed":
+            if self._main_window is not None:
+                self._main_window.show_toast(f"Transfer failed: {record.filename}")
+        return False
+
+    def _on_transfer_task_done(self, future: concurrent.futures.Future[Any]) -> None:
+        if future.cancelled():
+            return
+        exc = future.exception()
+        if exc is not None:
+            logger.warning("Transfer operation failed: %s", exc)
+
+    def _on_send_files_from_ui(self, paths: list[Path]) -> None:
+        if not paths or self._loop is None or not self._loop.is_running():
+            return
+        try:
+            future = asyncio.run_coroutine_threadsafe(
+                self._transfer_manager.queue_outgoing_files(list(paths)),
+                self._loop,
+            )
+            future.add_done_callback(self._on_transfer_task_done)
+        except RuntimeError as exc:
+            logger.debug("Transfer loop unavailable: %s", exc)
+
+    def _on_cancel_transfer_from_ui(self, transfer_id: str) -> None:
+        if self._loop is None or not self._loop.is_running():
+            return
+        try:
+            future = asyncio.run_coroutine_threadsafe(
+                self._transfer_manager.cancel_transfer(transfer_id),
+                self._loop,
+            )
+            future.add_done_callback(self._on_transfer_task_done)
+        except RuntimeError as exc:
+            logger.debug("Transfer loop unavailable: %s", exc)
+
+    def _on_clear_finished_transfers_from_ui(self) -> None:
+        if self._loop is not None and self._loop.is_running():
+            try:
+                self._loop.call_soon_threadsafe(self._transfer_manager.clear_finished)
+            except RuntimeError:
+                pass
+        else:
+            self._transfer_manager.clear_finished()
+        self._store.clear_finished_transfers()
+        if self._main_window is not None:
+            self._main_window.set_transfers(self._store.transfers)
+
+    def _on_open_downloads_from_ui(self) -> None:
+        try:
+            self._downloads_dir.mkdir(parents=True, exist_ok=True)
+            launched = Gio.AppInfo.launch_default_for_uri(self._downloads_dir.as_uri(), None)
+            if launched is False:
+                raise RuntimeError("launch_default_for_uri returned False")
+        except Exception as exc:
+            logger.warning("Failed to open downloads folder %s: %s", self._downloads_dir, exc)
+            if self._main_window is not None:
+                self._main_window.show_toast("Could not open Downloads folder")
+
     async def _on_connection_change(self, connected: bool, device_id: str | None) -> None:
         self._connected = connected
         self._connected_device_id = device_id if connected else None
+        if not connected:
+            await self._transfer_manager.cancel_all("disconnected")
         GLib.idle_add(self._handle_connection_change_on_main, connected)
 
     async def _on_pairing_complete(self) -> None:
@@ -808,6 +946,14 @@ class PhoneLinkApp(Adw.Application):
             self._avahi = None
 
         if self._loop is not None and self._loop.is_running():
+            try:
+                cancel_future = asyncio.run_coroutine_threadsafe(
+                    self._transfer_manager.cancel_all("disconnected"),
+                    self._loop,
+                )
+                cancel_future.result(timeout=2.0)
+            except Exception:
+                logger.debug("Failed to cancel active transfers during shutdown")
             if self._server is not None:
                 stop_future = asyncio.run_coroutine_threadsafe(
                     self._server.stop(),

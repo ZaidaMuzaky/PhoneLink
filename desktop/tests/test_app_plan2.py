@@ -163,6 +163,7 @@ def test_control_server_default_capabilities_include_plan2():
         "quick_toggles",
         "media",
         "screen",
+        "files",
     ]
 
 
