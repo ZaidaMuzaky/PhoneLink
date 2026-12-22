@@ -70,6 +70,19 @@ def _decode_valid_png(b64_text: str) -> bytes | None:
 
 
 @dataclass(frozen=True)
+class ClipboardState:
+    """Latest synchronized clipboard content held by the desktop app."""
+
+    content_type: str
+    text: str
+    mime_type: str
+    image_bytes: bytes | None
+    content_hash: str
+    source: str
+    applied_to_local: bool
+
+
+@dataclass(frozen=True)
 class StoreEvents:
     """Change summary emitted by `PhoneStateStore` after processing an event."""
 
@@ -83,6 +96,7 @@ class StoreEvents:
     apps_changed: bool = False
     screen_changed: bool = False
     transfers_changed: bool = False
+    clipboard_changed: bool = False
 
 
 class PhoneStateStore:
@@ -98,6 +112,8 @@ class PhoneStateStore:
         self._filter_state: NotificationFilterState = NotificationFilterState()
         self._screen_config: ScreenConfig = ScreenConfig.idle()
         self._transfers: OrderedDict[str, TransferRecord] = OrderedDict()
+        self._clipboard_state: ClipboardState | None = None
+        self._auto_clipboard_sync: bool = True
         self._icon_cache: OrderedDict[str, bytes] = OrderedDict()
         self._subscribers: list[Callable[[StoreEvents], None]] = []
 
@@ -135,6 +151,35 @@ class PhoneStateStore:
     def transfers(self) -> list[TransferRecord]:
         """Tracked file transfers ordered most recent first (snapshot copies)."""
         return [replace(record) for record in self._transfers.values()]
+
+    @property
+    def clipboard_state(self) -> ClipboardState | None:
+        """Latest synchronized clipboard state, or None if no clip has been synced."""
+        return self._clipboard_state
+
+    @property
+    def auto_clipboard_sync(self) -> bool:
+        """Whether automatic clipboard synchronization is enabled."""
+        return self._auto_clipboard_sync
+
+    def set_clipboard_state(self, state: ClipboardState | None) -> StoreEvents:
+        """Update the latest synchronized clipboard state and notify if changed."""
+        if self._clipboard_state == state:
+            return StoreEvents()
+        self._clipboard_state = state
+        events = StoreEvents(clipboard_changed=True)
+        self._notify(events)
+        return events
+
+    def set_auto_clipboard_sync(self, enabled: bool) -> StoreEvents:
+        """Toggle automatic clipboard synchronization and notify if changed."""
+        value = bool(enabled)
+        if self._auto_clipboard_sync == value:
+            return StoreEvents()
+        self._auto_clipboard_sync = value
+        events = StoreEvents(clipboard_changed=True)
+        self._notify(events)
+        return events
 
     def upsert_transfer(self, record: TransferRecord) -> StoreEvents:
         """Insert or update a transfer record, keeping newly added transfers first."""

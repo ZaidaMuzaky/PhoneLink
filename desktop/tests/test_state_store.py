@@ -717,3 +717,51 @@ def test_on_disconnected_preserves_transfer_records():
     assert store.transfers[0].state == "cancelled"
     assert store.transfers[0].error == "disconnected"
     assert store.transfers[1].state == "completed"
+
+
+def test_clipboard_state_defaults_updates_and_disconnect_preservation():
+    from phonelink.state.store import ClipboardState
+
+    store = PhoneStateStore()
+    received: list[StoreEvents] = []
+    store.subscribe(received.append)
+
+    assert store.clipboard_state is None
+    assert store.auto_clipboard_sync is True
+    assert StoreEvents().clipboard_changed is False
+
+    # No-op set_clipboard_state(None) emits nothing.
+    assert store.set_clipboard_state(None) == StoreEvents()
+    assert received == []
+
+    # Setting clipboard state emits clipboard_changed=True.
+    state = ClipboardState(
+        content_type="text",
+        text="Hello 你好",
+        mime_type="text/plain",
+        image_bytes=None,
+        content_hash="a" * 64,
+        source="android",
+        applied_to_local=True,
+    )
+    e1 = store.set_clipboard_state(state)
+    assert e1 == StoreEvents(clipboard_changed=True)
+    assert store.clipboard_state == state
+    assert len(received) == 1
+
+    # Identical state emits nothing.
+    assert store.set_clipboard_state(state) == StoreEvents()
+    assert len(received) == 1
+
+    # auto_clipboard_sync toggles and deduplicates.
+    assert store.set_auto_clipboard_sync(True) == StoreEvents()
+    e2 = store.set_auto_clipboard_sync(False)
+    assert e2 == StoreEvents(clipboard_changed=True)
+    assert store.auto_clipboard_sync is False
+    assert len(received) == 2
+
+    # Disconnect preserves clipboard_state and auto_clipboard_sync.
+    ev_disc = store.on_disconnected()
+    assert ev_disc.clipboard_changed is False
+    assert store.clipboard_state == state
+    assert store.auto_clipboard_sync is False
