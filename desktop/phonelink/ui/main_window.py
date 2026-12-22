@@ -453,8 +453,11 @@ class MainWindow(Adw.ApplicationWindow):
         self._error_banner.set_title("")
 
     def show_toast(self, message: str) -> None:
-        """Display a transient Libadwaita toast."""
-        self._toast_overlay.add_toast(Adw.Toast.new(message))
+        """Display a transient Libadwaita toast with Pango markup disabled."""
+        toast = Adw.Toast.new(message)
+        if hasattr(toast, "set_use_markup"):
+            toast.set_use_markup(False)
+        self._toast_overlay.add_toast(toast)
 
     def focus_notification_reply(self, key: str) -> bool:
         """Focus the inline reply entry for notification `key`, if visible."""

@@ -444,9 +444,22 @@ class TransferManager:
         except ProtocolError:
             return
         entry = self._entries.get(comp.transfer_id)
-        if entry is None or entry.offer.direction != "desktop_to_phone":
+        if entry is None:
             return
-        if comp.status == "completed" and entry.record.state in ("cancelled", "failed"):
+        if entry.offer.direction != "desktop_to_phone":
+            # Reconcile peer-reported failure after FLAG_ABORT (which carries no error code).
+            if (
+                comp.status == "failed"
+                and entry.record.state == "cancelled"
+                and entry.record.error == "aborted"
+            ):
+                entry.record.state = "failed"
+                entry.record.error = comp.error or "io_error"
+                self._emit_update(entry)
+            return
+        if entry.record.state == "failed" and comp.status in ("completed", "cancelled"):
+            return
+        if comp.status == "completed" and entry.record.state == "cancelled":
             return
 
         prev_state = entry.record.state
@@ -800,6 +813,8 @@ class TransferManager:
                 self._emit_update(entry)
         except (OSError, ConnectionError, ProtocolError, _TransferError) as exc:
             await self._send_abort_best_effort(entry, writer, skip_if_locked=True)
+            with contextlib.suppress(Exception):
+                await self._send_control(build_transfer_cancel(entry.offer.transfer_id, "io_error"))
             if not entry.terminal:
                 entry.record.state = "failed"
                 entry.record.error = str(exc)

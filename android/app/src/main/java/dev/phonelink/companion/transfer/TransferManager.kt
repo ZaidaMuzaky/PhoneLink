@@ -246,6 +246,7 @@ class TransferManager(
         val sessionRef = AtomicReference<TransferSession?>(null)
         val targetCommitted = AtomicBoolean(false)
         val targetAborted = AtomicBoolean(false)
+        val remoteCompleted = AtomicBoolean(false)
         @Volatile
         var job: Job? = null
     }
@@ -803,7 +804,7 @@ class TransferManager(
                 eofSent = true
             }
         } catch (e: CancellationException) {
-            if (!active.cancelled.get()) {
+            if (!active.cancelled.get() && !active.remoteCompleted.get()) {
                 emitRecord(
                     offer = offer,
                     bytesTransferred = offset,
@@ -813,7 +814,9 @@ class TransferManager(
             }
             throw e
         } catch (e: Exception) {
-            if (active.cancelled.get()) {
+            if (active.remoteCompleted.get()) {
+                // Peer already reported terminal status via transfer_complete.
+            } else if (active.cancelled.get()) {
                 emitRecord(
                     offer = offer,
                     bytesTransferred = offset,
@@ -875,6 +878,13 @@ class TransferManager(
             ?: activeTransfers[complete.transferId]?.offer
             ?: pendingOutgoing[complete.transferId]?.offer
             ?: return
+
+        if (complete.status != TransferRecord.STATE_COMPLETED) {
+            activeTransfers[complete.transferId]?.let { active ->
+                active.remoteCompleted.set(true)
+                runCatching { active.sessionRef.get()?.close() }
+            }
+        }
 
         onRecordUpdate(
             TransferRecord(
