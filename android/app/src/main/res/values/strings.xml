@@ -3,4 +3,5 @@
     <string name="app_name">PhoneLink</string>
     <string name="accessibility_service_label">PhoneLink Remote Control</string>
     <string name="accessibility_service_description">Allows your paired desktop to send taps, swipes, scrolls, navigation actions, and text input while mirroring your screen.</string>
+    <string name="tile_send_clipboard_label">Send Clipboard</string>
 </resources>

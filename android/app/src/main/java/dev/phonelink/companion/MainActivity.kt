@@ -1,6 +1,7 @@
 package dev.phonelink.companion
 
 import android.Manifest
+import android.content.ClipboardManager
 import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
@@ -46,9 +47,12 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.phonelink.companion.clipboard.ClipboardBridge
+import dev.phonelink.companion.clipboard.ClipboardSyncActivity
 import dev.phonelink.companion.net.ConnectionState
 import dev.phonelink.companion.net.ControlClient
 import dev.phonelink.companion.notifications.NotificationBridge
+import dev.phonelink.companion.protocol.Phase2Plan2Limits
 import dev.phonelink.companion.security.IdentityStore
 import dev.phonelink.companion.security.PinnedDesktop
 import dev.phonelink.companion.service.ConnectionForegroundService
@@ -90,6 +94,37 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         NotificationBridge.requestRebindIfNeeded(applicationContext)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) return
+        if (ConnectionForegroundService.connectionState.value !is ConnectionState.Connected) return
+        val cm = getSystemService(ClipboardManager::class.java) ?: return
+        val clip = try {
+            cm.primaryClip
+        } catch (_: SecurityException) {
+            return
+        } ?: return
+        if (ClipboardBridge.isClipSensitive(clip.description) || clip.itemCount <= 0) return
+        val item = clip.getItemAt(0)
+        val text = item.text?.toString()
+        if (!text.isNullOrEmpty()) {
+            if (text.toByteArray(Charsets.UTF_8).size <= Phase2Plan2Limits.MAX_CLIPBOARD_TEXT_BYTES) {
+                runCatching {
+                    ConnectionForegroundService.sendClipboardText(applicationContext, text, force = false)
+                }
+            }
+            return
+        }
+        val uri = item.uri ?: return
+        val isImageMime = clip.description?.hasMimeType("image/*") == true ||
+            runCatching { contentResolver.getType(uri)?.startsWith("image/") == true }.getOrDefault(false)
+        if (isImageMime) {
+            runCatching {
+                ConnectionForegroundService.sendClipboardImage(applicationContext, uri, force = false)
+            }
+        }
     }
 }
 
@@ -365,12 +400,27 @@ private fun DashboardScreen(
             }
         }
 
-        Button(
-            onClick = { openDocumentsLauncher.launch(arrayOf("*/*")) },
-            enabled = isConnected,
+        Row(
             modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text("Send Files")
+            Button(
+                onClick = { openDocumentsLauncher.launch(arrayOf("*/*")) },
+                enabled = isConnected,
+                modifier = Modifier.weight(1f),
+            ) {
+                Text("Send Files")
+            }
+
+            Button(
+                onClick = {
+                    context.startActivity(ClipboardSyncActivity.createIntent(context))
+                },
+                enabled = isConnected,
+                modifier = Modifier.weight(1f),
+            ) {
+                Text("Send Clipboard")
+            }
         }
 
         if (transfers.isNotEmpty()) {

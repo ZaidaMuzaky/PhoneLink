@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import dev.phonelink.companion.net.ConnectionState
+import dev.phonelink.companion.protocol.Phase2Plan2Limits
 import dev.phonelink.companion.service.ConnectionForegroundService
 
 class ShareActivity : Activity() {
@@ -55,31 +56,59 @@ class ShareActivity : Activity() {
             }
         }.getOrNull()
 
-        val uriStrings = ShareIntentParser.extractStreamUris(
-            action = incoming.action,
-            singleStream = singleStream,
-            multipleStreams = multipleStreams,
-            clipDataUris = clipDataUris,
-        )
+        val extraText = runCatching {
+            incoming.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+        }.getOrNull()
 
-        if (uriStrings.isEmpty()) {
-            showToast("No supported files to send")
-            return
-        }
+        when (
+            val content = ShareIntentParser.classifyShare(
+                action = incoming.action,
+                mimeType = incoming.type,
+                extraText = extraText,
+                singleStream = singleStream,
+                multipleStreams = multipleStreams,
+                clipDataUris = clipDataUris,
+            )
+        ) {
+            is ShareContent.Files -> {
+                if (ConnectionForegroundService.connectionState.value !is ConnectionState.Connected) {
+                    showToast("Connect to desktop first to send files")
+                    return
+                }
 
-        if (ConnectionForegroundService.connectionState.value !is ConnectionState.Connected) {
-            showToast("Connect to desktop first to send files")
-            return
-        }
+                val uris = content.uris.map { Uri.parse(it) }
+                val started = runCatching {
+                    ConnectionForegroundService.sendFiles(applicationContext, uris)
+                }
+                if (started.isSuccess) {
+                    showToast("Sending ${uris.size} file(s) to desktop…")
+                } else {
+                    showToast("Unable to start file transfer")
+                }
+            }
 
-        val uris = uriStrings.map { Uri.parse(it) }
-        val started = runCatching {
-            ConnectionForegroundService.sendFiles(applicationContext, uris)
-        }
-        if (started.isSuccess) {
-            showToast("Sending ${uris.size} file(s) to desktop…")
-        } else {
-            showToast("Unable to start file transfer")
+            is ShareContent.PlainText -> {
+                if (ConnectionForegroundService.connectionState.value !is ConnectionState.Connected) {
+                    showToast("Connect to desktop first to send clipboard")
+                    return
+                }
+                if (content.text.toByteArray(Charsets.UTF_8).size > Phase2Plan2Limits.MAX_CLIPBOARD_TEXT_BYTES) {
+                    showToast("Shared text exceeds 256 KB clipboard limit")
+                    return
+                }
+                val started = runCatching {
+                    ConnectionForegroundService.sendClipboardText(applicationContext, content.text, force = true)
+                }
+                if (started.isSuccess) {
+                    showToast("Sending shared text to desktop…")
+                } else {
+                    showToast("Unable to send shared text")
+                }
+            }
+
+            ShareContent.Empty -> {
+                showToast("No supported files to send")
+            }
         }
     }
 

@@ -24,6 +24,11 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import dev.phonelink.companion.MainActivity
 import dev.phonelink.companion.R
+import dev.phonelink.companion.clipboard.ClipboardBridge
+import dev.phonelink.companion.clipboard.ClipboardLoopGuard
+import dev.phonelink.companion.clipboard.ClipboardSyncActivity
+import dev.phonelink.companion.clipboard.ClipboardSyncCoordinator
+import dev.phonelink.companion.clipboard.detectImageMime
 import dev.phonelink.companion.device.AndroidSystemToggleAdapter
 import dev.phonelink.companion.device.DeviceStatusMonitor
 import dev.phonelink.companion.device.QuickToggleController
@@ -38,6 +43,7 @@ import dev.phonelink.companion.notifications.NotificationBridge
 import dev.phonelink.companion.notifications.NotificationBridgeEvent
 import dev.phonelink.companion.notifications.NotificationFilterStore
 import dev.phonelink.companion.notifications.PhoneLinkNotificationListener
+import dev.phonelink.companion.protocol.ClipboardSyncPayload
 import dev.phonelink.companion.protocol.Envelope
 import dev.phonelink.companion.protocol.InputEventPayload
 import dev.phonelink.companion.protocol.MediaActionPayload
@@ -48,10 +54,12 @@ import dev.phonelink.companion.protocol.NotificationPostPayload
 import dev.phonelink.companion.protocol.NotificationReplyPayload
 import dev.phonelink.companion.protocol.NotificationSyncPayload
 import dev.phonelink.companion.protocol.Phase2Plan1Limits
+import dev.phonelink.companion.protocol.Phase2Plan2Limits
 import dev.phonelink.companion.protocol.QuickTogglePayload
 import dev.phonelink.companion.protocol.ScreenConfigPayload
 import dev.phonelink.companion.protocol.ScreenStartPayload
 import dev.phonelink.companion.protocol.ScreenStopPayload
+import dev.phonelink.companion.protocol.TransferOfferPayload
 import dev.phonelink.companion.screen.ScreenCaptureActivity
 import dev.phonelink.companion.screen.ScreenCaptureForegroundService
 import dev.phonelink.companion.screen.ScreenSessionBridge
@@ -64,11 +72,17 @@ import dev.phonelink.companion.transfer.TransferManager
 import dev.phonelink.companion.transfer.TransferNaming
 import dev.phonelink.companion.transfer.TransferRecord
 import dev.phonelink.companion.transfer.TransferSource
+import dev.phonelink.companion.transfer.TransferTarget
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.OutputStream
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -103,6 +117,10 @@ class ConnectionForegroundService : Service() {
     private lateinit var appCatalogProvider: AppCatalogProvider
     private lateinit var transferClient: TransferClient
     private lateinit var transferManager: TransferManager
+    private lateinit var clipboardLoopGuard: ClipboardLoopGuard
+    private lateinit var clipboardCoordinator: ClipboardSyncCoordinator
+    private lateinit var clipboardIncomingDir: File
+    private lateinit var clipboardOutgoingDir: File
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val snapshotPushMutex = Mutex()
@@ -138,11 +156,40 @@ class ConnectionForegroundService : Service() {
             storage = AndroidMediaStoreStorage(applicationContext),
             sendControl = { envelope -> controlClient.send(envelope) },
             onRecordUpdate = { rec ->
-                TransferBridge.update(rec)
-                updateTransferNotification()
+                if (rec.purpose == "file") {
+                    TransferBridge.update(rec)
+                    updateTransferNotification()
+                }
             },
             scope = serviceScope,
         )
+        clipboardIncomingDir = File(cacheDir, "clipboard_incoming")
+        clipboardOutgoingDir = File(cacheDir, "clipboard_outgoing")
+        clipboardLoopGuard = ClipboardLoopGuard()
+        clipboardCoordinator = ClipboardSyncCoordinator(
+            loopGuard = clipboardLoopGuard,
+            sendControl = { envelope -> controlClient.send(envelope) },
+            enqueueOutgoingImage = { source, transferId ->
+                transferManager.enqueueOutgoing(
+                    source = source,
+                    purpose = "clipboard_image",
+                    transferId = transferId,
+                )
+            },
+            cancelTransfer = { transferId, reason ->
+                transferManager.cancelTransfer(transferId, reason)
+            },
+            onApplyText = { text, hash ->
+                ClipboardBridge.applyRemoteText(applicationContext, text, hash, clipboardLoopGuard)
+            },
+            onApplyImage = { file, mime, hash ->
+                ClipboardBridge.applyRemoteImage(applicationContext, file, mime, hash, clipboardLoopGuard)
+            },
+            onCleanupFile = { file -> runCatching { file.delete() } },
+        )
+        transferManager.registerPurposeHandler("clipboard_image") { offer ->
+            createIncomingClipboardImageTarget(offer)
+        }
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         createNotificationChannel()
         NotificationBridge.requestRebindIfNeeded(applicationContext)
@@ -191,6 +238,55 @@ class ConnectionForegroundService : Service() {
                 val transferId = intent.getStringExtra(EXTRA_TRANSFER_ID)
                 if (!transferId.isNullOrBlank()) {
                     transferManager.cancelTransfer(transferId)
+                }
+                return START_STICKY
+            }
+
+            ACTION_SEND_CLIPBOARD_TEXT -> {
+                promoteToForeground(currentConnectionStatusText())
+                if (!identityStore.isPaired()) {
+                    _connectionState.value = ConnectionState.Disconnected
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                ensureConnectionLoopRunning()
+                val text = intent.getStringExtra(EXTRA_CLIPBOARD_TEXT)
+                val force = intent.getBooleanExtra(EXTRA_CLIPBOARD_FORCE, true)
+                if (!text.isNullOrEmpty()) {
+                    if (_connectionState.value !is ConnectionState.Connected) {
+                        if (force) showToast("Connect to desktop first")
+                    } else if (text.toByteArray(Charsets.UTF_8).size > Phase2Plan2Limits.MAX_CLIPBOARD_TEXT_BYTES) {
+                        if (force) showToast("Clipboard item exceeds size limit")
+                    } else {
+                        serviceScope.launch {
+                            val sent = clipboardCoordinator.sendText(text, force = force)
+                            if (!sent && force) {
+                                showToast("Unable to send clipboard text")
+                            }
+                        }
+                    }
+                }
+                return START_STICKY
+            }
+
+            ACTION_SEND_CLIPBOARD_IMAGE -> {
+                promoteToForeground(currentConnectionStatusText())
+                if (!identityStore.isPaired()) {
+                    _connectionState.value = ConnectionState.Disconnected
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                ensureConnectionLoopRunning()
+                val uri = extractUrisFromIntent(intent).firstOrNull()
+                val force = intent.getBooleanExtra(EXTRA_CLIPBOARD_FORCE, true)
+                if (uri != null) {
+                    if (_connectionState.value !is ConnectionState.Connected) {
+                        if (force) showToast("Connect to desktop first")
+                    } else {
+                        sendClipboardImageFromUri(uri, force = force)
+                    }
                 }
                 return START_STICKY
             }
@@ -604,6 +700,11 @@ class ConnectionForegroundService : Service() {
                 MessageTypes.TRANSFER_COMPLETE -> {
                     transferManager.handleControlMessage(envelope)
                 }
+
+                MessageTypes.CLIPBOARD_SYNC -> {
+                    val payload = ClipboardSyncPayload.fromJsonObject(envelope.payload)
+                    clipboardCoordinator.handleIncomingSync(payload)
+                }
             }
         }.onFailure { err ->
             if (err is CancellationException) throw err
@@ -980,6 +1081,9 @@ class ConnectionForegroundService : Service() {
         if (::transferManager.isInitialized) {
             transferManager.cancelAll("disconnected")
         }
+        if (::clipboardCoordinator.isInitialized) {
+            clipboardCoordinator.clearPending()
+        }
         cancelTransferNotification()
         if (ScreenSessionBridge.isStreaming.value) {
             ScreenSessionBridge.requestStop("disconnected")
@@ -1033,6 +1137,192 @@ class ConnectionForegroundService : Service() {
         }
     }
 
+    private fun createIncomingClipboardImageTarget(offer: TransferOfferPayload): TransferTarget {
+        if (offer.mimeType !in Phase2Plan2Limits.IMAGE_MIME_TYPES) {
+            throw IOException("Unsupported clipboard image MIME type: ${offer.mimeType}")
+        }
+        if (offer.sizeBytes !in 1L..Phase2Plan2Limits.MAX_CLIPBOARD_IMAGE_BYTES) {
+            throw IOException("Clipboard image size out of bounds: ${offer.sizeBytes}")
+        }
+        if (!clipboardIncomingDir.exists() && !clipboardIncomingDir.mkdirs()) {
+            throw IOException("Unable to create clipboard incoming directory")
+        }
+        val tempFile = File(
+            clipboardIncomingDir,
+            ".part-${offer.transferId}-${UUID.randomUUID().toString().take(8)}.tmp",
+        )
+        val rawOut = try {
+            FileOutputStream(tempFile)
+        } catch (e: IOException) {
+            runCatching { tempFile.delete() }
+            throw e
+        }
+        val digest = MessageDigest.getInstance("SHA-256")
+        var bytesWritten = 0L
+        val countingOut = object : OutputStream() {
+            override fun write(b: Int) {
+                bytesWritten += 1L
+                digest.update(b.toByte())
+                rawOut.write(b)
+            }
+
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                if (len <= 0) return
+                bytesWritten += len.toLong()
+                digest.update(b, off, len)
+                rawOut.write(b, off, len)
+            }
+
+            override fun flush() {
+                rawOut.flush()
+            }
+
+            override fun close() {
+                rawOut.close()
+            }
+        }
+
+        return object : TransferTarget {
+            private val streamClosed = AtomicBoolean(false)
+            private val finalized = AtomicBoolean(false)
+
+            override val outputStream: OutputStream = countingOut
+            override val savedName: String = tempFile.name
+
+            override fun commit() {
+                if (!finalized.compareAndSet(false, true)) return
+                var handedOff = false
+                try {
+                    if (streamClosed.compareAndSet(false, true)) {
+                        countingOut.close()
+                    }
+                    if (bytesWritten != offer.sizeBytes ||
+                        bytesWritten !in 1L..Phase2Plan2Limits.MAX_CLIPBOARD_IMAGE_BYTES
+                    ) {
+                        throw IOException("Clipboard image size mismatch: expected ${offer.sizeBytes}, got $bytesWritten")
+                    }
+                    val sha256Hex = digest.digest().toHexLower()
+                    handedOff = true
+                    clipboardCoordinator.onIncomingImageCommitted(
+                        transferId = offer.transferId,
+                        file = tempFile,
+                        mimeType = offer.mimeType,
+                        sizeBytes = bytesWritten,
+                        sha256Hex = sha256Hex,
+                    )
+                } finally {
+                    if (!handedOff) {
+                        runCatching { tempFile.delete() }
+                    }
+                }
+            }
+
+            override fun abort() {
+                if (!finalized.compareAndSet(false, true)) return
+                if (streamClosed.compareAndSet(false, true)) {
+                    runCatching { countingOut.close() }
+                }
+                runCatching { tempFile.delete() }
+            }
+        }
+    }
+
+    private fun sendClipboardImageFromUri(uri: Uri, force: Boolean) {
+        serviceScope.launch {
+            if (!clipboardOutgoingDir.exists() && !clipboardOutgoingDir.mkdirs()) {
+                if (force) showToast("Unable to prepare clipboard image")
+                return@launch
+            }
+            ClipboardBridge.pruneCacheDir(
+                clipboardOutgoingDir,
+                (ClipboardBridge.MAX_CACHED_CLIPBOARD_IMAGES - 1).coerceAtLeast(0),
+            )
+            val tempFile = File(
+                clipboardOutgoingDir,
+                "clip-out-${System.currentTimeMillis()}-${UUID.randomUUID().toString().take(8)}.tmp",
+            )
+            val maxBytes = Phase2Plan2Limits.MAX_CLIPBOARD_IMAGE_BYTES
+            val header = ByteArray(12)
+            var headerLen = 0
+            var totalBytes = 0L
+            val digest = MessageDigest.getInstance("SHA-256")
+            val readOk = try {
+                applicationContext.contentResolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(tempFile).use { output ->
+                        val buffer = ByteArray(16_384)
+                        while (true) {
+                            val n = input.read(buffer)
+                            if (n < 0) break
+                            if (n == 0) continue
+                            if (headerLen < header.size) {
+                                val copyLen = minOf(n, header.size - headerLen)
+                                System.arraycopy(buffer, 0, header, headerLen, copyLen)
+                                headerLen += copyLen
+                            }
+                            totalBytes += n.toLong()
+                            if (totalBytes > maxBytes) {
+                                return@use false
+                            }
+                            digest.update(buffer, 0, n)
+                            output.write(buffer, 0, n)
+                        }
+                        output.flush()
+                        true
+                    }
+                } ?: false
+            } catch (e: CancellationException) {
+                runCatching { tempFile.delete() }
+                throw e
+            } catch (_: Exception) {
+                false
+            }
+
+            if (!readOk) {
+                runCatching { tempFile.delete() }
+                if (force) {
+                    val msg = if (totalBytes > maxBytes) {
+                        "Clipboard image exceeds 20 MB limit"
+                    } else {
+                        "Unable to read clipboard image"
+                    }
+                    showToast(msg)
+                }
+                return@launch
+            }
+
+            val mime = if (headerLen > 0) detectImageMime(header.copyOf(headerLen)) else null
+            if (totalBytes !in 1L..maxBytes || mime == null) {
+                runCatching { tempFile.delete() }
+                if (force) showToast("Unsupported clipboard image format")
+                return@launch
+            }
+
+            val sha256Hex = digest.digest().toHexLower()
+            val filename = "clipboard.${ClipboardBridge.imageExtensionForMime(mime)}"
+            val source = object : TransferSource {
+                override val filename: String = filename
+                override val mimeType: String = mime
+                override val sizeBytes: Long = totalBytes
+                override val photoId: String = ""
+                override fun openInputStream(): InputStream = FileInputStream(tempFile)
+            }
+            val transferId = clipboardCoordinator.sendImage(source, sha256Hex, force = force)
+            if (transferId == null) {
+                runCatching { tempFile.delete() }
+                if (force) showToast("Unable to send clipboard image")
+            }
+        }
+    }
+
+    private fun ByteArray.toHexLower(): String = buildString(size * 2) {
+        val hex = "0123456789abcdef"
+        for (b in this@toHexLower) {
+            val v = b.toInt() and 0xFF
+            append(hex[v ushr 4])
+            append(hex[v and 0x0F])
+        }
+    }
+
     private fun buildNotification(statusText: String): Notification {
         val launchIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -1043,12 +1333,23 @@ class ConnectionForegroundService : Service() {
             launchIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
+        val sendClipboardPendingIntent = PendingIntent.getActivity(
+            this,
+            SEND_CLIPBOARD_NOTIF_REQ_CODE,
+            ClipboardSyncActivity.createIntent(this),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_notify_sync)
             .setContentTitle(getString(R.string.app_name))
             .setContentText(statusText)
             .setContentIntent(contentIntent)
+            .addAction(
+                android.R.drawable.ic_menu_share,
+                "Send Clipboard",
+                sendClipboardPendingIntent,
+            )
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
@@ -1061,13 +1362,18 @@ class ConnectionForegroundService : Service() {
         const val ACTION_UNPAIR = "dev.phonelink.companion.action.UNPAIR"
         const val ACTION_SEND_FILES = "dev.phonelink.companion.action.SEND_FILES"
         const val ACTION_CANCEL_TRANSFER = "dev.phonelink.companion.action.CANCEL_TRANSFER"
+        const val ACTION_SEND_CLIPBOARD_TEXT = "dev.phonelink.companion.action.SEND_CLIPBOARD_TEXT"
+        const val ACTION_SEND_CLIPBOARD_IMAGE = "dev.phonelink.companion.action.SEND_CLIPBOARD_IMAGE"
         const val EXTRA_TRANSFER_ID = "transfer_id"
+        const val EXTRA_CLIPBOARD_TEXT = "clipboard_text"
+        const val EXTRA_CLIPBOARD_FORCE = "clipboard_force"
 
         const val CHANNEL_ID = "phonelink_connection"
         const val CAPTURE_PROMPT_CHANNEL_ID = "phonelink_capture_prompt"
         const val CHANNEL_TRANSFERS_ID = "phonelink_transfers"
         const val NOTIF_ID = 1001
         const val TRANSFER_NOTIF_ID = 1004
+        private const val SEND_CLIPBOARD_NOTIF_REQ_CODE = 2001
 
         private const val INITIAL_BACKOFF_MS = 2_000L
         private const val MAX_BACKOFF_MS = 30_000L
@@ -1122,6 +1428,26 @@ class ConnectionForegroundService : Service() {
                 putExtra(EXTRA_TRANSFER_ID, transferId)
             }
             runCatching { context.startService(intent) }
+        }
+
+        fun sendClipboardText(context: Context, text: String, force: Boolean = true) {
+            if (text.isEmpty()) return
+            val intent = Intent(context, ConnectionForegroundService::class.java).apply {
+                action = ACTION_SEND_CLIPBOARD_TEXT
+                putExtra(EXTRA_CLIPBOARD_TEXT, text)
+                putExtra(EXTRA_CLIPBOARD_FORCE, force)
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun sendClipboardImage(context: Context, uri: Uri, force: Boolean = true) {
+            val intent = Intent(context, ConnectionForegroundService::class.java).apply {
+                action = ACTION_SEND_CLIPBOARD_IMAGE
+                clipData = ClipData.newRawUri("PhoneLink clipboard image", uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                putExtra(EXTRA_CLIPBOARD_FORCE, force)
+            }
+            ContextCompat.startForegroundService(context, intent)
         }
     }
 }
