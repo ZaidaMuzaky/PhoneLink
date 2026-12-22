@@ -66,6 +66,7 @@ class FakeMainWindow:
         self.focused_reply_keys: list[str] = []
         self.screen_configs: list[object] = []
         self.screen_paintables: list[object] = []
+        self.clipboard_updates: list[tuple[object, bool]] = []
 
     def present(self) -> None:
         self.presented += 1
@@ -117,6 +118,9 @@ class FakeMainWindow:
 
     def set_screen_paintable(self, paintable: object) -> None:
         self.screen_paintables.append(paintable)
+
+    def set_clipboard_state(self, state, *, auto_sync: bool = True) -> None:
+        self.clipboard_updates.append((state, auto_sync))
 
 
 class SpyNotifications:

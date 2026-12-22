@@ -8,6 +8,7 @@ import logging
 import socket
 import sys
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,8 @@ gi.require_version("Adw", "1")
 
 from gi.repository import Adw, Gio, GLib
 
+from phonelink.clipboard.loop_guard import ClipboardLoopGuard
+from phonelink.clipboard.manager import DesktopClipboardManager
 from phonelink.desktop_integration.autostart import AutostartManager
 from phonelink.desktop_integration.notifications import GnomeNotificationBridge
 from phonelink.media.video_pipeline import VideoPipeline
@@ -30,6 +33,7 @@ from phonelink.security.identity import DeviceIdentity, TrustStore, load_or_crea
 from phonelink.security.pairing import PairingSession, list_candidate_lan_ips
 from phonelink.state.models import (
     PHASE2_PLAN1_MESSAGE_TYPES,
+    PHASE2_PLAN2_MESSAGE_TYPES,
     PLAN2_MESSAGE_TYPES,
     PLAN3_MESSAGE_TYPES,
     build_media_action,
@@ -134,6 +138,18 @@ class PhoneLinkApp(Adw.Application):
             on_update=self._on_transfer_update,
             on_completed=self._on_transfer_completed,
         )
+        self._clipboard_loop_guard = ClipboardLoopGuard()
+        self._clipboard_manager = DesktopClipboardManager(
+            transfer_manager=self._transfer_manager,
+            loop_guard=self._clipboard_loop_guard,
+            send_control=self._send_control_async,
+            store=self._store,
+            on_status_toast=self._on_clipboard_toast,
+            schedule_main=self._schedule_on_main,
+            schedule_async=self._schedule_on_loop,
+            is_window_active=self._is_main_window_active,
+        )
+        self._store.subscribe(self._on_store_clipboard_event)
 
         self._window: PairingWindow | None = None
         self._main_window: MainWindow | None = None
@@ -152,6 +168,11 @@ class PhoneLinkApp(Adw.Application):
         pair_action = Gio.SimpleAction.new("pair", None)
         pair_action.connect("activate", lambda _a, _p: self._open_pairing_window())
         self.add_action(pair_action)
+
+        send_clipboard_action = Gio.SimpleAction.new("send-clipboard", None)
+        send_clipboard_action.connect("activate", lambda _a, _p: self._on_send_clipboard_from_ui())
+        self.add_action(send_clipboard_action)
+        self.set_accels_for_action("app.send-clipboard", ["<Primary><Shift>v"])
 
         filter_action = Gio.SimpleAction.new("notification-filter", None)
         filter_action.connect("activate", self._on_notification_filter_action)
@@ -289,6 +310,10 @@ class PhoneLinkApp(Adw.Application):
                 on_cancel_transfer=self._on_cancel_transfer_from_ui,
                 on_clear_finished_transfers=self._on_clear_finished_transfers_from_ui,
                 on_open_downloads=self._on_open_downloads_from_ui,
+                on_send_clipboard=self._on_send_clipboard_from_ui,
+                on_copy_latest_clipboard=self._on_copy_latest_clipboard_from_ui,
+                on_toggle_auto_clipboard_sync=self._on_toggle_auto_clipboard_sync_from_ui,
+                on_window_focused=self._on_window_focused_from_ui,
             )
             self._sync_main_window_all()
         return self._main_window
@@ -456,6 +481,10 @@ class PhoneLinkApp(Adw.Application):
         )
         self._main_window.set_screen_config(self._store.screen_config)
         self._main_window.set_transfers(self._store.transfers)
+        self._main_window.set_clipboard_state(
+            self._store.clipboard_state,
+            auto_sync=self._store.auto_clipboard_sync,
+        )
         if self._video_pipeline is not None and self._video_pipeline.is_running:
             self._main_window.set_screen_paintable(self._video_pipeline.paintable)
 
@@ -501,6 +530,11 @@ class PhoneLinkApp(Adw.Application):
                 self._ensure_video_pipeline_started()
             elif self._store.screen_config.state in ("idle", "stopped", "error"):
                 self._stop_video_pipeline()
+        if events.clipboard_changed:
+            self._main_window.set_clipboard_state(
+                self._store.clipboard_state,
+                auto_sync=self._store.auto_clipboard_sync,
+            )
         if events.toggle_error is not None:
             self._main_window.show_banner_error(events.toggle_error)
 
@@ -540,6 +574,12 @@ class PhoneLinkApp(Adw.Application):
             return
         if msg_type in PHASE2_PLAN1_MESSAGE_TYPES:
             await self._transfer_manager.handle_control_message(message)
+            return
+        if msg_type in PHASE2_PLAN2_MESSAGE_TYPES:
+            try:
+                await self._clipboard_manager.handle_clipboard_sync(message.get("payload"))
+            except ProtocolError as exc:
+                logger.warning("Ignoring invalid clipboard_sync message: %s", exc)
             return
         if msg_type in PLAN2_MESSAGE_TYPES or msg_type in PLAN3_MESSAGE_TYPES:
             GLib.idle_add(self._handle_plan2_message_on_main, message)
@@ -594,6 +634,8 @@ class PhoneLinkApp(Adw.Application):
         GLib.idle_add(self._handle_transfer_update_on_main, record)
 
     def _handle_transfer_update_on_main(self, record: TransferRecord) -> bool:
+        if record.purpose != "file":
+            return False
         self._store.upsert_transfer(record)
         if self._main_window is not None:
             self._main_window.set_transfers(self._store.transfers)
@@ -676,10 +718,81 @@ class PhoneLinkApp(Adw.Application):
             if self._main_window is not None:
                 self._main_window.show_toast("Could not open Downloads folder")
 
+    def _schedule_on_main(self, fn: Callable[[], None]) -> None:
+        def _run() -> bool:
+            fn()
+            return False
+
+        GLib.idle_add(_run)
+
+    def _on_clipboard_task_done(self, future: concurrent.futures.Future[Any]) -> None:
+        if future.cancelled():
+            return
+        exc = future.exception()
+        if exc is not None:
+            logger.warning("Clipboard operation failed: %s", exc)
+
+    def _schedule_on_loop(self, coro: Any) -> Any:
+        if self._loop is not None and self._loop.is_running():
+            try:
+                future = asyncio.run_coroutine_threadsafe(coro, self._loop)
+            except RuntimeError:
+                coro.close()
+                return None
+            if hasattr(future, "add_done_callback"):
+                future.add_done_callback(self._on_clipboard_task_done)
+            return future
+        coro.close()
+        return None
+
+    def _is_main_window_active(self) -> bool:
+        win = self._main_window
+        if win is None:
+            return False
+        is_active = getattr(win, "is_active", None)
+        if not callable(is_active):
+            return False
+        return bool(is_active())
+
+    def _on_clipboard_toast(self, message: str) -> None:
+        if self._main_window is not None:
+            self._main_window.show_toast(message)
+
+    def _on_store_clipboard_event(self, events: StoreEvents) -> None:
+        if events.clipboard_changed and self._main_window is not None:
+            self._main_window.set_clipboard_state(
+                self._store.clipboard_state,
+                auto_sync=self._store.auto_clipboard_sync,
+            )
+
+    def _on_window_focused_from_ui(self) -> None:
+        state = self._store.clipboard_state
+        if state is not None and not state.applied_to_local:
+            self._clipboard_manager.apply_latest_to_local()
+            return
+        if self._connected and self._store.auto_clipboard_sync:
+            self._clipboard_manager.send_local_clipboard(force=False)
+
+    def _on_send_clipboard_from_ui(self) -> None:
+        if not self._connected:
+            if self._main_window is not None:
+                self._main_window.show_toast("Connect to phone first")
+            return
+        self._clipboard_manager.send_local_clipboard(force=True)
+
+    def _on_copy_latest_clipboard_from_ui(self) -> None:
+        if self._clipboard_manager.apply_latest_to_local() and self._main_window is not None:
+            self._main_window.show_toast("Copied latest clip from phone")
+
+    def _on_toggle_auto_clipboard_sync_from_ui(self, enabled: bool) -> None:
+        events = self._store.set_auto_clipboard_sync(enabled)
+        self._apply_store_events(events)
+
     async def _on_connection_change(self, connected: bool, device_id: str | None) -> None:
         self._connected = connected
         self._connected_device_id = device_id if connected else None
         if not connected:
+            self._clipboard_manager.on_disconnected()
             await self._transfer_manager.cancel_all("disconnected")
         GLib.idle_add(self._handle_connection_change_on_main, connected)
 
@@ -969,6 +1082,7 @@ class PhoneLinkApp(Adw.Application):
             self._net_thread.join(timeout=SHUTDOWN_TIMEOUT_SECONDS)
             self._net_thread = None
 
+        self._clipboard_manager.cleanup()
         Adw.Application.do_shutdown(self)
 
 

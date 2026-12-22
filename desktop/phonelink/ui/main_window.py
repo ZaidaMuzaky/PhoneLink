@@ -20,6 +20,7 @@ from phonelink.state.models import (
     NotificationItem,
     ScreenConfig,
 )
+from phonelink.state.store import ClipboardState
 from phonelink.transfer.manager import TransferRecord
 from phonelink.ui.files_view import FilesView
 from phonelink.ui.filter_dialog import NotificationFilterDialog
@@ -33,6 +34,35 @@ from phonelink.ui.helpers import (
 from phonelink.ui.notification_list import NotificationList
 from phonelink.ui.now_playing import NowPlayingBar
 from phonelink.ui.screen_view import ScreenView
+
+_CLIPBOARD_PREVIEW_MAX_CHARS = 120
+_CLIPBOARD_IMAGE_FORMAT_LABELS: dict[str, str] = {
+    "image/png": "PNG",
+    "image/jpeg": "JPEG",
+    "image/webp": "WEBP",
+}
+
+
+def _format_clipboard_preview(state: ClipboardState) -> str:
+    """Format a safe plain-text preview string for the Device tab clipboard row."""
+    if state.content_type == "text":
+        collapsed = " ".join(state.text.split())
+        if not collapsed:
+            preview = "(empty text)"
+        elif len(collapsed) > _CLIPBOARD_PREVIEW_MAX_CHARS:
+            preview = collapsed[: _CLIPBOARD_PREVIEW_MAX_CHARS - 1] + "…"
+        else:
+            preview = collapsed
+    elif state.content_type == "image":
+        fmt = _CLIPBOARD_IMAGE_FORMAT_LABELS.get(state.mime_type, "Image")
+        raw_len = len(state.image_bytes) if state.image_bytes else 0
+        kb = 0 if raw_len == 0 else max(1, (raw_len + 1023) // 1024)
+        preview = f"Image ({fmt}, {kb} KB)"
+    else:
+        preview = "Unsupported item"
+    if not state.applied_to_local:
+        preview = f"{preview} (pending copy)"
+    return preview
 
 
 class MainWindow(Adw.ApplicationWindow):
@@ -57,6 +87,10 @@ class MainWindow(Adw.ApplicationWindow):
         on_cancel_transfer: Callable[[str], None] | None = None,
         on_clear_finished_transfers: Callable[[], None] | None = None,
         on_open_downloads: Callable[[], None] | None = None,
+        on_send_clipboard: Callable[[], None] | None = None,
+        on_copy_latest_clipboard: Callable[[], None] | None = None,
+        on_toggle_auto_clipboard_sync: Callable[[bool], None] | None = None,
+        on_window_focused: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(application=application)
         self._on_quick_toggle = on_quick_toggle
@@ -69,6 +103,10 @@ class MainWindow(Adw.ApplicationWindow):
         self._on_cancel_transfer = on_cancel_transfer or (lambda _tid: None)
         self._on_clear_finished_transfers = on_clear_finished_transfers or (lambda: None)
         self._on_open_downloads = on_open_downloads or (lambda: None)
+        self._on_send_clipboard = on_send_clipboard or (lambda: None)
+        self._on_copy_latest_clipboard = on_copy_latest_clipboard or (lambda: None)
+        self._on_toggle_auto_clipboard_sync = on_toggle_auto_clipboard_sync or (lambda _enabled: None)
+        self._on_window_focused = on_window_focused
 
         self._updating = False
         self._connected = False
@@ -83,6 +121,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.set_default_size(980, 680)
         self.set_hide_on_close(True)
         self.connect("close-request", self._on_close_request)
+        self.connect("notify::is-active", self._on_is_active_changed)
 
         self._toast_overlay = Adw.ToastOverlay()
         self.set_content(self._toast_overlay)
@@ -161,6 +200,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.set_connection_status(False, None, has_paired_devices=False)
         self.set_device_status(None)
         self.set_lock_state(None)
+        self.set_clipboard_state(None, auto_sync=True)
 
     def _build_header_bar(self) -> Adw.HeaderBar:
         header = Adw.HeaderBar()
@@ -232,6 +272,13 @@ class MainWindow(Adw.ApplicationWindow):
         self._ringer_button.connect("clicked", self._on_ringer_clicked)
         header.pack_end(self._ringer_button)
 
+        self._send_clipboard_button = Gtk.Button(
+            icon_name="edit-copy-symbolic",
+            tooltip_text="Send Clipboard to Phone (Ctrl+Shift+V)",
+        )
+        self._send_clipboard_button.connect("clicked", lambda _b: self._on_send_clipboard())
+        header.pack_end(self._send_clipboard_button)
+
         menu = Gio.Menu()
         nav_section = Gio.Menu()
         nav_section.append("Notification Filter…", "app.notification-filter")
@@ -275,6 +322,33 @@ class MainWindow(Adw.ApplicationWindow):
         summary_group.add(self._summary_sound_row)
         page.add(summary_group)
 
+        clipboard_group = Adw.PreferencesGroup(title="Clipboard")
+        self._auto_clipboard_row = Adw.SwitchRow(
+            title="Auto-Sync When Focused",
+            subtitle="Sync clipboard automatically when PhoneLink is active",
+            use_markup=False,
+        )
+        self._auto_clipboard_row.set_active(True)
+        self._auto_clipboard_row.connect("notify::active", self._on_auto_clipboard_toggled)
+        clipboard_group.add(self._auto_clipboard_row)
+
+        self._clipboard_preview_row = Adw.ActionRow(
+            title="Latest from Phone",
+            subtitle="No clipboard item received yet",
+            use_markup=False,
+        )
+        self._copy_latest_clipboard_button = Gtk.Button(label="Copy Latest from Phone")
+        self._copy_latest_clipboard_button.set_valign(Gtk.Align.CENTER)
+        self._copy_latest_clipboard_button.set_sensitive(False)
+        self._copy_latest_clipboard_button.connect(
+            "clicked",
+            lambda _b: self._on_copy_latest_clipboard(),
+        )
+        self._clipboard_preview_row.add_suffix(self._copy_latest_clipboard_button)
+        self._clipboard_preview_row.set_activatable_widget(self._copy_latest_clipboard_button)
+        clipboard_group.add(self._clipboard_preview_row)
+        page.add(clipboard_group)
+
         actions_group = Adw.PreferencesGroup(title="Pairing and Devices")
         manage_row = Adw.ActionRow(
             title="Pair or Manage Devices",
@@ -308,6 +382,15 @@ class MainWindow(Adw.ApplicationWindow):
             self._on_window_hidden()
         return False
 
+    def _on_is_active_changed(self, _window: Adw.ApplicationWindow, _pspec: object) -> None:
+        if self.is_active() and self._on_window_focused is not None:
+            self._on_window_focused()
+
+    def _on_auto_clipboard_toggled(self, row: Adw.SwitchRow, _pspec: object) -> None:
+        if self._updating:
+            return
+        self._on_toggle_auto_clipboard_sync(bool(row.get_active()))
+
     def _refresh_screen_status_page(self) -> None:
         self._screen_view.set_connection_status(
             self._connected,
@@ -327,6 +410,21 @@ class MainWindow(Adw.ApplicationWindow):
     def set_transfers(self, records: list[TransferRecord]) -> None:
         """Update the Files tab transfer list."""
         self._files_view.set_transfers(records)
+
+    def set_clipboard_state(self, state: ClipboardState | None, *, auto_sync: bool) -> None:
+        """Update the Device tab clipboard preview and auto-sync switch without echoing."""
+        prev_updating = self._updating
+        self._updating = True
+        try:
+            self._auto_clipboard_row.set_active(bool(auto_sync))
+            if state is None:
+                self._clipboard_preview_row.set_subtitle("No clipboard item received yet")
+                self._copy_latest_clipboard_button.set_sensitive(False)
+                return
+            self._clipboard_preview_row.set_subtitle(_format_clipboard_preview(state))
+            self._copy_latest_clipboard_button.set_sensitive(True)
+        finally:
+            self._updating = prev_updating
 
     def set_connection_status(
         self,
@@ -360,6 +458,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         self._dnd_button.set_sensitive(self._connected)
         self._ringer_button.set_sensitive(self._connected)
+        self._send_clipboard_button.set_sensitive(self._connected)
         self._files_view.set_connection_status(self._connected, self._device_label)
         self._refresh_screen_status_page()
 

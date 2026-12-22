@@ -893,3 +893,161 @@ def test_main_window_files_tab_and_callbacks():
     assert win._files_view._send_button.get_sensitive() is False
 
     win.destroy()
+
+
+@pytest.mark.skipif(not _gtk_available(), reason="GTK4 display unavailable")
+def test_main_window_clipboard_ui_markup_safety_echo_guard_and_focus():
+    from phonelink.state.store import ClipboardState
+    from phonelink.ui.main_window import MainWindow
+
+    app = Adw.Application(application_id="dev.phonelink.TestUiClipboard")
+    sent_clips: list[bool] = []
+    copied_latest: list[bool] = []
+    auto_toggles: list[bool] = []
+    focused: list[bool] = []
+
+    win = MainWindow(
+        application=app,
+        on_quick_toggle=lambda _t, _v: None,
+        on_media_action=lambda _a, _p: None,
+        on_dismiss_notification=lambda _k: None,
+        on_reply_notification=lambda _k, _t: None,
+        on_clear_all_notifications=lambda: None,
+        on_open_filter=lambda: None,
+        on_open_pairing=lambda: None,
+        on_send_clipboard=lambda: sent_clips.append(True),
+        on_copy_latest_clipboard=lambda: copied_latest.append(True),
+        on_toggle_auto_clipboard_sync=auto_toggles.append,
+        on_window_focused=lambda: focused.append(True),
+    )
+
+    # Header bar Send Clipboard button metadata and initial disconnected sensitivity.
+    assert win._send_clipboard_button.get_icon_name() == "edit-copy-symbolic"
+    assert win._send_clipboard_button.get_tooltip_text() == "Send Clipboard to Phone (Ctrl+Shift+V)"
+    assert win._send_clipboard_button.get_sensitive() is False
+
+    # Connected enables Send Clipboard button and click fires callback.
+    win.set_connection_status(True, "Xiaomi 12")
+    assert win._send_clipboard_button.get_sensitive() is True
+    win._send_clipboard_button.emit("clicked")
+    assert sent_clips == [True]
+
+    # Disconnecting disables Send Clipboard button again.
+    win.set_connection_status(False, "Xiaomi 12", has_paired_devices=True)
+    assert win._send_clipboard_button.get_sensitive() is False
+
+    # Device tab Clipboard group widgets disable Pango markup.
+    assert win._auto_clipboard_row.get_title() == "Auto-Sync When Focused"
+    assert win._auto_clipboard_row.get_use_markup() is False
+    assert win._clipboard_preview_row.get_title() == "Latest from Phone"
+    assert win._clipboard_preview_row.get_use_markup() is False
+    assert win._copy_latest_clipboard_button.get_label() == "Copy Latest from Phone"
+    assert win._copy_latest_clipboard_button.get_sensitive() is False
+    assert win._clipboard_preview_row.get_subtitle() == "No clipboard item received yet"
+
+    # Programmatic set_clipboard_state must NEVER echo on_toggle_auto_clipboard_sync.
+    win.set_clipboard_state(None, auto_sync=False)
+    _drain_events()
+    assert auto_toggles == []
+    assert win._auto_clipboard_row.get_active() is False
+    assert win._copy_latest_clipboard_button.get_sensitive() is False
+
+    # Text preview with markup chars (&, <), newlines, and >120 chars truncates safely.
+    long_text = "R&D <note>\nline2 " + ("x" * 140)
+    win.set_clipboard_state(
+        ClipboardState(
+            content_type="text",
+            text=long_text,
+            mime_type="text/plain",
+            image_bytes=None,
+            content_hash="a" * 64,
+            source="android",
+            applied_to_local=True,
+        ),
+        auto_sync=True,
+    )
+    _drain_events()
+    assert auto_toggles == []
+    assert win._auto_clipboard_row.get_active() is True
+    subtitle = win._clipboard_preview_row.get_subtitle()
+    assert "\n" not in subtitle
+    assert "R&D <note> line2 " in subtitle
+    assert subtitle.endswith("…")
+    assert len(subtitle) <= 120
+    assert win._copy_latest_clipboard_button.get_sensitive() is True
+
+    # Pending text clip appends (pending copy).
+    win.set_clipboard_state(
+        ClipboardState(
+            content_type="text",
+            text="A & B <clip>",
+            mime_type="text/plain",
+            image_bytes=None,
+            content_hash="b" * 64,
+            source="android",
+            applied_to_local=False,
+        ),
+        auto_sync=True,
+    )
+    assert win._clipboard_preview_row.get_subtitle() == "A & B <clip> (pending copy)"
+
+    # Image previews format PNG / JPEG / WEBP and KB size cleanly.
+    win.set_clipboard_state(
+        ClipboardState(
+            content_type="image",
+            text="",
+            mime_type="image/png",
+            image_bytes=b"\x89PNG\r\n\x1a\n" + b"\x00" * 2048,
+            content_hash="c" * 64,
+            source="android",
+            applied_to_local=True,
+        ),
+        auto_sync=True,
+    )
+    assert win._clipboard_preview_row.get_subtitle() == "Image (PNG, 3 KB)"
+
+    win.set_clipboard_state(
+        ClipboardState(
+            content_type="image",
+            text="",
+            mime_type="image/jpeg",
+            image_bytes=b"\xff\xd8\xff" + b"\x00" * 100,
+            content_hash="d" * 64,
+            source="android",
+            applied_to_local=False,
+        ),
+        auto_sync=True,
+    )
+    assert win._clipboard_preview_row.get_subtitle() == "Image (JPEG, 1 KB) (pending copy)"
+
+    win.set_clipboard_state(
+        ClipboardState(
+            content_type="image",
+            text="",
+            mime_type="image/webp",
+            image_bytes=b"",
+            content_hash="e" * 64,
+            source="android",
+            applied_to_local=True,
+        ),
+        auto_sync=True,
+    )
+    assert win._clipboard_preview_row.get_subtitle() == "Image (WEBP, 0 KB)"
+
+    # Copy Latest from Phone button triggers callback.
+    win._copy_latest_clipboard_button.emit("clicked")
+    assert copied_latest == [True]
+
+    # User toggling Auto-Sync When Focused DOES emit callback.
+    win._auto_clipboard_row.set_active(False)
+    _drain_events()
+    assert auto_toggles == [False]
+
+    # Focus callback fires when window becomes active, not when inactive.
+    win.present()
+    _drain_events()
+    focused.clear()
+    win._on_is_active_changed(win, None)
+    assert focused == ([True] if win.is_active() else [])
+
+    win.destroy()

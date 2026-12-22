@@ -123,6 +123,7 @@ class _FakeMainWindow:
         self.notification_updates: list[tuple] = []
         self.connection_updates: list[tuple] = []
         self.filter_dialog_updates: list[object] = []
+        self.clipboard_updates: list[tuple[object, bool]] = []
 
     def set_screen_config(self, config: ScreenConfig) -> None:
         self.screen_configs.append(config)
@@ -150,6 +151,9 @@ class _FakeMainWindow:
 
     def update_filter_dialog_if_open(self, filter_state, icon_lookup) -> None:
         self.filter_dialog_updates.append(filter_state)
+
+    def set_clipboard_state(self, state, *, auto_sync: bool = True) -> None:
+        self.clipboard_updates.append((state, auto_sync))
 
 
 class _FakePipeline:
