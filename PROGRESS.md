@@ -1,7 +1,7 @@
 # PhoneLink Progress Tracker
 
-**Active Phase:** Phase 1 — Plan 3 (Screen Mirroring & Remote Control)  
-**Branch:** `feat/phase1-plan3`
+**Active Phase:** Phase 2 — Plan 1 (Binary `transfer` Channel & Bidirectional File Transfer)  
+**Branch:** `feat/phase2-plan1`
 
 ## Plan 1 Tasks Checklist (Tasks 0–7 — Complete)
 
@@ -85,6 +85,40 @@
     - **Accessibility Service & remote control:** Enabled `PhoneLinkAccessibilityService` live while streaming → `accessibility_enabled` flipped `false → true` over the wire, Desktop hid the read-only banner (`a11y_banner_revealed=false`) and enabled nav controls (`nav_back_sensitive=true`), and Android `OnboardingScreen` live badge updated `Not enabled` → `Enabled`. Verified live remote `nav_action` (`home`, `recents`, `back`), `scroll` (`dy=-3000` scrolling Settings list down), `swipe` (returning to top), `tap` (focusing Settings Search `EditText`), and `text_input` (`"Hello 你好"` → `backspace` → `"Hello 你"` → `enter` submitting search).
     - **Foreground launch, permission denied, and teardown paths:** Verified direct foreground `MediaProjection` dialog launch, `Cancel` → `permission_denied` clean recovery, Desktop **Stop** (`screen_stop("user_stopped")`), **Hide window (`close-request`)** auto-stop (window hidden while daemon stayed connected and Android capture stopped), **Disconnect** (`reset_connections()`) teardown on both sides followed by automatic mTLS reconnect, and clean `app.quit` (`exit 0`). Zero desktop warnings/errors and zero crashes in `adb logcat -b crash -d`.
 
+## Phase 2, Plan 1 Tasks Checklist (Tasks 1–7)
+
+- [x] **Task 1: Wire Protocol v1 §3d/§6b, Shared Test Vectors, Typed Models & Binary Transfer Codecs** (`04e9a14`)
+  - Updated `docs/protocol.md` (§3d: `transfer_offer`, `transfer_accept`, `transfer_cancel`, `transfer_complete`; §6b: binary transfer framing `9..1_048_576`, `FLAG_DATA`/`FLAG_EOF`/`FLAG_ABORT`).
+  - Extended `shared/test-vectors/control_frames.json` (`28` → `32` valid vectors, including non-ASCII `"旅行写真 2026.jpg"`) and created `shared/test-vectors/transfer_frames.json` (`3` valid + invalid length/flag/payload-length matrix).
+  - Created `transfer_framing.py`, `desktop/phonelink/transfer/naming.py`, `Phase2Plan1Messages.kt`, `TransferFrameCodec.kt`, `TransferNaming.kt`, plus protocol/vector parity tests on both platforms (`"files"` capability added to Android `Messages.kt`).
+- [x] **Task 2: Desktop `ControlServer` `channel="transfer"` Routing & `TransferManager`** (`49b4d29`)
+  - Added `"files"` to `DEFAULT_CAPABILITIES` and isolated `channel="transfer"` routing in `desktop/phonelink/net/server.py` (never enters `self._active`, validates `is_valid_transfer_id`, no ping loop, tracked for `reset_connections()` / `stop()`).
+  - Created pure-stdlib `desktop/phonelink/transfer/manager.py` (pluggable `purpose` handlers, `max_concurrent=4` queueing, 0-byte files, single-pass SHA-256 verification before atomic `.part` → `os.replace`, per-entry `write_lock`, TOCTOU reservation before async `prepare_target`, direction/terminal guards, disconnect cleanup) plus `test_transfer_channel.py` and `test_transfer_manager.py`.
+- [x] **Task 3: Desktop `PhoneStateStore` Transfer State, GTK4 `FilesView` & `MainWindow` Tab** (`a3c3f51`)
+  - Added `StoreEvents.transfers_changed`, `upsert_transfer`, and `clear_finished_transfers` in `desktop/phonelink/state/store.py`.
+  - Created `desktop/phonelink/ui/files_view.py` (`Gtk.DropTarget` using `set_propagation_phase(BUBBLE/NONE)`, `Gtk.FileDialog.open_multiple`, in-place row updates preserving `Cancel` button identity across 10 Hz progress ticks, `use_markup=False`), lazy-exported `FilesView` in `ui/__init__.py`, and added the `Files` tab in `main_window.py`.
+- [x] **Task 4: Android `TransferClient`, `TransferBridge` & `TransferManager` (`MediaStore.Downloads`)** (`98736c0`)
+  - Created `TransferClient.kt` (reuses `ControlClient` mTLS 1.3 helpers, verifies echoed `session_id`), `TransferBridge.kt`, and `TransferManager.kt` (`AndroidMediaStoreStorage` writing `Download/PhoneLink` with `IS_PENDING=1→0`, non-swallowed `out.close()` errors, delete on failure/abort, synchronized filename reservation + `DISPLAY_NAME` readback, `maxConcurrent=4`, `MessageDigest.isEqual`, orphaned post-EOF `transferMeta` drain on disconnect).
+- [x] **Task 5: Desktop End-to-End Plan 1 Wiring in `PhoneLinkApp`** (`de79e87`)
+  - Wired `TransferManager`, `ControlServer(on_transfer_connected=...)`, direct asyncio routing for `PHASE2_PLAN1_MESSAGE_TYPES`, `GLib.idle_add` callbacks returning `False`, `GNotification` only for completed incoming `purpose=="file"` transfers, `call_soon_threadsafe` for `clear_finished()`, `launch_default_for_uri` boolean check, and disconnect/shutdown cancellation.
+  - Updated existing 5-item `capabilities` assertions in `desktop/tests/test_app_plan2.py` and `android/app/src/test/java/dev/phonelink/companion/Plan2MessagesTest.kt` to include `"files"`.
+- [x] **Task 6: Android `ShareActivity`, `ShareIntentParser`, `ConnectionForegroundService` & `DashboardScreen`** (`5ab2200`)
+  - Declared translucent `ShareActivity` (`ACTION_SEND` / `ACTION_SEND_MULTIPLE`) forwarding `ClipData` with `FLAG_GRANT_READ_URI_PERMISSION` to `ConnectionForegroundService` (`connectedDevice` FGS, `ACTION_SEND_FILES`, `ACTION_CANCEL_TRANSFER`, `transferNotifLock` around notification `id=1004`, `SourceResolution.TooLarge`, `stat_sys_download` for single incoming transfers, propagating `sendControl` errors).
+  - Added **Send Files** (`OpenMultipleDocuments`) and **Recent Transfers** card on `DashboardScreen`.
+- [x] **Whole-Branch Cross-Platform Review Fix Wave** (`bbe87a3`)
+  - Disabled Pango markup on `MainWindow.show_toast` (`Adw.Toast.set_use_markup(False)`) so dynamic filenames containing `&`/`<` never trigger markup warnings.
+  - Reconciled `FLAG_ABORT` vs `transfer_complete` error states: `desktop_to_phone` sends `transfer_cancel("io_error")` alongside `FLAG_ABORT` and protects local `failed` from being overwritten by `cancelled`; `phone_to_desktop` reconciles `failed` after `FLAG_ABORT`.
+  - Added `remoteCompleted` flag on Android `ActiveTransfer` so peer-reported `transfer_complete(failed)` closes the outgoing session without letting a subsequent `IOException` overwrite the peer's real error.
+  - **Verification inside Flatpak sandbox (`bbe87a3`):**
+    - Desktop (Flatpak lacks host `pytest`, `gi`, `cryptography`): `python3 -m py_compile` across all `.py` files → **PY_COMPILE_ALL_OK**; pure-stdlib Python test runner → **72 passed, 0 failed** (`test_vectors`: 4, `test_plan3_protocol`: 3, `test_phase2_plan1_protocol`: 4, `test_transfer_manager`: 13, `test_video_pipeline`: 6, `test_screen_input`: 8, `test_state_store`: 18, `test_app_plan3`: 7, `test_app_phase2_plan1`: 9).
+    - Android (sandbox JDK 21, `--offline`): `testDebugUnitTest assembleDebug --offline` → **BUILD SUCCESSFUL, 89 passed, 0 skipped, 0 failures, 0 errors**; `android/app/build/outputs/apk/debug/app-debug.apk` (**27M**).
+- [ ] **Task 7: Host Fedora 45 `pytest`, Host-Signed APK & Real-Hardware Verification (Fedora Workstation 45 + Xiaomi 12 HyperOS 3)**
+  - Run on Fedora 45 host:
+    - `cd desktop && python3 -m pytest -v` (includes `test_transfer_channel.py`, `test_ui_widgets.py`, `test_app_plan2.py`)
+    - `desktop-file-validate desktop/data/dev.phonelink.Desktop.desktop`
+    - `cd android && JAVA_HOME="$HOME/.local/opt/jdk-21" ./gradlew -Dorg.gradle.java.home="$HOME/.local/opt/jdk-21" testDebugUnitTest assembleDebug && adb -s c8c4e99c install -r app/build/outputs/apk/debug/app-debug.apk`
+  - Verify live: 0-byte file, non-ASCII filename (`"旅行写真 2026.jpg"`), multi-file batch (`>= 6` files exercising `MAX_CONCURRENT_TRANSFERS=4`), SHA-256 parity on `~/Downloads/PhoneLink` and `/sdcard/Download/PhoneLink`, mid-transfer cancel on `>= 20 MB` file (zero orphan `.part` / `IS_PENDING=1` rows, control channel unaffected), Android Share Sheet (`ACTION_SEND` & `ACTION_SEND_MULTIPLE`), Fedora drag-and-drop (`Gdk.FileList`), and zero crashes in `adb logcat -b crash -d`.
+
 ## Real-Hardware Verification Status
 - **Fedora Workstation 45:** Plan 1, Plan 2, and Plan 3 **fully verified live** (`106 passed, 0 skipped` host Wayland pytest, `desktop-file-validate` exit `0`, live `openh264dec` → `gtk4paintablesink` mirroring + rotation + remote input + teardown verified).
 - **Xiaomi 12 (HyperOS 3):** Plan 1, Plan 2, and Plan 3 **fully verified live** (`63 passed, 0 skipped` Android unit tests, host-signed `app-debug.apk` sideloaded, live `mediaProjection` FGS + H.264 encoder + `PhoneLinkAccessibilityService` + HyperOS 3 prompt fallback verified with zero crashes).
@@ -107,5 +141,10 @@
 - **Host vs Flatpak Debug Keystore & JDK 21:** APKs built inside a Flatpak sandbox use a different `~/.android/debug.keystore` (`INSTALL_FAILED_UPDATE_INCOMPATIBLE` on `adb install -r`); always run `./gradlew -Dorg.gradle.java.home="$HOME/.local/opt/jdk-21" assembleDebug` on the Fedora host so the APK matches the host debug keystore and bypasses system JDK 25.
 - **HyperOS 3 Background Prompt Grouping & `uiautomator`:** When PhoneLink is in the background, HyperOS 3 blocks `startActivity` as expected and displays `CAPTURE_PROMPT_NOTIF_ID` (`id=1003`, `phonelink_capture_prompt`); Android auto-groups it with the ongoing connection notification (`id=1001`) in the shade, and tapping launches `ScreenCaptureActivity` directly to `Scope: Entire screen`. During ADB testing, `uiautomator dump` temporarily detaches third-party accessibility services; `PhoneLinkAccessibilityService` cleanly re-attaches and restores `accessibility_enabled=true` over the wire.
 
+- **GTK4 `DropTarget::accept` `first_wins` & `FilesView` In-Place Updates:** Connecting a custom Python handler to `Gtk.DropTarget::accept` short-circuits GTK4's built-in `Gdk.FileList` type check; toggle `set_propagation_phase(BUBBLE/NONE)` instead. In `FilesView.set_transfers`, update existing row widgets in place across 10 Hz progress ticks so active `Cancel` buttons are not destroyed mid-click.
+- **Libadwaita `Adw.Toast` Default Markup & Cross-Thread `TransferManager`:** `Adw.Toast.new(...)` defaults to `use_markup=True`; `MainWindow.show_toast` explicitly calls `set_use_markup(False)` for untrusted phone filenames. Desktop `PhoneLinkApp` dispatches `TransferManager.clear_finished()` onto `self._loop` via `call_soon_threadsafe` to avoid `RuntimeError: dictionary changed size during iteration`.
+- **Transfer `sendControl` Error Propagation & `MediaStore` Atomic Commit:** Android `ConnectionForegroundService` passes `{ envelope -> controlClient.send(envelope) }` (not `::sendSafely`) to `TransferManager` so send failures trigger `target.abort()` / `STATE_FAILED`. `AndroidMediaStoreStorage.commit()` lets `out.close()` errors throw and deletes the `IS_PENDING=1` row if `update()` fails or returns `<= 0`.
+- **Known Follow-Up (Minor, Non-Blocking):** `desktop_to_phone` currently emits desktop `completed` immediately after flushing `FLAG_EOF` rather than waiting for Android's `transfer_complete` ACK; revisit if live hardware testing shows premature "Sent" toasts on commit failure.
+
 ## Next Task
-- **Phase 1 Complete (Plans 1–3 Verified Live):** Ready to commit `PROGRESS.md` and merge `feat/phase1-plan3` into `main` (or begin Phase 2 planning).
+- **Phase 2, Plan 1 Task 7 (Host Verification & Live Hardware Checks):** Run host Fedora 45 `pytest`, build/install host-signed APK, execute Task 7 checklist on Xiaomi 12 HyperOS 3, then merge `feat/phase2-plan1` into `main` and begin **Phase 2, Plan 2: Shared Clipboard** (using `docs/superpowers/plans/2026-12-22-phase2-plan2-shared-clipboard.md`, including direct `PendingIntent.getActivity(...)` for the notification action).
