@@ -576,3 +576,144 @@ def test_set_screen_state_local_preserves_accessibility_enabled():
         reason="encoder_error",
     )
     assert store.screen_config == updated
+
+
+def _make_transfer(
+    transfer_id: str,
+    *,
+    direction: str = "desktop_to_phone",
+    purpose: str = "file",
+    filename: str = "photo.jpg",
+    mime_type: str = "image/jpeg",
+    size_bytes: int = 1000,
+    bytes_transferred: int = 0,
+    state: str = "queued",
+    saved_path: str | None = None,
+    error: str = "",
+):
+    from phonelink.transfer.manager import TransferRecord
+
+    return TransferRecord(
+        transfer_id=transfer_id,
+        direction=direction,
+        purpose=purpose,
+        filename=filename,
+        mime_type=mime_type,
+        size_bytes=size_bytes,
+        bytes_transferred=bytes_transferred,
+        state=state,
+        saved_path=saved_path,
+        error=error,
+    )
+
+
+def test_transfers_initial_empty():
+    store = PhoneStateStore()
+    assert store.transfers == []
+    assert StoreEvents().transfers_changed is False
+
+
+def test_upsert_transfer_order_progress_dedup_and_copy_safety():
+    store = PhoneStateStore()
+    received: list[StoreEvents] = []
+    store.subscribe(received.append)
+
+    t1 = _make_transfer("tx-1", filename="first.txt", size_bytes=100, state="queued")
+    e1 = store.upsert_transfer(t1)
+    assert e1 == StoreEvents(transfers_changed=True)
+    assert [r.transfer_id for r in store.transfers] == ["tx-1"]
+
+    # Mutating caller's TransferRecord must not mutate store state.
+    t1.state = "failed"
+    assert store.transfers[0].state == "queued"
+
+    # Inserting a second transfer places most recent first.
+    t2 = _make_transfer("tx-2", filename="second.txt", size_bytes=200, state="offering")
+    e2 = store.upsert_transfer(t2)
+    assert e2 == StoreEvents(transfers_changed=True)
+    assert [r.transfer_id for r in store.transfers] == ["tx-2", "tx-1"]
+
+    # Updating progress on tx-1 updates in place without jumping rows or dropping order.
+    t1_prog = _make_transfer(
+        "tx-1",
+        filename="first.txt",
+        size_bytes=100,
+        bytes_transferred=50,
+        state="transferring",
+    )
+    e3 = store.upsert_transfer(t1_prog)
+    assert e3 == StoreEvents(transfers_changed=True)
+    assert [r.transfer_id for r in store.transfers] == ["tx-2", "tx-1"]
+    assert store.transfers[1].bytes_transferred == 50
+    assert store.transfers[1].state == "transferring"
+
+    # Exact duplicate upsert emits no change event.
+    e_dup = store.upsert_transfer(t1_prog)
+    assert e_dup == StoreEvents()
+    assert len(received) == 3
+
+    # Mutating returned snapshot must not mutate store state.
+    snap = store.transfers[0]
+    snap.filename = "mutated.txt"
+    assert store.transfers[0].filename == "second.txt"
+
+
+def test_clear_finished_transfers_preserves_active_and_notifies():
+    store = PhoneStateStore()
+    received: list[StoreEvents] = []
+    store.subscribe(received.append)
+
+    assert store.clear_finished_transfers() == StoreEvents()
+    assert received == []
+
+    store.upsert_transfer(_make_transfer("tx-queued", state="queued"))
+    store.upsert_transfer(_make_transfer("tx-offering", state="offering"))
+    store.upsert_transfer(_make_transfer("tx-active", state="transferring", bytes_transferred=50))
+    store.upsert_transfer(_make_transfer("tx-done", state="completed", bytes_transferred=1000))
+    store.upsert_transfer(_make_transfer("tx-fail", state="failed", error="io_error"))
+    store.upsert_transfer(_make_transfer("tx-cancel", state="cancelled", error="user_cancelled"))
+    received.clear()
+
+    ev = store.clear_finished_transfers()
+    assert ev == StoreEvents(transfers_changed=True)
+    assert received == [ev]
+    assert [r.transfer_id for r in store.transfers] == ["tx-active", "tx-offering", "tx-queued"]
+
+    # Second call with only active transfers is a no-op.
+    assert store.clear_finished_transfers() == StoreEvents()
+    assert len(received) == 1
+
+
+def test_on_disconnected_preserves_transfer_records():
+    store = PhoneStateStore()
+    done = _make_transfer(
+        "tx-done",
+        direction="phone_to_desktop",
+        filename="report.pdf",
+        size_bytes=500,
+        bytes_transferred=500,
+        state="completed",
+        saved_path="/home/user/Downloads/report.pdf",
+    )
+    active = _make_transfer("tx-active", state="transferring", bytes_transferred=200)
+    store.upsert_transfer(done)
+    store.upsert_transfer(active)
+
+    ev = store.on_disconnected()
+    assert ev.transfers_changed is False
+    assert [r.transfer_id for r in store.transfers] == ["tx-active", "tx-done"]
+    assert store.transfers[1].state == "completed"
+    assert store.transfers[1].saved_path == "/home/user/Downloads/report.pdf"
+
+    # TransferManager.cancel_all("disconnected") subsequently updates in-flight record to cancelled.
+    cancelled_active = _make_transfer(
+        "tx-active",
+        state="cancelled",
+        bytes_transferred=200,
+        error="disconnected",
+    )
+    ev2 = store.upsert_transfer(cancelled_active)
+    assert ev2 == StoreEvents(transfers_changed=True)
+    assert store.transfers[0].state == "cancelled"
+    assert store.transfers[0].error == "disconnected"
+    assert store.transfers[1].state == "completed"

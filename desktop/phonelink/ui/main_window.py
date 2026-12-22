@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from pathlib import Path
 
 import gi
 
@@ -19,6 +20,8 @@ from phonelink.state.models import (
     NotificationItem,
     ScreenConfig,
 )
+from phonelink.transfer.manager import TransferRecord
+from phonelink.ui.files_view import FilesView
 from phonelink.ui.filter_dialog import NotificationFilterDialog
 from phonelink.ui.helpers import (
     battery_icon_name,
@@ -33,7 +36,7 @@ from phonelink.ui.screen_view import ScreenView
 
 
 class MainWindow(Adw.ApplicationWindow):
-    """Primary PhoneLink window with status header, notification sidebar, and screen/device tabs."""
+    """Primary PhoneLink window with status header, notification sidebar, and screen/files/device tabs."""
 
     def __init__(
         self,
@@ -50,6 +53,10 @@ class MainWindow(Adw.ApplicationWindow):
         on_screen_stop: Callable[[], None] | None = None,
         on_input_event: Callable[[dict], None] | None = None,
         on_window_hidden: Callable[[], None] | None = None,
+        on_send_files: Callable[[list[Path]], None] | None = None,
+        on_cancel_transfer: Callable[[str], None] | None = None,
+        on_clear_finished_transfers: Callable[[], None] | None = None,
+        on_open_downloads: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(application=application)
         self._on_quick_toggle = on_quick_toggle
@@ -58,6 +65,10 @@ class MainWindow(Adw.ApplicationWindow):
         self._on_screen_stop = on_screen_stop or (lambda: None)
         self._on_input_event = on_input_event or (lambda _msg: None)
         self._on_window_hidden = on_window_hidden
+        self._on_send_files = on_send_files or (lambda _paths: None)
+        self._on_cancel_transfer = on_cancel_transfer or (lambda _tid: None)
+        self._on_clear_finished_transfers = on_clear_finished_transfers or (lambda: None)
+        self._on_open_downloads = on_open_downloads or (lambda: None)
 
         self._updating = False
         self._connected = False
@@ -123,6 +134,16 @@ class MainWindow(Adw.ApplicationWindow):
 
         screen_page = self._view_stack.add_titled(self._screen_view, "screen", "Screen")
         screen_page.set_icon_name("phone-symbolic")
+
+        # Files tab
+        self._files_view = FilesView(
+            on_send_files=self._on_send_files,
+            on_cancel_transfer=self._on_cancel_transfer,
+            on_clear_finished=self._on_clear_finished_transfers,
+            on_open_downloads=self._on_open_downloads,
+        )
+        files_page = self._view_stack.add_titled(self._files_view, "files", "Files")
+        files_page.set_icon_name("folder-documents-symbolic")
 
         # Device tab
         device_scrolled = Gtk.ScrolledWindow()
@@ -303,6 +324,10 @@ class MainWindow(Adw.ApplicationWindow):
         """Set the active `Gdk.Paintable` video frame source on the Screen tab."""
         self._screen_view.set_paintable(paintable)
 
+    def set_transfers(self, records: list[TransferRecord]) -> None:
+        """Update the Files tab transfer list."""
+        self._files_view.set_transfers(records)
+
     def set_connection_status(
         self,
         connected: bool,
@@ -335,6 +360,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         self._dnd_button.set_sensitive(self._connected)
         self._ringer_button.set_sensitive(self._connected)
+        self._files_view.set_connection_status(self._connected, self._device_label)
         self._refresh_screen_status_page()
 
     def set_device_status(self, status: DeviceStatus | None) -> None:

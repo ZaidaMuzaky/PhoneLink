@@ -695,3 +695,201 @@ def test_main_window_screen_tab_plan3_callbacks():
     assert not win.get_visible()
 
     win.destroy()
+
+
+@pytest.mark.skipif(not _gtk_available(), reason="GTK4 display unavailable")
+def test_files_view_states_callbacks_and_markup_safety():
+    from pathlib import Path
+
+    from phonelink.transfer.manager import TransferRecord
+    from phonelink.ui.files_view import FilesView
+
+    sent: list[list[Path]] = []
+    cancelled: list[str] = []
+    cleared: list[bool] = []
+    opened: list[bool] = []
+
+    view = FilesView(
+        on_send_files=sent.append,
+        on_cancel_transfer=cancelled.append,
+        on_clear_finished=lambda: cleared.append(True),
+        on_open_downloads=lambda: opened.append(True),
+    )
+
+    # Disconnected empty state disables Send Files and Clear Finished.
+    view.set_connection_status(False, None)
+    view.set_transfers([])
+    assert view._stack.get_visible_child_name() == "empty"
+    assert view._status_page.get_title() == "Phone Disconnected"
+    assert view._send_button.get_sensitive() is False
+    assert view._clear_finished_button.get_sensitive() is False
+
+    # Connected empty state enables Send Files.
+    view.set_connection_status(True, "Xiaomi 12")
+    assert view._stack.get_visible_child_name() == "empty"
+    assert view._status_page.get_title() == "No File Transfers"
+    assert view._send_button.get_sensitive() is True
+
+    # Open Downloads button always works.
+    view._open_downloads_button.emit("clicked")
+    assert opened == [True]
+
+    # Active progress row + completed row + failed row with markup-sensitive chars.
+    active = TransferRecord(
+        transfer_id="tx-act",
+        direction="desktop_to_phone",
+        purpose="file",
+        filename="R&D <Draft>.pdf",
+        mime_type="application/pdf",
+        size_bytes=2048,
+        bytes_transferred=1024,
+        state="transferring",
+    )
+    completed = TransferRecord(
+        transfer_id="tx-done",
+        direction="phone_to_desktop",
+        purpose="file",
+        filename="photo & notes <1>.jpg",
+        mime_type="image/jpeg",
+        size_bytes=4096,
+        bytes_transferred=4096,
+        state="completed",
+        saved_path="/home/user/Downloads/photo & notes <1>.jpg",
+    )
+    failed = TransferRecord(
+        transfer_id="tx-fail",
+        direction="phone_to_desktop",
+        purpose="file",
+        filename="bad<file>.bin",
+        mime_type="application/octet-stream",
+        size_bytes=512,
+        bytes_transferred=128,
+        state="failed",
+        error="disk <full> & error",
+    )
+    view.set_transfers([active, completed, failed])
+    assert view._stack.get_visible_child_name() == "list"
+    assert view._clear_finished_button.get_sensitive() is True
+
+    # Markup must be disabled on every Adw.ActionRow so & and < render safely.
+    for tid in ("tx-act", "tx-done", "tx-fail"):
+        assert view._rows[tid].get_use_markup() is False
+    assert view._rows["tx-act"].get_title() == "R&D <Draft>.pdf"
+    assert view._rows["tx-done"].get_title() == "photo & notes <1>.jpg"
+    assert view._rows["tx-fail"].get_title() == "bad<file>.bin"
+    assert "disk <full> & error" in view._rows["tx-fail"].get_subtitle()
+    assert "Completed" in view._rows["tx-done"].get_subtitle()
+
+    # Active progress bar reflects 50% and Cancel invokes callback with transfer_id.
+    cancel_btn_before = view._cancel_buttons["tx-act"]
+    row_before = view._rows["tx-act"]
+    assert view._progress_bars["tx-act"].get_fraction() == pytest.approx(0.5)
+
+    # Progress tick updates in-place, preserving Cancel button & row object identity.
+    active_tick = TransferRecord(
+        transfer_id="tx-act",
+        direction="desktop_to_phone",
+        purpose="file",
+        filename="R&D <Draft>.pdf",
+        mime_type="application/pdf",
+        size_bytes=2048,
+        bytes_transferred=1536,
+        state="transferring",
+    )
+    view.set_transfers([active_tick, completed, failed])
+    assert view._rows["tx-act"] is row_before
+    assert view._cancel_buttons["tx-act"] is cancel_btn_before
+    assert view._progress_bars["tx-act"].get_fraction() == pytest.approx(0.75)
+
+    view._cancel_buttons["tx-act"].emit("clicked")
+    assert cancelled == ["tx-act"]
+
+    # Completed received row Open button triggers on_open_downloads.
+    view._open_buttons["tx-done"].emit("clicked")
+    assert opened == [True, True]
+
+    # Completed outgoing row omits Open button.
+    sent_done = TransferRecord(
+        transfer_id="tx-sent",
+        direction="desktop_to_phone",
+        purpose="file",
+        filename="outgoing.txt",
+        mime_type="text/plain",
+        size_bytes=128,
+        bytes_transferred=128,
+        state="completed",
+    )
+    view.set_transfers([sent_done])
+    assert "tx-sent" not in view._open_buttons
+
+    # Clear Finished button triggers on_clear_finished.
+    view._clear_finished_button.emit("clicked")
+    assert cleared == [True]
+
+    # DropTarget accepts Gdk.FileList with COPY action.
+    assert view._drop_target is not None
+    assert view._drop_target.get_actions() == Gdk.DragAction.COPY
+
+
+@pytest.mark.skipif(not _gtk_available(), reason="GTK4 display unavailable")
+def test_main_window_files_tab_and_callbacks():
+    from pathlib import Path
+
+    from phonelink.transfer.manager import TransferRecord
+    from phonelink.ui.main_window import MainWindow
+
+    app = Adw.Application(application_id="dev.phonelink.TestUiFiles")
+    sent: list[list[Path]] = []
+    cancelled: list[str] = []
+    cleared: list[bool] = []
+    opened: list[bool] = []
+
+    win = MainWindow(
+        application=app,
+        on_quick_toggle=lambda _t, _v: None,
+        on_media_action=lambda _a, _p: None,
+        on_dismiss_notification=lambda _k: None,
+        on_reply_notification=lambda _k, _t: None,
+        on_clear_all_notifications=lambda: None,
+        on_open_filter=lambda: None,
+        on_open_pairing=lambda: None,
+        on_send_files=sent.append,
+        on_cancel_transfer=cancelled.append,
+        on_clear_finished_transfers=lambda: cleared.append(True),
+        on_open_downloads=lambda: opened.append(True),
+    )
+
+    pages = win._view_stack.get_pages()
+    page_names = [pages.get_item(i).get_name() for i in range(pages.get_n_items())]
+    assert page_names == ["screen", "files", "device"]
+
+    files_page = win._view_stack.get_page(win._files_view)
+    assert files_page.get_name() == "files"
+    assert files_page.get_title() == "Files"
+    assert files_page.get_icon_name() == "folder-documents-symbolic"
+
+    win.set_connection_status(True, "Xiaomi 12")
+    assert win._files_view._send_button.get_sensitive() is True
+
+    rec = TransferRecord(
+        transfer_id="tx-mw",
+        direction="desktop_to_phone",
+        purpose="file",
+        filename="notes.txt",
+        mime_type="text/plain",
+        size_bytes=100,
+        bytes_transferred=25,
+        state="transferring",
+    )
+    win.set_transfers([rec])
+    assert win._files_view._stack.get_visible_child_name() == "list"
+    win._files_view._cancel_buttons["tx-mw"].emit("clicked")
+    assert cancelled == ["tx-mw"]
+
+    win._files_view._open_downloads_button.emit("clicked")
+    assert opened == [True]
+
+    win.set_connection_status(False, "Xiaomi 12", has_paired_devices=True)
+    assert win._files_view._send_button.get_sensitive() is False
+
+    win.destroy()

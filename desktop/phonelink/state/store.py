@@ -29,6 +29,7 @@ from phonelink.state.models import (
     parse_screen_config,
     parse_screen_stop,
 )
+from phonelink.transfer.manager import TERMINAL_STATES, TransferRecord
 
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 MAX_ICON_CACHE_ENTRIES = 256
@@ -81,6 +82,7 @@ class StoreEvents:
     media_changed: bool = False
     apps_changed: bool = False
     screen_changed: bool = False
+    transfers_changed: bool = False
 
 
 class PhoneStateStore:
@@ -95,6 +97,7 @@ class PhoneStateStore:
         self._sorted_notifications: list[NotificationItem] = []
         self._filter_state: NotificationFilterState = NotificationFilterState()
         self._screen_config: ScreenConfig = ScreenConfig.idle()
+        self._transfers: OrderedDict[str, TransferRecord] = OrderedDict()
         self._icon_cache: OrderedDict[str, bytes] = OrderedDict()
         self._subscribers: list[Callable[[StoreEvents], None]] = []
 
@@ -127,6 +130,38 @@ class PhoneStateStore:
     def screen_config(self) -> ScreenConfig:
         """Current screen mirroring state and stream geometry."""
         return self._screen_config
+
+    @property
+    def transfers(self) -> list[TransferRecord]:
+        """Tracked file transfers ordered most recent first (snapshot copies)."""
+        return [replace(record) for record in self._transfers.values()]
+
+    def upsert_transfer(self, record: TransferRecord) -> StoreEvents:
+        """Insert or update a transfer record, keeping newly added transfers first."""
+        snapshot = replace(record)
+        tid = snapshot.transfer_id
+        existing = self._transfers.get(tid)
+        if existing is not None and existing == snapshot:
+            return StoreEvents()
+        self._transfers[tid] = snapshot
+        if existing is None:
+            self._transfers.move_to_end(tid, last=False)
+        events = StoreEvents(transfers_changed=True)
+        self._notify(events)
+        return events
+
+    def clear_finished_transfers(self) -> StoreEvents:
+        """Remove completed, failed, and cancelled transfers while keeping active ones."""
+        to_remove = [
+            tid for tid, rec in self._transfers.items() if rec.state in TERMINAL_STATES
+        ]
+        if not to_remove:
+            return StoreEvents()
+        for tid in to_remove:
+            del self._transfers[tid]
+        events = StoreEvents(transfers_changed=True)
+        self._notify(events)
+        return events
 
     def get_icon_png(self, package_name: str) -> bytes | None:
         """Return cached PNG bytes for `package_name` (refreshing LRU recency), or None."""
