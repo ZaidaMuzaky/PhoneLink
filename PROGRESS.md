@@ -1,7 +1,7 @@
 # PhoneLink Progress Tracker
 
-**Active Phase:** Phase 2 — Plan 1 Complete (Ready for Phase 2 — Plan 2: Shared Clipboard)  
-**Branch:** `main` (merged from `feat/phase2-plan1`)
+**Active Phase:** Phase 2 — Plan 2 (Tasks 1–5 Complete on `feat/phase2-plan2`; Ready for Task 6 Host & Live-Hardware Verification)  
+**Branch:** `feat/phase2-plan2` (branched from `main` @ `1db6ab7`)
 
 ## Plan 1 Tasks Checklist (Tasks 0–7 — Complete)
 
@@ -126,6 +126,48 @@
     - **Phone → Desktop (`Send Files` picker + Android 15 Share Sheet `ACTION_SEND` & `ACTION_SEND_MULTIPLE`):** Sent single `旅行写真 2026.jpg` (×2 via `ACTION_SEND`, deduplicating to `旅行写真 2026 (1).jpg`), 10-file batch via `OpenMultipleDocuments` (`empty.txt`, `R&D _test_.txt`, `旅行写真 2026.jpg`, `旅行写真 2026 (1).jpg`, `batch_01.bin`..`batch_06.bin` — 10/10 completed with zero `busy` rejections and `max_concurrent_transfer_socks <= 4`), and 2-file `ACTION_SEND_MULTIPLE` from Android system Share Sheet (`com.android.intentresolver` → `ShareActivity`). All SHA-256 digests matched 100% bit-for-bit in `~/Downloads/PhoneLink`, raising native GNOME `GNotification`s and rendering `Open` / `Clear Finished` / `Open Downloads` cleanly.
     - **Mid-flight cancellation (`>= 20 MB`, both directions):** Cancelled 48 MiB Desktop → Phone transfer at 4.0% and 24 MiB Phone → Desktop transfer at 5.2% via the real `FilesView` `Cancel` button (`unique_cancel_btn_ids=1` across in-place progress updates). Both settled cleanly as `state="cancelled", error="user_cancelled"`, left **zero orphan `.part` files** in `~/Downloads/PhoneLink`, **zero `is_pending=1` rows** in Android `MediaStore.Downloads`, and kept the `control` channel connected (`quick_toggle_state` verified immediately after cancel). Zero desktop warnings/errors and zero crashes in `adb logcat -b crash -d`.
 
+## Phase 2, Plan 2 Tasks Checklist (Tasks 1–6)
+
+- [x] **Task 1: Wire Protocol v1 §3e (`clipboard_sync`), Shared Vectors & `ClipboardLoopGuard`** (`b6faaa5`)
+  - Updated `docs/protocol.md` (§3e: `clipboard_sync`, §7 summary, §8 vector counts) and appended 2 canonical vectors to `shared/test-vectors/control_frames.json` (`32` → `34`: UTF-8 `"Hello 你好 📋"` text + `image/png` reference `tx-clip-001`).
+  - Added `"clipboard"` capability in `desktop/phonelink/net/server.py` (`DEFAULT_CAPABILITIES`) and `android/.../protocol/Messages.kt` (`makeHello`), updating capability assertions in `test_app_plan2.py` and `Plan2MessagesTest.kt`.
+  - Created `desktop/phonelink/clipboard/loop_guard.py`, `Phase2Plan2Messages.kt`, `ClipboardLoopGuard.kt`, `test_clipboard_loop_guard.py`, and `Phase2Plan2MessagesTest.kt`; updated `models.py`, `test_vectors.py`, and `FrameCodecTest.kt`.
+- [x] **Task 2: Desktop `DesktopClipboardManager` & `PhoneStateStore` Clipboard State** (`de242ed`, fix `e257f88`)
+  - Added `ClipboardState`, `StoreEvents.clipboard_changed`, `auto_clipboard_sync`, `set_clipboard_state()`, and `set_auto_clipboard_sync()` in `desktop/phonelink/state/store.py` (preserved across `on_disconnected()`).
+  - Created pure-Python lazy-`gi` `desktop/phonelink/clipboard/manager.py` (`GdkClipboardAdapter` preferring raw MIME `read_async` bounded to `20 MiB` before `read_texture_async` + `last_canonical_image_hash` echo suppression, `MAX_PENDING_IMAGES = 16` arrival-order correlation, temp-file cleanup, `set_local_image()`, `cancel_transfer(..., "io_error")` when `send_control` fails after `queue_outgoing_bytes()`).
+  - Added `test_clipboard_manager.py` (including `gi`-isolation subprocess check) and clipboard state tests in `test_state_store.py`.
+- [x] **Task 3: Desktop UI (`MainWindow` & `PhoneLinkApp` Plan 2 Wiring)** (`e5796e9`)
+  - Updated `desktop/phonelink/ui/main_window.py` (header **Send Clipboard** button `edit-copy-symbolic` with tooltip `"Send Clipboard to Phone (Ctrl+Shift+V)"`, `notify::is-active` focus hook, Device tab **Clipboard** `Adw.PreferencesGroup` with `_updating`-guarded `"Auto-Sync When Focused"` switch, `use_markup=False` preview, and **Copy Latest from Phone** button).
+  - Updated `desktop/phonelink/app.py` (`app.send-clipboard` `<Primary><Shift>v`, `PHASE2_PLAN2_MESSAGE_TYPES` routing, non-`"file"` guard in `_handle_transfer_update_on_main`, focus ordering applying pending remote clip before local auto-sync, disconnect/shutdown cleanup).
+  - Updated `FakeMainWindow` / `_FakeMainWindow` doubles in `test_app_plan2.py`, `test_app_plan3.py`, and `test_app_phase2_plan1.py`; added GTK4 widget test in `test_ui_widgets.py` and `test_app_phase2_plan2.py` (stubbing `app_mod.Adw` `do_startup`/`do_shutdown` and `app.hold` to avoid host GTK4 segfaults).
+- [x] **Task 4: Android `FileProvider` & `ClipboardBridge`** (`97814df`)
+  - Created `android/app/src/main/res/xml/file_provider_paths.xml` (`cache-path name="clipboard" path="clipboard/"`) and declared `androidx.core.content.FileProvider` (`${applicationId}.fileprovider`) in `AndroidManifest.xml`.
+  - Created `ClipboardBridge.kt` (`pruneCacheDir` keeping `<= 5` newest, `EXTRA_IS_SENSITIVE` pre-read silent skip, multi-byte UTF-8 `262_144`-byte check, bounded `readStreamBounded`, TOCTOU-hardened atomic `stageRemoteImage`, record-before-set `applyRemoteText` / `applyRemoteImage`) and `ClipboardBridgeTest.kt`.
+- [x] **Task 5: Android Triggers (`ClipboardSyncActivity`, Quick Settings Tile, Notification Action, Share Sheet Text) & Wiring** (`f49a4ec`, fix `ed600a2`)
+  - Created `ClipboardSyncActivity.kt` (`exported="false"`, `excludeFromRecents="true"`, `launchMode="singleTop"`, translucent, `AtomicBoolean` single-read on `onWindowFocusChanged(true)`, `2_500L` ms timeout, `shouldSuppressFocusAutoSync` refocus race guard), `PhoneLinkClipboardTileService.kt` (API 34+ `startActivityAndCollapse(PendingIntent)` with `FLAG_IMMUTABLE`, API 31–33 fallback, live active/inactive state), and pure JVM-testable `ClipboardSyncCoordinator.kt`.
+  - Updated `AndroidManifest.xml`, `strings.xml` (`tile_send_clipboard_label`), `ShareIntentParser.kt` / `ShareActivity.kt` (`ACTION_SEND` `text/plain` clipboard forwarding with stream precedence and 256 KiB UTF-8 cap), `MainActivity.kt` (`onWindowFocusChanged(true)` auto-sync + **Send Clipboard** button on `DashboardScreen`), and `ConnectionForegroundService.kt` (direct `PendingIntent.getActivity(...)` on ongoing notification `id=1001` `"Send Clipboard"` action, non-`null` temp-file `TransferTarget` handler for `"clipboard_image"`, `rec.purpose == "file"` filter on `onRecordUpdate`, `outgoingClipboardFiles` `ConcurrentHashMap` lifecycle tracking, and `ACTION_SEND_CLIPBOARD_TEXT` / `ACTION_SEND_CLIPBOARD_IMAGE`).
+  - Created `ClipboardSyncFlowTest.kt` (12 tests covering coordinator correlation, mismatch/cleanup, loop guard, `sendControl` failure cancel, `ShareIntentParser.classifyShare`, and `shouldSuppressFocusAutoSync`).
+- [x] **Final Cross-Platform Review Fix Wave** (`d687b37`)
+  - Fixed real Fedora 45 GTK4 `get_accels_for_action("app.send-clipboard")` canonicalization check in `test_app_phase2_plan2.py` (uses `Gtk.accelerator_parse` when not stubbed).
+  - Guarded `_apply_text()` clearing of `_last_remote_canonical_hash` behind `if applied:`, and deferred `loop_guard.record_sent(digest)` + canonical hash clear until after `send_control` succeeds in `desktop/phonelink/clipboard/manager.py`.
+  - Hardened Android `pruneCacheDir` to ignore `.tmp` files and honor `keepFile = destFile`, caught `SecurityException` in `ClipboardBridge.applyRemoteText`, and cleaned orphaned `clipboardIncomingDir` files in `ConnectionForegroundService.onCreate()`.
+  - **Verification inside Flatpak sandbox (`d687b37`):**
+    - Desktop (Flatpak lacks host `pytest`, `gi`, `cryptography`): `python3 -m py_compile` across all `.py` files → **PY_COMPILE_ALL_OK**; pure-stdlib Python runner → **102 passed, 0 failed** (`test_vectors`: 4, `test_plan3_protocol`: 3, `test_phase2_plan1_protocol`: 4, `test_clipboard_loop_guard`: 4, `test_clipboard_manager`: 17, `test_transfer_manager`: 14, `test_video_pipeline`: 6, `test_screen_input`: 8, `test_state_store`: 19, `test_app_plan3`: 7, `test_app_phase2_plan1`: 9, `test_app_phase2_plan2`: 7 isolated); `desktop-file-validate desktop/data/dev.phonelink.Desktop.desktop` → exit `0`.
+    - Android (sandbox JDK 21, `--offline`): `testDebugUnitTest assembleDebug --offline` → **BUILD SUCCESSFUL, 20 suites, 117 passed, 0 failures, 0 errors, 0 skipped**; `android/app/build/outputs/apk/debug/app-debug.apk` (**27M**).
+- [ ] **Task 6: Host Fedora 45 `pytest`, Host-Signed APK & Real-Hardware Verification (Handoff Ready)**
+  - Run on Fedora Workstation 45 host (outside Flatpak sandbox):
+    1. `cd desktop && python3 -m pytest -v` (confirm `test_app_plan2.py`, `test_ui_widgets.py` clipboard tests, and `test_app_phase2_plan2.py` real `Gtk.accelerator_parse` branch all pass with 0 skipped).
+    2. `desktop-file-validate desktop/data/dev.phonelink.Desktop.desktop` (confirm exit `0`).
+    3. `cd android && JAVA_HOME="$HOME/.local/opt/jdk-21" ./gradlew -Dorg.gradle.java.home="$HOME/.local/opt/jdk-21" testDebugUnitTest assembleDebug` (host debug keystore signature; bypasses system JDK 25).
+    4. `adb install -r android/app/build/outputs/apk/debug/app-debug.apk`
+  - Live-verify on Fedora Workstation 45 + Xiaomi 12 HyperOS 3:
+    1. Bidirectional ASCII + UTF-8 emoji text sync (`"Hello 你好 📋"`) with zero echo loop.
+    2. Bidirectional PNG screenshot / JPEG image clipboard sync via `"transfer"` channel (`purpose="clipboard_image"`), confirming `FilesView` / `TransferBridge` stay uncluttered and GTK re-encoded PNGs do not echo back on focus.
+    3. Android triggers: Quick Settings tile (`PhoneLinkClipboardTileService`), ongoing notification (`id=1001`) `"Send Clipboard"` action (launches `ClipboardSyncActivity` directly via `PendingIntent.getActivity(...)`), Share Sheet `text/plain`, and `DashboardScreen` **Send Clipboard** button (confirm no double-send on refocus).
+    4. Desktop triggers: header **Send Clipboard** button (`Ctrl+Shift+V`), window focus auto-sync, and **Copy Latest from Phone** while unfocused/hidden.
+    5. Confirm `EXTRA_IS_SENSITIVE` clip is silently skipped (no toast, nothing sent).
+    6. Confirm `cacheDir/clipboard/` holds `<= 5` files, `clipboard_incoming/` and `clipboard_outgoing/` have no orphan files after transfers, `ClipboardManager.setPrimaryClip` succeeds from `Dispatchers.IO` on HyperOS 3, and `adb logcat -b crash -d` has zero crashes.
+
 ## Real-Hardware Verification Status
 - **Fedora Workstation 45:** Phase 1 (Plans 1–3) and Phase 2 Plan 1 **fully verified live** (`148 passed, 0 skipped` host Wayland pytest, `desktop-file-validate` exit `0`, live screen mirroring + bidirectional file transfer + drag-and-drop + mid-flight cancel verified).
 - **Xiaomi 12 (HyperOS 3):** Phase 1 (Plans 1–3) and Phase 2 Plan 1 **fully verified live** (`90 passed, 0 skipped` Android unit tests, host-signed `app-debug.apk` sideloaded, live `MediaStore.Downloads`, `OpenMultipleDocuments`, `ACTION_SEND`/`ACTION_SEND_MULTIPLE` Share Sheet, concurrency queueing, and zero crashes).
@@ -154,6 +196,12 @@
 - **Android Outgoing Concurrency Gating & Desktop Cancel Ordering (`65df33a`):** Android `TransferManager.enqueueOutgoing` must gate `transfer_offer` → `transfer_accept` → stream → peer `transfer_complete` behind `outgoingSemaphore(maxConcurrent)` so batches of `>= 6` files do not trigger Desktop `busy` rejections. Desktop `TransferManager._abort_entry` sends `transfer_cancel` before closing the transfer writer and protects local user-initiated `cancelled` state from being overwritten by a racing peer EOF `failed` report.
 - **Unregistered `Adw.Application.do_startup()` in Host Pytest (`65df33a`):** Calling `Adw.Application.do_startup(self)` directly on an unregistered `Adw.Application` segfaults in `libgtk-4.so.1` on real GTK4 hosts (masked in headless stub runs); unit tests inspecting `PhoneLinkApp.do_startup()` wiring should stub `app_mod.Adw` (`do_startup`/`do_shutdown`) and `app.hold`.
 - **Known Follow-Up (Minor, Non-Blocking):** `desktop_to_phone` currently emits desktop `completed` immediately after flushing `FLAG_EOF` rather than waiting for Android's `transfer_complete` ACK; revisit if live hardware testing shows premature "Sent" toasts on commit failure.
+- **Phase 2 Plan 2 Clipboard Gotchas:**
+  - **GTK4 Image Re-Encoding Echo Suppression:** `GdkClipboardAdapter.read_clip()` prefers raw image MIME bytes via `clipboard.read_async(...)` bounded to `20 MiB` before falling back to `read_texture_async()` + `save_to_png_bytes()`; `DesktopClipboardManager` also tracks `last_canonical_image_hash` (cleared only when `applied=True` or after `send_control` succeeds) so GTK-re-encoded PNGs never echo back on `force=False`.
+  - **Android `PendingIntent.getActivity` & `TileService` API 34+:** Ongoing notification (`id=1001`) `"Send Clipboard"` launches `ClipboardSyncActivity` directly via `PendingIntent.getActivity(...)` with `FLAG_IMMUTABLE | FLAG_UPDATE_CURRENT` (no `BroadcastReceiver`). `PhoneLinkClipboardTileService` uses `startActivityAndCollapse(PendingIntent)` on API 34+ with API 31–33 fallback.
+  - **Android Binder Size Limit & Temp File Lifecycles:** Never pass raw image `ByteArray` in `Intent` extras; pass URIs via `ClipData` + `FLAG_GRANT_READ_URI_PERMISSION`. Outgoing temp files under `cacheDir/clipboard_outgoing/` are tracked in `outgoingClipboardFiles` (`ConcurrentHashMap`) and deleted on terminal `onRecordUpdate` / disconnect (never blindly pruned while active).
+  - **Android `TransferManager` `"clipboard_image"` Handler:** Returning `null` falls back to `AndroidMediaStoreStorage`; the `"clipboard_image"` handler must always return a temp-file `TransferTarget` (or throw `IOException`), and `onRecordUpdate` filters strictly to `rec.purpose == "file"`.
+  - **`MainActivity` Refocus Double-Send Prevention:** `ClipboardSyncActivity.shouldSuppressFocusAutoSync(...)` prevents `MainActivity.onWindowFocusChanged(true)` from sending a duplicate clip immediately after `ClipboardSyncActivity` finishes.
 
 ## Next Task
-- **Phase 2, Plan 2: Shared Clipboard** (following `docs/superpowers/plans/2026-12-22-phase2-plan2-shared-clipboard.md`, including direct `PendingIntent.getActivity(...)` for the notification action).
+- **Phase 2, Plan 2 — Task 6:** Run host Fedora 45 `pytest`, host-signed APK build, and live hardware verification on Fedora Workstation 45 + Xiaomi 12 HyperOS 3 (then merge `feat/phase2-plan2` into `main` and begin Phase 2, Plan 3: Photos Gallery).
