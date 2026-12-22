@@ -1,6 +1,7 @@
 package dev.phonelink.companion
 
 import dev.phonelink.companion.clipboard.ClipboardLoopGuard
+import dev.phonelink.companion.clipboard.ClipboardSyncActivity
 import dev.phonelink.companion.clipboard.ClipboardSyncCoordinator
 import dev.phonelink.companion.clipboard.sha256Hex
 import dev.phonelink.companion.protocol.ClipboardSyncPayload
@@ -501,5 +502,23 @@ class ClipboardSyncFlowTest {
                 clipDataUris = null,
             ),
         )
+    }
+
+    @Test
+    fun shouldSuppressFocusAutoSyncRespectsInitialZeroAndWindow() {
+        // Initial 0L never suppresses
+        assertFalse(ClipboardSyncActivity.shouldSuppressFocusAutoSync(nowMs = 1_000L, lastMs = 0L))
+        assertFalse(ClipboardSyncActivity.shouldSuppressFocusAutoSync(nowMs = 0L, lastMs = 0L))
+
+        // Within window suppresses
+        assertTrue(ClipboardSyncActivity.shouldSuppressFocusAutoSync(nowMs = 10_000L, lastMs = 10_000L))
+        assertTrue(ClipboardSyncActivity.shouldSuppressFocusAutoSync(nowMs = 12_499L, lastMs = 10_000L))
+
+        // At or after window allows sync
+        assertFalse(ClipboardSyncActivity.shouldSuppressFocusAutoSync(nowMs = 12_500L, lastMs = 10_000L))
+        assertFalse(ClipboardSyncActivity.shouldSuppressFocusAutoSync(nowMs = 20_000L, lastMs = 10_000L))
+
+        // Negative clock delta does not suppress
+        assertFalse(ClipboardSyncActivity.shouldSuppressFocusAutoSync(nowMs = 9_999L, lastMs = 10_000L))
     }
 }

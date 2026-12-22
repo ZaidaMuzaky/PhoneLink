@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.ClipboardManager
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -99,6 +100,7 @@ class MainActivity : ComponentActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (!hasFocus) return
+        if (ClipboardSyncActivity.shouldSuppressFocusAutoSync(SystemClock.elapsedRealtime())) return
         if (ConnectionForegroundService.connectionState.value !is ConnectionState.Connected) return
         val cm = getSystemService(ClipboardManager::class.java) ?: return
         val clip = try {

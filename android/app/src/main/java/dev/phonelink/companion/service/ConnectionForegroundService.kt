@@ -82,6 +82,7 @@ import java.io.OutputStream
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -121,6 +122,7 @@ class ConnectionForegroundService : Service() {
     private lateinit var clipboardCoordinator: ClipboardSyncCoordinator
     private lateinit var clipboardIncomingDir: File
     private lateinit var clipboardOutgoingDir: File
+    private val outgoingClipboardFiles = ConcurrentHashMap<String, File>()
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val snapshotPushMutex = Mutex()
@@ -159,22 +161,37 @@ class ConnectionForegroundService : Service() {
                 if (rec.purpose == "file") {
                     TransferBridge.update(rec)
                     updateTransferNotification()
+                } else if (rec.purpose == "clipboard_image" && !rec.isActive) {
+                    outgoingClipboardFiles.remove(rec.transferId)?.let { file ->
+                        runCatching { file.delete() }
+                    }
                 }
             },
             scope = serviceScope,
         )
         clipboardIncomingDir = File(cacheDir, "clipboard_incoming")
         clipboardOutgoingDir = File(cacheDir, "clipboard_outgoing")
+        cleanupOrphanedFiles(clipboardOutgoingDir)
         clipboardLoopGuard = ClipboardLoopGuard()
         clipboardCoordinator = ClipboardSyncCoordinator(
             loopGuard = clipboardLoopGuard,
             sendControl = { envelope -> controlClient.send(envelope) },
             enqueueOutgoingImage = { source, transferId ->
-                transferManager.enqueueOutgoing(
-                    source = source,
-                    purpose = "clipboard_image",
-                    transferId = transferId,
-                )
+                if (source is FileBackedTransferSource) {
+                    outgoingClipboardFiles[transferId] = source.file
+                }
+                try {
+                    transferManager.enqueueOutgoing(
+                        source = source,
+                        purpose = "clipboard_image",
+                        transferId = transferId,
+                    )
+                } catch (e: Exception) {
+                    outgoingClipboardFiles.remove(transferId)?.let { file ->
+                        runCatching { file.delete() }
+                    }
+                    throw e
+                }
             },
             cancelTransfer = { transferId, reason ->
                 transferManager.cancelTransfer(transferId, reason)
@@ -1084,6 +1101,7 @@ class ConnectionForegroundService : Service() {
         if (::clipboardCoordinator.isInitialized) {
             clipboardCoordinator.clearPending()
         }
+        clearOutgoingClipboardFiles()
         cancelTransferNotification()
         if (ScreenSessionBridge.isStreaming.value) {
             ScreenSessionBridge.requestStop("disconnected")
@@ -1227,16 +1245,40 @@ class ConnectionForegroundService : Service() {
         }
     }
 
+    private class FileBackedTransferSource(
+        val file: File,
+        override val filename: String,
+        override val mimeType: String,
+        override val sizeBytes: Long,
+        override val photoId: String = "",
+    ) : TransferSource {
+        override fun openInputStream(): InputStream = FileInputStream(file)
+    }
+
+    private fun cleanupOrphanedFiles(dir: File) {
+        if (!dir.exists() || !dir.isDirectory) return
+        dir.listFiles()?.forEach { entry ->
+            if (entry.isFile) {
+                runCatching { entry.delete() }
+            }
+        }
+    }
+
+    private fun clearOutgoingClipboardFiles() {
+        val ids = outgoingClipboardFiles.keys.toList()
+        for (id in ids) {
+            outgoingClipboardFiles.remove(id)?.let { file ->
+                runCatching { file.delete() }
+            }
+        }
+    }
+
     private fun sendClipboardImageFromUri(uri: Uri, force: Boolean) {
         serviceScope.launch {
             if (!clipboardOutgoingDir.exists() && !clipboardOutgoingDir.mkdirs()) {
                 if (force) showToast("Unable to prepare clipboard image")
                 return@launch
             }
-            ClipboardBridge.pruneCacheDir(
-                clipboardOutgoingDir,
-                (ClipboardBridge.MAX_CACHED_CLIPBOARD_IMAGES - 1).coerceAtLeast(0),
-            )
             val tempFile = File(
                 clipboardOutgoingDir,
                 "clip-out-${System.currentTimeMillis()}-${UUID.randomUUID().toString().take(8)}.tmp",
@@ -1299,14 +1341,25 @@ class ConnectionForegroundService : Service() {
 
             val sha256Hex = digest.digest().toHexLower()
             val filename = "clipboard.${ClipboardBridge.imageExtensionForMime(mime)}"
-            val source = object : TransferSource {
-                override val filename: String = filename
-                override val mimeType: String = mime
-                override val sizeBytes: Long = totalBytes
-                override val photoId: String = ""
-                override fun openInputStream(): InputStream = FileInputStream(tempFile)
+            val source = FileBackedTransferSource(
+                file = tempFile,
+                filename = filename,
+                mimeType = mime,
+                sizeBytes = totalBytes,
+            )
+            val transferId = try {
+                clipboardCoordinator.sendImage(source, sha256Hex, force = force)
+            } catch (e: CancellationException) {
+                if (!outgoingClipboardFiles.containsValue(tempFile)) {
+                    runCatching { tempFile.delete() }
+                }
+                throw e
+            } catch (_: Exception) {
+                if (!outgoingClipboardFiles.containsValue(tempFile)) {
+                    runCatching { tempFile.delete() }
+                }
+                null
             }
-            val transferId = clipboardCoordinator.sendImage(source, sha256Hex, force = force)
             if (transferId == null) {
                 runCatching { tempFile.delete() }
                 if (force) showToast("Unable to send clipboard image")

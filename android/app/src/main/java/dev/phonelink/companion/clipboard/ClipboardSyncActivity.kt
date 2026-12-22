@@ -7,6 +7,7 @@ import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.widget.Toast
 import dev.phonelink.companion.net.ConnectionState
 import dev.phonelink.companion.protocol.Phase2Plan2Limits
@@ -21,6 +22,7 @@ class ClipboardSyncActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        lastSyncElapsedMs = SystemClock.elapsedRealtime()
         mainHandler.postDelayed(timeoutRunnable, FOCUS_TIMEOUT_MS)
     }
 
@@ -72,6 +74,7 @@ class ClipboardSyncActivity : Activity() {
                 showToast("Clipboard item exceeds size limit")
                 return
             }
+            lastSyncElapsedMs = SystemClock.elapsedRealtime()
             val started = runCatching {
                 ConnectionForegroundService.sendClipboardText(applicationContext, text, force = true)
             }
@@ -91,6 +94,7 @@ class ClipboardSyncActivity : Activity() {
                 }.getOrDefault(false)
             )
         if (uri != null && isImageMime) {
+            lastSyncElapsedMs = SystemClock.elapsedRealtime()
             val started = runCatching {
                 ConnectionForegroundService.sendClipboardImage(applicationContext, uri, force = true)
             }
@@ -111,6 +115,20 @@ class ClipboardSyncActivity : Activity() {
 
     companion object {
         private const val FOCUS_TIMEOUT_MS = 2_500L
+        const val FOCUS_AUTO_SYNC_SUPPRESS_WINDOW_MS = 2_500L
+
+        @Volatile
+        var lastSyncElapsedMs: Long = 0L
+
+        fun shouldSuppressFocusAutoSync(
+            nowMs: Long,
+            lastMs: Long = lastSyncElapsedMs,
+            windowMs: Long = FOCUS_AUTO_SYNC_SUPPRESS_WINDOW_MS,
+        ): Boolean {
+            if (lastMs <= 0L) return false
+            val delta = nowMs - lastMs
+            return delta in 0L until windowMs
+        }
 
         fun createIntent(context: Context): Intent =
             Intent(context, ClipboardSyncActivity::class.java).apply {
