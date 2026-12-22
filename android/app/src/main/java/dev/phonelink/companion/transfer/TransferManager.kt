@@ -16,15 +16,18 @@ import dev.phonelink.companion.protocol.TransferFrame
 import dev.phonelink.companion.protocol.TransferFrameCodec
 import dev.phonelink.companion.protocol.TransferOfferPayload
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonPrimitive
 import java.io.IOException
 import java.io.InputStream
@@ -236,6 +239,9 @@ class TransferManager(
     private class PendingOutgoing(
         val offer: TransferOfferPayload,
         val source: TransferSource,
+        val acceptDeferred: CompletableDeferred<TransferAcceptPayload> = CompletableDeferred(),
+        @Volatile
+        var offerJob: Job? = null,
     )
 
     private class ActiveTransfer(
@@ -255,7 +261,9 @@ class TransferManager(
     private val pendingOutgoing = ConcurrentHashMap<String, PendingOutgoing>()
     private val activeTransfers = ConcurrentHashMap<String, ActiveTransfer>()
     private val transferMeta = ConcurrentHashMap<String, TransferOfferPayload>()
+    private val outgoingCompletions = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
     private val concurrencySemaphore = Semaphore(maxConcurrent)
+    private val outgoingSemaphore = Semaphore(maxConcurrent)
 
     fun registerPurposeHandler(
         purpose: String,
@@ -312,9 +320,18 @@ class TransferManager(
         }
         emitRecord(offer, bytesTransferred = 0L, state = TransferRecord.STATE_PENDING)
 
-        scope.launch {
+        pending.offerJob = scope.launch {
+            runQueuedOutgoing(pending)
+        }
+        return id
+    }
+
+    private suspend fun runQueuedOutgoing(pending: PendingOutgoing) {
+        val offer = pending.offer
+        val id = offer.transferId
+        outgoingSemaphore.withPermit {
             if (!pendingOutgoing.containsKey(id)) {
-                return@launch
+                return@withPermit
             }
             try {
                 sendControl(offer.toEnvelope())
@@ -331,9 +348,67 @@ class TransferManager(
                         error = e.message ?: "send_failed",
                     )
                 }
+                return@withPermit
+            }
+
+            val accept = try {
+                withTimeoutOrNull(ACCEPT_TIMEOUT_MS) {
+                    pending.acceptDeferred.await()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            }
+
+            if (!pendingOutgoing.remove(id, pending)) {
+                return@withPermit
+            }
+
+            if (accept == null) {
+                transferMeta.remove(id, offer)
+                emitRecord(
+                    offer = offer,
+                    bytesTransferred = 0L,
+                    state = TransferRecord.STATE_FAILED,
+                    error = "timeout",
+                )
+                withContext(NonCancellable) {
+                    runCatching {
+                        sendControl(TransferCancelPayload(id, "timeout").toEnvelope())
+                    }
+                }
+                return@withPermit
+            }
+
+            if (!accept.accepted) {
+                transferMeta.remove(id, offer)
+                emitRecord(
+                    offer = offer,
+                    bytesTransferred = 0L,
+                    state = TransferRecord.STATE_FAILED,
+                    error = accept.reason,
+                )
+                return@withPermit
+            }
+
+            val completionDeferred = CompletableDeferred<Unit>()
+            outgoingCompletions[id] = completionDeferred
+            val active = ActiveTransfer(offer)
+            active.job = currentCoroutineContext()[Job]
+            activeTransfers[id] = active
+
+            val eofSent = runOutgoingTransfer(offer, pending.source, active)
+            if (eofSent) {
+                try {
+                    withTimeoutOrNull(COMPLETE_WAIT_TIMEOUT_MS) {
+                        completionDeferred.await()
+                    }
+                } finally {
+                    outgoingCompletions.remove(id, completionDeferred)
+                }
+            } else {
+                outgoingCompletions.remove(id, completionDeferred)
             }
         }
-        return id
     }
 
     fun cancelTransfer(transferId: String, reason: String = "user_cancelled") {
@@ -353,6 +428,7 @@ class TransferManager(
         // and are still awaiting peer transfer_complete).
         for (id in transferMeta.keys.toList()) {
             if (!pendingOutgoing.containsKey(id) && !activeTransfers.containsKey(id)) {
+                outgoingCompletions.remove(id)?.complete(Unit)
                 val meta = transferMeta.remove(id) ?: continue
                 emitRecord(
                     offer = meta,
@@ -368,8 +444,11 @@ class TransferManager(
         val safeReason = if (reason in Phase2Plan1Limits.CANCEL_REASONS) reason else "user_cancelled"
         val pending = pendingOutgoing.remove(transferId)
         val active = activeTransfers[transferId]
+        outgoingCompletions.remove(transferId)?.complete(Unit)
 
         if (pending != null) {
+            pending.acceptDeferred.cancel()
+            pending.offerJob?.cancel()
             transferMeta.remove(transferId)
             emitRecord(
                 offer = pending.offer,
@@ -683,126 +762,110 @@ class TransferManager(
             return
         }
 
-        val pending = pendingOutgoing.remove(accept.transferId) ?: return
-        if (!accept.accepted) {
-            transferMeta.remove(accept.transferId)
-            emitRecord(
-                offer = pending.offer,
-                bytesTransferred = 0L,
-                state = TransferRecord.STATE_FAILED,
-                error = accept.reason,
-            )
-            return
-        }
-
-        val active = ActiveTransfer(pending.offer)
-        activeTransfers[accept.transferId] = active
-        active.job = scope.launch {
-            runOutgoingTransfer(pending.offer, pending.source, active)
-        }
+        val pending = pendingOutgoing[accept.transferId] ?: return
+        pending.acceptDeferred.complete(accept)
     }
 
     private suspend fun runOutgoingTransfer(
         offer: TransferOfferPayload,
         source: TransferSource,
         active: ActiveTransfer,
-    ) {
+    ): Boolean {
         var offset = 0L
         var lastReportedBytes = -1L
         var session: TransferSession? = null
         var eofSent = false
 
         try {
-            concurrencySemaphore.withPermit {
-                if (active.cancelled.get()) {
-                    emitRecord(
-                        offer = offer,
-                        bytesTransferred = 0L,
-                        state = TransferRecord.STATE_CANCELLED,
-                        error = active.cancelReason.get(),
-                    )
-                    return@withPermit
-                }
-
-                val connected = connector.connect(offer.transferId).getOrElse { err ->
-                    throw IOException("Transfer connect failed: ${err.message ?: err::class.java.simpleName}", err)
-                }
-                session = connected
-                active.sessionRef.set(connected)
-
-                if (active.cancelled.get()) {
-                    runCatching {
-                        connected.sendFrame(TransferFrame(TransferFrameCodec.FLAG_ABORT, 0L, ByteArray(0)))
-                    }
-                    emitRecord(
-                        offer = offer,
-                        bytesTransferred = 0L,
-                        state = TransferRecord.STATE_CANCELLED,
-                        error = active.cancelReason.get(),
-                    )
-                    return@withPermit
-                }
-
-                emitRecord(offer = offer, bytesTransferred = 0L, state = TransferRecord.STATE_ACTIVE)
-                lastReportedBytes = 0L
-
-                val digest = MessageDigest.getInstance("SHA-256")
-                val buffer = ByteArray(chunkBytes)
-
-                source.openInputStream().use { input ->
-                    while (true) {
-                        if (active.cancelled.get()) {
-                            runCatching {
-                                connected.sendFrame(
-                                    TransferFrame(TransferFrameCodec.FLAG_ABORT, offset, ByteArray(0)),
-                                )
-                            }
-                            emitRecord(
-                                offer = offer,
-                                bytesTransferred = offset,
-                                state = TransferRecord.STATE_CANCELLED,
-                                error = active.cancelReason.get(),
-                            )
-                            return@withPermit
-                        }
-
-                        val read = input.read(buffer)
-                        if (read < 0) break
-                        if (read == 0) continue
-
-                        if (offset + read.toLong() > offer.sizeBytes) {
-                            throw IOException("Source produced more bytes than declared size ${offer.sizeBytes}")
-                        }
-
-                        val chunk = if (read == buffer.size) buffer.copyOf() else buffer.copyOf(read)
-                        digest.update(chunk)
-                        connected.sendFrame(
-                            TransferFrame(TransferFrameCodec.FLAG_DATA, offset, chunk),
-                        )
-                        offset += read.toLong()
-
-                        if (offset - lastReportedBytes >= PROGRESS_INTERVAL_BYTES ||
-                            offset == offer.sizeBytes
-                        ) {
-                            lastReportedBytes = offset
-                            emitRecord(
-                                offer = offer,
-                                bytesTransferred = offset,
-                                state = TransferRecord.STATE_ACTIVE,
-                            )
-                        }
-                    }
-                }
-
-                if (offset != offer.sizeBytes) {
-                    throw IOException("Source ended early: expected ${offer.sizeBytes} bytes, got $offset")
-                }
-
-                connected.sendFrame(
-                    TransferFrame(TransferFrameCodec.FLAG_EOF, offset, digest.digest()),
+            if (active.cancelled.get()) {
+                emitRecord(
+                    offer = offer,
+                    bytesTransferred = 0L,
+                    state = TransferRecord.STATE_CANCELLED,
+                    error = active.cancelReason.get(),
                 )
-                eofSent = true
+                return false
             }
+
+            val connected = connector.connect(offer.transferId).getOrElse { err ->
+                throw IOException("Transfer connect failed: ${err.message ?: err::class.java.simpleName}", err)
+            }
+            session = connected
+            active.sessionRef.set(connected)
+
+            if (active.cancelled.get()) {
+                runCatching {
+                    connected.sendFrame(TransferFrame(TransferFrameCodec.FLAG_ABORT, 0L, ByteArray(0)))
+                }
+                emitRecord(
+                    offer = offer,
+                    bytesTransferred = 0L,
+                    state = TransferRecord.STATE_CANCELLED,
+                    error = active.cancelReason.get(),
+                )
+                return false
+            }
+
+            emitRecord(offer = offer, bytesTransferred = 0L, state = TransferRecord.STATE_ACTIVE)
+            lastReportedBytes = 0L
+
+            val digest = MessageDigest.getInstance("SHA-256")
+            val buffer = ByteArray(chunkBytes)
+
+            source.openInputStream().use { input ->
+                while (true) {
+                    if (active.cancelled.get()) {
+                        runCatching {
+                            connected.sendFrame(
+                                TransferFrame(TransferFrameCodec.FLAG_ABORT, offset, ByteArray(0)),
+                            )
+                        }
+                        emitRecord(
+                            offer = offer,
+                            bytesTransferred = offset,
+                            state = TransferRecord.STATE_CANCELLED,
+                            error = active.cancelReason.get(),
+                        )
+                        return false
+                    }
+
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    if (read == 0) continue
+
+                    if (offset + read.toLong() > offer.sizeBytes) {
+                        throw IOException("Source produced more bytes than declared size ${offer.sizeBytes}")
+                    }
+
+                    val chunk = if (read == buffer.size) buffer.copyOf() else buffer.copyOf(read)
+                    digest.update(chunk)
+                    connected.sendFrame(
+                        TransferFrame(TransferFrameCodec.FLAG_DATA, offset, chunk),
+                    )
+                    offset += read.toLong()
+
+                    if (offset - lastReportedBytes >= PROGRESS_INTERVAL_BYTES ||
+                        offset == offer.sizeBytes
+                    ) {
+                        lastReportedBytes = offset
+                        emitRecord(
+                            offer = offer,
+                            bytesTransferred = offset,
+                            state = TransferRecord.STATE_ACTIVE,
+                        )
+                    }
+                }
+            }
+
+            if (offset != offer.sizeBytes) {
+                throw IOException("Source ended early: expected ${offer.sizeBytes} bytes, got $offset")
+            }
+
+            connected.sendFrame(
+                TransferFrame(TransferFrameCodec.FLAG_EOF, offset, digest.digest()),
+            )
+            eofSent = true
+            return true
         } catch (e: CancellationException) {
             if (!active.cancelled.get() && !active.remoteCompleted.get()) {
                 emitRecord(
@@ -849,6 +912,7 @@ class TransferManager(
                     }
                 }
             }
+            return false
         } finally {
             runCatching { session?.close() }
             active.sessionRef.set(null)
@@ -874,6 +938,7 @@ class TransferManager(
         } catch (_: ProtocolException) {
             return
         }
+        outgoingCompletions.remove(complete.transferId)?.complete(Unit)
         val meta = transferMeta.remove(complete.transferId)
             ?: activeTransfers[complete.transferId]?.offer
             ?: pendingOutgoing[complete.transferId]?.offer
@@ -938,6 +1003,8 @@ class TransferManager(
         private const val DIRECTION_PHONE_TO_DESKTOP = "phone_to_desktop"
         private const val DIRECTION_DESKTOP_TO_PHONE = "desktop_to_phone"
         private const val PROGRESS_INTERVAL_BYTES = 262_144L
+        private const val ACCEPT_TIMEOUT_MS = 30_000L
+        private const val COMPLETE_WAIT_TIMEOUT_MS = 15_000L
         private val HEX_CHARS = "0123456789abcdef".toCharArray()
     }
 }

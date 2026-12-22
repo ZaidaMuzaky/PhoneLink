@@ -459,7 +459,9 @@ class TransferManager:
             return
         if entry.record.state == "failed" and comp.status in ("completed", "cancelled"):
             return
-        if comp.status == "completed" and entry.record.state == "cancelled":
+        if entry.record.state == "cancelled" and (
+            comp.status == "completed" or entry.cancel_requested
+        ):
             return
 
         prev_state = entry.record.state
@@ -1010,6 +1012,9 @@ class TransferManager:
         entry.record.error = reason
         self._release_incoming_slot(entry)
 
+        if send_control_cancel:
+            await self._safe_send_control(build_transfer_cancel(entry.offer.transfer_id, reason))
+
         writer = entry.writer
         if writer is not None and not writer.is_closing() and reason != "disconnected":
             # Never race with an in-flight writer.drain() or stall cancellation on backpressure.
@@ -1029,9 +1034,6 @@ class TransferManager:
 
         if entry.offer.direction == "phone_to_desktop":
             await self._run_cleanup_once(entry)
-
-        if send_control_cancel:
-            await self._safe_send_control(build_transfer_cancel(entry.offer.transfer_id, reason))
 
         self._emit_update(entry)
 

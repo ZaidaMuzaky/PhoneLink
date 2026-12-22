@@ -698,26 +698,37 @@ def test_app_phase2_plan1_do_startup_wires_on_transfer_connected():
             async def stop(self):
                 return None
 
+        orig_adw = app_mod.Adw
         orig_server = app_mod.ControlServer
         orig_identity = app_mod.load_or_create_identity
         orig_trust = app_mod.TrustStore
         orig_avahi = app_mod.AvahiPublisher
         orig_sleep = app_mod.SleepMonitor
         orig_reg = app._register_actions
+        orig_hold = app.hold
+        app_mod.Adw = types.SimpleNamespace(  # type: ignore[assignment]
+            Application=types.SimpleNamespace(
+                do_startup=lambda _self: None,
+                do_shutdown=lambda _self: None,
+            )
+        )
         app_mod.ControlServer = _SpyServer  # type: ignore[assignment]
         app_mod.load_or_create_identity = lambda _d: types.SimpleNamespace(sha256_hex="0" * 64)  # type: ignore[assignment]
         app_mod.TrustStore = lambda _p: types.SimpleNamespace(list_devices=lambda: [])  # type: ignore[assignment]
         app_mod.AvahiPublisher = lambda **_kw: types.SimpleNamespace(start=lambda: None, stop=lambda: None)  # type: ignore[assignment]
         app_mod.SleepMonitor = lambda **_kw: types.SimpleNamespace(start=lambda: None, stop=lambda: None)  # type: ignore[assignment]
         app._register_actions = lambda: None  # type: ignore[method-assign]
+        app.hold = lambda: None  # type: ignore[method-assign]
         try:
             app.do_startup()
             assert captured.get("on_transfer_connected") == app._on_transfer_connected
             app.do_shutdown()
         finally:
+            app_mod.Adw = orig_adw
             app_mod.ControlServer = orig_server
             app_mod.load_or_create_identity = orig_identity
             app_mod.TrustStore = orig_trust
             app_mod.AvahiPublisher = orig_avahi
             app_mod.SleepMonitor = orig_sleep
             app._register_actions = orig_reg  # type: ignore[method-assign]
+            app.hold = orig_hold  # type: ignore[method-assign]

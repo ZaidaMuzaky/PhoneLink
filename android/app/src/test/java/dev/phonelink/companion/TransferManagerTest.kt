@@ -21,6 +21,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertArrayEquals
@@ -452,13 +453,28 @@ class TransferManagerTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
         try {
-            val manager = TransferManager(
-                connector = TransferConnector {
+            lateinit var manager: TransferManager
+            manager = TransferManager(
+                connector = TransferConnector { transferId ->
                     val nowActive = activeCount.incrementAndGet()
                     peakCount.updateAndGet { prev -> maxOf(prev, nowActive) }
                     val session = object : TransferSession {
                         override fun sendFrame(frame: TransferFrame) {
                             Thread.sleep(30)
+                            if (frame.flags == TransferFrameCodec.FLAG_EOF) {
+                                scope.launch {
+                                    manager.handleControlMessage(
+                                        TransferCompletePayload(
+                                            transferId = transferId,
+                                            status = "completed",
+                                            bytesTransferred = frame.offset,
+                                            sha256 = frame.data.joinToString("") { "%02x".format(it) },
+                                            savedName = "$transferId.bin",
+                                            error = "",
+                                        ).toEnvelope(),
+                                    )
+                                }
+                            }
                         }
 
                         override fun readFrame(): TransferFrame {
@@ -477,9 +493,15 @@ class TransferManagerTest {
                 storage = FakeTransferStorage(),
                 sendControl = { env ->
                     if (env.type == MessageTypes.TRANSFER_OFFER) {
-                        offers.add(TransferOfferPayload.fromJsonObject(env.payload))
+                        val offer = TransferOfferPayload.fromJsonObject(env.payload)
+                        offers.add(offer)
                         if (offers.size == total) {
                             allOffered.complete(Unit)
+                        }
+                        scope.launch {
+                            manager.handleControlMessage(
+                                TransferAcceptPayload(offer.transferId, accepted = true, reason = "ok").toEnvelope(),
+                            )
                         }
                     }
                 },
@@ -498,14 +520,7 @@ class TransferManagerTest {
                 )
             }
 
-            withTimeout(5_000) { allOffered.await() }
-
-            repeat(total) { idx ->
-                manager.handleControlMessage(
-                    TransferAcceptPayload("tx-conc-$idx", accepted = true, reason = "ok").toEnvelope(),
-                )
-            }
-
+            withTimeout(10_000) { allOffered.await() }
             withTimeout(10_000) { allFinished.await() }
             assertFalse("Expected peak <= $maxAllowed, got ${peakCount.get()}", peakCount.get() > maxAllowed)
             assertTrue("Expected concurrent execution (>1), got ${peakCount.get()}", peakCount.get() >= 2)
@@ -769,6 +784,99 @@ class TransferManagerTest {
                 duplicateRejected = true
             }
             assertTrue("Expected duplicate transferId to throw IllegalArgumentException", duplicateRejected)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun outgoingTenFilesRespectsPeerMaxConcurrentFourWithoutBusyRejections() = runBlocking {
+        val total = 10
+        val maxAllowed = 4
+        val peerInFlight = AtomicInteger(0)
+        val peakPeerInFlight = AtomicInteger(0)
+        val busyRejections = AtomicInteger(0)
+        val completedCount = AtomicInteger(0)
+        val allCompleted = CompletableDeferred<Unit>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        try {
+            lateinit var manager: TransferManager
+            manager = TransferManager(
+                connector = TransferConnector { transferId ->
+                    val session = object : TransferSession {
+                        override fun sendFrame(frame: TransferFrame) {
+                            Thread.sleep(15)
+                            if (frame.flags == TransferFrameCodec.FLAG_EOF) {
+                                peerInFlight.decrementAndGet()
+                                scope.launch {
+                                    manager.handleControlMessage(
+                                        TransferCompletePayload(
+                                            transferId = transferId,
+                                            status = "completed",
+                                            bytesTransferred = frame.offset,
+                                            sha256 = frame.data.joinToString("") { "%02x".format(it) },
+                                            savedName = "$transferId.bin",
+                                            error = "",
+                                        ).toEnvelope(),
+                                    )
+                                }
+                            }
+                        }
+
+                        override fun readFrame(): TransferFrame {
+                            throw IOException("Unused")
+                        }
+
+                        override fun close() = Unit
+                    }
+                    Result.success(session)
+                },
+                storage = FakeTransferStorage(),
+                sendControl = { env ->
+                    if (env.type == MessageTypes.TRANSFER_OFFER) {
+                        val offer = TransferOfferPayload.fromJsonObject(env.payload)
+                        val cur = peerInFlight.incrementAndGet()
+                        peakPeerInFlight.updateAndGet { prev -> maxOf(prev, cur) }
+                        if (cur > maxAllowed) {
+                            peerInFlight.decrementAndGet()
+                            busyRejections.incrementAndGet()
+                            manager.handleControlMessage(
+                                TransferAcceptPayload(offer.transferId, accepted = false, reason = "busy").toEnvelope(),
+                            )
+                        } else {
+                            manager.handleControlMessage(
+                                TransferAcceptPayload(offer.transferId, accepted = true, reason = "ok").toEnvelope(),
+                            )
+                        }
+                    }
+                },
+                onRecordUpdate = { rec ->
+                    if (rec.state == TransferRecord.STATE_COMPLETED && completedCount.incrementAndGet() == total) {
+                        allCompleted.complete(Unit)
+                    }
+                },
+                maxConcurrent = maxAllowed,
+                chunkBytes = 1024,
+                scope = scope,
+            )
+
+            val data = ByteArray(1024) { 0x33 }
+            repeat(total) { idx ->
+                manager.enqueueOutgoing(
+                    source = ByteTransferSource("batch_$idx.bin", "application/octet-stream", data),
+                    purpose = "file",
+                    transferId = "tx-peer-conc-$idx",
+                )
+            }
+
+            withTimeout(10_000) { allCompleted.await() }
+            assertEquals("Expected zero busy rejections from strict peer", 0, busyRejections.get())
+            assertTrue(
+                "Expected peak peer in-flight offers <= $maxAllowed, got ${peakPeerInFlight.get()}",
+                peakPeerInFlight.get() <= maxAllowed,
+            )
+            assertEquals(total, completedCount.get())
         } finally {
             scope.cancel()
         }

@@ -1013,3 +1013,73 @@ def test_async_prepare_target_reserves_id_and_concurrency_slot() -> None:
             }
 
     asyncio.run(run())
+
+
+def test_local_cancel_outgoing_sends_cancel_before_close_and_ignores_peer_eof_failure() -> None:
+    async def run() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            downloads = Path(tmp) / "Downloads"
+            order: list[str] = []
+
+            async def send_control(msg: dict) -> None:
+                if msg.get("type") == "transfer_cancel":
+                    order.append("transfer_cancel")
+
+            mgr = TransferManager(
+                downloads_dir=downloads,
+                send_control=send_control,
+                on_update=lambda _r: None,
+            )
+
+            tid = await mgr.queue_outgoing_bytes(
+                b"x" * 1024,
+                purpose="file",
+                filename="large.bin",
+                mime_type="application/octet-stream",
+                transfer_id="tx-cancel-race",
+            )
+            await asyncio.sleep(0.02)
+
+            class _OrderWriter:
+                def __init__(self) -> None:
+                    self._closing = False
+
+                def is_closing(self) -> bool:
+                    return self._closing
+
+                def write(self, _data: bytes) -> None:
+                    pass
+
+                async def drain(self) -> None:
+                    return None
+
+                def close(self) -> None:
+                    if not self._closing:
+                        self._closing = True
+                        order.append("writer_close")
+
+                async def wait_closed(self) -> None:
+                    return None
+
+            entry = mgr._entries[tid]
+            entry.writer = _OrderWriter()  # type: ignore[assignment]
+
+            await mgr.cancel_transfer(tid, "user_cancelled")
+            assert order == ["transfer_cancel", "writer_close"]
+
+            # Peer reports EOF failure after seeing socket close before transfer_cancel.
+            await mgr.handle_control_message(
+                build_transfer_complete(
+                    tid,
+                    "failed",
+                    512,
+                    "",
+                    "",
+                    "Unexpected EOF while reading transfer frame length",
+                )
+            )
+            rec = next(r for r in mgr.records() if r.transfer_id == tid)
+            assert rec.state == "cancelled"
+            assert rec.error == "user_cancelled"
+
+    asyncio.run(run())
