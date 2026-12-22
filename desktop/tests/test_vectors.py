@@ -30,17 +30,31 @@ PLAN3_TYPES = {
 }
 
 
+PHASE2_PLAN1_TYPES = {
+    "transfer_offer",
+    "transfer_accept",
+    "transfer_cancel",
+    "transfer_complete",
+}
+
+
 def test_control_frames_vectors_schema_and_non_ascii():
     vectors = json.loads((ROOT / "shared/test-vectors/control_frames.json").read_text(encoding="utf-8"))
-    assert len(vectors["valid"]) == 28
+    assert len(vectors["valid"]) == 32
     present_types = {case["message"]["type"] for case in vectors["valid"]}
     assert PLAN2_TYPES <= present_types
     assert PLAN3_TYPES <= present_types
+    assert PHASE2_PLAN1_TYPES <= present_types
     assert any(not case["message"]["payload"].get("device_name", "").isascii() for case in vectors["valid"])
     assert any(
         case["message"]["type"] == "input_event"
         and case["message"]["payload"].get("kind") == "text_input"
         and not case["message"]["payload"].get("text", "").isascii()
+        for case in vectors["valid"]
+    )
+    assert any(
+        case["message"]["type"] == "transfer_offer"
+        and not case["message"]["payload"].get("filename", "").isascii()
         for case in vectors["valid"]
     )
     for case in vectors["valid"]:
@@ -76,6 +90,29 @@ def test_media_frames_vectors_schema():
         assert raw[13:] == data
     assert vectors["invalid_frame_lengths"] == [0, 9, 4_194_305, 2_147_483_648]
     assert vectors["invalid_flags"] == [4, 255]
+
+
+def test_transfer_frames_vectors_schema():
+    vectors = json.loads((ROOT / "shared/test-vectors/transfer_frames.json").read_text(encoding="utf-8"))
+    assert len(vectors["valid"]) == 3
+    names = [case["name"] for case in vectors["valid"]]
+    assert names == ["data_chunk", "eof_sha256", "abort_stream"]
+    for case in vectors["valid"]:
+        assert set(case.keys()) == {"name", "flags", "offset", "data_hex", "frame_hex"}
+        assert (case["flags"] & ~0x03) == 0 and case["flags"] != 0x03
+        assert type(case["offset"]) is int and case["offset"] >= 0
+        data = bytes.fromhex(case["data_hex"])
+        raw = bytes.fromhex(case["frame_hex"])
+        frame_len = int.from_bytes(raw[:4], "big")
+        assert frame_len == 9 + len(data)
+        assert raw[4] == case["flags"]
+        assert int.from_bytes(raw[5:13], "big") == case["offset"]
+        assert raw[13:] == data
+    assert vectors["invalid_frame_lengths"] == [0, 8, 1_048_577, 2_147_483_648]
+    assert vectors["invalid_flags"] == [3, 4, 255]
+    assert vectors["invalid_data_payload_lengths"] == [0]
+    assert vectors["invalid_eof_payload_lengths"] == [0, 31, 33]
+    assert vectors["invalid_abort_payload_lengths"] == [1]
 
 
 def test_pairing_and_sas_vectors_schema():

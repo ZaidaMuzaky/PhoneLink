@@ -33,6 +33,11 @@ object MessageTypes {
     const val SCREEN_CONFIG = "screen_config"
     const val REQUEST_KEYFRAME = "request_keyframe"
     const val INPUT_EVENT = "input_event"
+
+    const val TRANSFER_OFFER = "transfer_offer"
+    const val TRANSFER_ACCEPT = "transfer_accept"
+    const val TRANSFER_CANCEL = "transfer_cancel"
+    const val TRANSFER_COMPLETE = "transfer_complete"
 }
 
 @Serializable
@@ -86,6 +91,7 @@ fun makeHello(
         "quick_toggles",
         "media",
         "screen",
+        "files",
     ),
 ): Envelope = makeEnvelope(
     type = MessageTypes.HELLO,

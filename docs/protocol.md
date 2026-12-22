@@ -1,13 +1,13 @@
 # PhoneLink Wire Protocol Specification (v1)
 
-**Status:** Active (Phase 1, Plan 3)  
+**Status:** Active (Phase 2, Plan 1)  
 **Single Source of Truth:** Every wire message, frame format, pairing formula, and discovery record MUST match this document and `shared/test-vectors/`.
 
 ---
 
 ## 1. Transport & TLS 1.3 Security
 
-- **Port:** `54870/tcp` (single port for pairing, control channel, and media channel).
+- **Port:** `54870/tcp` (single port for pairing, control channel, media channel, and transfer channel).
 - **TLS Version:** TLS 1.3 minimum (`ssl.TLSVersion.TLSv1_3`).
 - **Certificates:** ECDSA P-256 self-signed X.509 certificates (`BasicConstraints(ca=False)`, Extended Key Usage `clientAuth` + `serverAuth`, 10-year validity).
 - **Fingerprint (`cert_sha256`):** Lowercase 64-character hexadecimal SHA-256 digest of the DER-encoded certificate (`sha256(der_bytes).hexdigest()`).
@@ -111,7 +111,7 @@ Every control message is sent as one length-prefixed UTF-8 JSON frame:
 }
 ```
 
-- `channel`: `"control"` or `"media"`.
+- `channel`: `"control"`, `"media"`, or `"transfer"`.
 - Must arrive within `handshake_timeout` (`10s` default) after mTLS handshake.
 
 ### `ping` / `pong` (Heartbeat)
@@ -361,6 +361,62 @@ All coordinate values are normalized integers in `0..10000` (representing `0.0%.
 
 ---
 
+## 3d. Phase 2 Plan 1 Control Message Payloads (File Transfer)
+
+Phase 2 Plan 1 extends the authenticated `control` channel with file/image transfer negotiation, cancellation, and completion reporting, paired with the binary `transfer` channel (§6b). Clients supporting file transfer advertise `"files"` in `hello.capabilities` (e.g., `["notifications", "device_status", "quick_toggles", "media", "screen", "files"]`).
+
+### 1. `transfer_offer` (Android ↔ Desktop)
+
+```json
+{"transfer_id":"tx-2026-001","direction":"phone_to_desktop","purpose":"file","filename":"旅行写真 2026.jpg","mime_type":"image/jpeg","size_bytes":1048576,"photo_id":""}
+```
+
+- Key order: `transfer_id`, `direction`, `purpose`, `filename`, `mime_type`, `size_bytes`, `photo_id`.
+- `transfer_id`: string matching `^[A-Za-z0-9_-]{1,128}$`.
+- `direction`: `"phone_to_desktop" | "desktop_to_phone"`.
+- `purpose`: `"file" | "clipboard_image" | "photo"`.
+- `filename`: non-blank UTF-8 filename (receivers MUST sanitize directory components, control chars, leading dots/whitespace, and truncate to `<= 255` UTF-8 bytes preserving extension before writing to storage).
+- `mime_type`: string (may be `""`).
+- `size_bytes`: integer `0..4_294_967_296` (per-purpose caps: `"file"` `4_294_967_296` (4 GiB), `"clipboard_image"` `20_971_520` (20 MiB), `"photo"` `104_857_600` (100 MiB)).
+- `photo_id`: string (empty `""` unless `purpose == "photo"`).
+
+### 2. `transfer_accept` (Android ↔ Desktop)
+
+```json
+{"transfer_id":"tx-2026-001","accepted":true,"reason":"ok"}
+```
+
+- Key order: `transfer_id`, `accepted`, `reason`.
+- `transfer_id`: string matching `^[A-Za-z0-9_-]{1,128}$`.
+- `accepted`: boolean.
+- `reason`: `"ok" | "rejected" | "too_large" | "busy" | "unsupported" | "storage_error" | "not_found"`.
+
+### 3. `transfer_cancel` (Android ↔ Desktop)
+
+```json
+{"transfer_id":"tx-2026-001","reason":"user_cancelled"}
+```
+
+- Key order: `transfer_id`, `reason`.
+- `transfer_id`: string matching `^[A-Za-z0-9_-]{1,128}$`.
+- `reason`: `"user_cancelled" | "disconnected" | "io_error" | "checksum_mismatch" | "timeout"`.
+
+### 4. `transfer_complete` (Android ↔ Desktop)
+
+```json
+{"transfer_id":"tx-2026-001","status":"completed","bytes_transferred":1048576,"sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","saved_name":"旅行写真 2026.jpg","error":""}
+```
+
+- Key order: `transfer_id`, `status`, `bytes_transferred`, `sha256`, `saved_name`, `error`.
+- `transfer_id`: string matching `^[A-Za-z0-9_-]{1,128}$`.
+- `status`: `"completed" | "failed" | "cancelled"`.
+- `bytes_transferred`: integer `0..4_294_967_296`.
+- `sha256`: 64-char lowercase hexadecimal SHA-256 digest (or `""` when not completed).
+- `saved_name`: sanitized final saved filename (or `""` when nothing was saved).
+- `error`: string (empty `""` on success).
+
+---
+
 ## 4. QR Payload, SAS Formula & Pairing Security
 
 ### QR Code Payload JSON
@@ -443,16 +499,46 @@ After completing mTLS and sending `hello` with `"channel": "media"` on port `548
 
 ---
 
+## 6b. Transfer-Channel Binary Framing (Active — Phase 2, Plan 1)
+
+After completing mTLS and sending `hello` with `"channel": "transfer"` on port `54870`, the transfer stream switches from JSON control framing to binary chunk framing:
+
+```text
++------------+----------+---------------+-------------------+
+| u32_be len | u8 flags | u64_be offset | payload bytes     |
+| (4 bytes)  | (1 byte) | (8 bytes)     | (`len - 9` bytes) |
++------------+----------+---------------+-------------------+
+```
+
+- **`HEADER_OVERHEAD`:** `9` bytes (`1` byte `flags` + `8` bytes `u64_be offset`).
+- **`MIN_TRANSFER_FRAME_BYTES`:** `9` bytes (`9` header bytes + `0` payload bytes for `FLAG_ABORT`).
+- **`MAX_TRANSFER_FRAME_BYTES`:** `1_048_576` bytes (1 MiB).
+- **`DEFAULT_TRANSFER_CHUNK_BYTES`:** `65_536` bytes (64 KiB).
+- **Length validation:** Receivers MUST check `9 <= length <= 1_048_576` **before** allocating payload buffers.
+  - Lengths `0`, `< 9`, `> 1_048_576`, or `>= 2_147_483_648` (`0x80000000`, which reads negative in JVM signed `Int`) MUST raise `ProtocolError` / `ProtocolException` and close the socket immediately.
+- **`flags` (`u8`):**
+  - `0x00` (`FLAG_DATA`): file data chunk; payload length MUST be `>= 1` (`len >= 10`).
+  - `0x01` (`FLAG_EOF`): end of stream carrying the 32-byte raw SHA-256 digest; payload length MUST equal `32` (`len == 41`).
+  - `0x02` (`FLAG_ABORT`): stream abort; payload length MUST equal `0` (`len == 9`).
+  - Bits 2..7 (`~0x03`): reserved — MUST be `0`.
+  - `0x03` (`FLAG_EOF | FLAG_ABORT`): invalid — MUST be rejected.
+  - Receivers MUST validate `(flags & ~0x03) == 0`, `flags != 0x03`, and the exact payload length rules **before** allocating payload buffers.
+- **`offset` (`u64_be`):** Byte offset in the file (`>= 0`).
+
+---
+
 ## 7. Control Message Types Summary
 
 - **Plan 1 (Core & Pairing):** `pair_request`, `pair_confirm`, `pair_result`, `hello`, `ping`, `pong`.
 - **Plan 2 (Status, Media, Notifications & Filters):** `device_status`, `lock_state`, `quick_toggle`, `quick_toggle_state`, `media_metadata`, `media_action`, `notification_sync`, `notification_post`, `notification_dismiss`, `notification_reply`, `notification_apps`, `notification_filter_update`.
 - **Plan 3 (Screen Mirroring & Remote Control):** `screen_start`, `screen_stop`, `screen_config`, `request_keyframe`, `input_event` (`tap`, `swipe`, `scroll`, `nav_action`, `text_input`).
+- **Phase 2 Plan 1 (File Transfer):** `transfer_offer`, `transfer_accept`, `transfer_cancel`, `transfer_complete`.
 
 ---
 
 ## 8. Shared Test Vectors
 
-- `shared/test-vectors/control_frames.json`: Canonical Plan 1, Plan 2, and Plan 3 control frame byte parity (28 valid vectors including non-ASCII UTF-8 strings) and invalid frame lengths (`0`, `1048577`, `2147483648`).
+- `shared/test-vectors/control_frames.json`: Canonical Plan 1, Plan 2, Plan 3, and Phase 2 Plan 1 control frame byte parity (32 valid vectors including non-ASCII UTF-8 strings) and invalid frame lengths (`0`, `1048577`, `2147483648`).
 - `shared/test-vectors/media_frames.json`: Canonical Plan 3 binary media frame vectors (`config_sps_pps`, `keyframe_idr`, `delta_slice`), invalid frame lengths (`0`, `9`, `4194305`, `2147483648`), and invalid flags (`4`, `255`).
+- `shared/test-vectors/transfer_frames.json`: Canonical Phase 2 Plan 1 binary transfer frame vectors (`data_chunk`, `eof_sha256`, `abort_stream`), invalid frame lengths (`0`, `8`, `1048577`, `2147483648`), invalid flags (`3`, `4`, `255`), and invalid per-flag payload lengths (`DATA`: `[0]`, `EOF`: `[0, 31, 33]`, `ABORT`: `[1]`).
 - `shared/test-vectors/pairing_payload.json`: Valid/invalid QR pairing payloads and canonical SAS test vectors.

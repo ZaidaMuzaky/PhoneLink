@@ -1,0 +1,47 @@
+{
+  "valid": [
+    {
+      "name": "data_chunk",
+      "flags": 0,
+      "offset": 0,
+      "data_hex": "50686f6e654c696e6b2066696c652062797465730a",
+      "frame_hex": "0000001e00000000000000000050686f6e654c696e6b2066696c652062797465730a"
+    },
+    {
+      "name": "eof_sha256",
+      "flags": 1,
+      "offset": 21,
+      "data_hex": "4affcc8ad2f92292ac7a1e8e14ad5b62e183838e7e46db2d4b4622a559abafbd",
+      "frame_hex": "000000290100000000000000154affcc8ad2f92292ac7a1e8e14ad5b62e183838e7e46db2d4b4622a559abafbd"
+    },
+    {
+      "name": "abort_stream",
+      "flags": 2,
+      "offset": 1024,
+      "data_hex": "",
+      "frame_hex": "00000009020000000000000400"
+    }
+  ],
+  "invalid_frame_lengths": [
+    0,
+    8,
+    1048577,
+    2147483648
+  ],
+  "invalid_flags": [
+    3,
+    4,
+    255
+  ],
+  "invalid_data_payload_lengths": [
+    0
+  ],
+  "invalid_eof_payload_lengths": [
+    0,
+    31,
+    33
+  ],
+  "invalid_abort_payload_lengths": [
+    1
+  ]
+}

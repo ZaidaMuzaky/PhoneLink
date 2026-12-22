@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 from phonelink.protocol.framing import ProtocolError, make_message
+from phonelink.transfer.naming import is_valid_transfer_id
 
 MAX_TITLE_CHARS = 512
 MAX_BODY_CHARS = 2048
@@ -847,6 +849,288 @@ def build_input_text(
     return make_message(
         "input_event",
         {"kind": "text_input", "text": text, "key": key},
+        msg_id=msg_id,
+        ts=ts,
+    )
+
+
+# --- Phase 2 Plan 1: File Transfer ---
+
+TRANSFER_MAX_BYTES_FILE = 4_294_967_296
+TRANSFER_MAX_BYTES_CLIPBOARD_IMAGE = 20_971_520
+TRANSFER_MAX_BYTES_PHOTO = 104_857_600
+
+TRANSFER_MAX_BYTES_BY_PURPOSE: dict[str, int] = {
+    "file": TRANSFER_MAX_BYTES_FILE,
+    "clipboard_image": TRANSFER_MAX_BYTES_CLIPBOARD_IMAGE,
+    "photo": TRANSFER_MAX_BYTES_PHOTO,
+}
+
+PHASE2_PLAN1_MESSAGE_TYPES = frozenset({
+    "transfer_offer",
+    "transfer_accept",
+    "transfer_cancel",
+    "transfer_complete",
+})
+
+TRANSFER_DIRECTIONS = frozenset({"phone_to_desktop", "desktop_to_phone"})
+TRANSFER_PURPOSES = frozenset({"file", "clipboard_image", "photo"})
+TRANSFER_ACCEPT_REASONS = frozenset({
+    "ok",
+    "rejected",
+    "too_large",
+    "busy",
+    "unsupported",
+    "storage_error",
+    "not_found",
+})
+TRANSFER_CANCEL_REASONS = frozenset({
+    "user_cancelled",
+    "disconnected",
+    "io_error",
+    "checksum_mismatch",
+    "timeout",
+})
+TRANSFER_STATUSES = frozenset({"completed", "failed", "cancelled"})
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z", re.ASCII)
+
+
+@dataclass(frozen=True)
+class TransferOffer:
+    """Negotiated file/image transfer offer."""
+
+    transfer_id: str
+    direction: str
+    purpose: str
+    filename: str
+    mime_type: str
+    size_bytes: int
+    photo_id: str = ""
+
+
+@dataclass(frozen=True)
+class TransferAccept:
+    """Acceptance or rejection decision for a `transfer_offer`."""
+
+    transfer_id: str
+    accepted: bool
+    reason: str
+
+
+@dataclass(frozen=True)
+class TransferCancel:
+    """Cancellation notice for an in-flight transfer."""
+
+    transfer_id: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class TransferComplete:
+    """Terminal transfer outcome report."""
+
+    transfer_id: str
+    status: str
+    bytes_transferred: int
+    sha256: str
+    saved_name: str
+    error: str
+
+
+def _validate_transfer_id(value: object) -> str:
+    if not isinstance(value, str) or not is_valid_transfer_id(value):
+        raise ProtocolError(f"Invalid transfer_id: {value!r}")
+    return value
+
+
+def _validate_sha256(value: object) -> str:
+    if not isinstance(value, str):
+        raise ProtocolError("Field 'sha256' must be a string")
+    if value and _SHA256_HEX_RE.match(value) is None:
+        raise ProtocolError(f"Field 'sha256' must be empty or 64 lowercase hex chars, got {value!r}")
+    return value
+
+
+def parse_transfer_offer(payload: object) -> TransferOffer:
+    """Parse and validate a `transfer_offer` payload."""
+    data = _require_dict(payload, "transfer_offer")
+    transfer_id = _validate_transfer_id(data.get("transfer_id"))
+    direction = _require_enum(_require_str(data, "direction"), TRANSFER_DIRECTIONS, "direction")
+    purpose = _require_enum(_require_str(data, "purpose"), TRANSFER_PURPOSES, "purpose")
+    filename = _require_str(data, "filename", allow_empty=False)
+    mime_type = _optional_str(data, "mime_type", "")
+    max_size = TRANSFER_MAX_BYTES_BY_PURPOSE[purpose]
+    size_bytes = _require_int(data, "size_bytes", min_value=0, max_value=max_size)
+    photo_id = _optional_str(data, "photo_id", "")
+    return TransferOffer(
+        transfer_id=transfer_id,
+        direction=direction,
+        purpose=purpose,
+        filename=filename,
+        mime_type=mime_type,
+        size_bytes=size_bytes,
+        photo_id=photo_id,
+    )
+
+
+def parse_transfer_accept(payload: object) -> TransferAccept:
+    """Parse and validate a `transfer_accept` payload."""
+    data = _require_dict(payload, "transfer_accept")
+    return TransferAccept(
+        transfer_id=_validate_transfer_id(data.get("transfer_id")),
+        accepted=_require_bool(data, "accepted"),
+        reason=_require_enum(_require_str(data, "reason"), TRANSFER_ACCEPT_REASONS, "transfer_accept reason"),
+    )
+
+
+def parse_transfer_cancel(payload: object) -> TransferCancel:
+    """Parse and validate a `transfer_cancel` payload."""
+    data = _require_dict(payload, "transfer_cancel")
+    return TransferCancel(
+        transfer_id=_validate_transfer_id(data.get("transfer_id")),
+        reason=_require_enum(_require_str(data, "reason"), TRANSFER_CANCEL_REASONS, "transfer_cancel reason"),
+    )
+
+
+def parse_transfer_complete(payload: object) -> TransferComplete:
+    """Parse and validate a `transfer_complete` payload."""
+    data = _require_dict(payload, "transfer_complete")
+    return TransferComplete(
+        transfer_id=_validate_transfer_id(data.get("transfer_id")),
+        status=_require_enum(_require_str(data, "status"), TRANSFER_STATUSES, "transfer status"),
+        bytes_transferred=_require_int(data, "bytes_transferred", min_value=0, max_value=TRANSFER_MAX_BYTES_FILE),
+        sha256=_validate_sha256(_optional_str(data, "sha256", "")),
+        saved_name=_optional_str(data, "saved_name", ""),
+        error=_optional_str(data, "error", ""),
+    )
+
+
+def build_transfer_offer(
+    transfer_id: str,
+    direction: str,
+    purpose: str,
+    filename: str,
+    mime_type: str,
+    size_bytes: int,
+    photo_id: str = "",
+    *,
+    msg_id: str | None = None,
+    ts: int | None = None,
+) -> dict:
+    """Build a canonical `transfer_offer` control message."""
+    _validate_transfer_id(transfer_id)
+    if not isinstance(direction, str):
+        raise ProtocolError("Field 'direction' must be a string")
+    _require_enum(direction, TRANSFER_DIRECTIONS, "direction")
+    if not isinstance(purpose, str):
+        raise ProtocolError("Field 'purpose' must be a string")
+    _require_enum(purpose, TRANSFER_PURPOSES, "purpose")
+    if not isinstance(filename, str) or not filename.strip():
+        raise ProtocolError("Field 'filename' must be a non-blank string")
+    if not isinstance(mime_type, str):
+        raise ProtocolError("Field 'mime_type' must be a string")
+    _validate_int_range(size_bytes, "size_bytes", 0, TRANSFER_MAX_BYTES_BY_PURPOSE[purpose])
+    if not isinstance(photo_id, str):
+        raise ProtocolError("Field 'photo_id' must be a string")
+    return make_message(
+        "transfer_offer",
+        {
+            "transfer_id": transfer_id,
+            "direction": direction,
+            "purpose": purpose,
+            "filename": filename,
+            "mime_type": mime_type,
+            "size_bytes": size_bytes,
+            "photo_id": photo_id,
+        },
+        msg_id=msg_id,
+        ts=ts,
+    )
+
+
+def build_transfer_accept(
+    transfer_id: str,
+    accepted: bool,
+    reason: str = "ok",
+    *,
+    msg_id: str | None = None,
+    ts: int | None = None,
+) -> dict:
+    """Build a canonical `transfer_accept` control message."""
+    _validate_transfer_id(transfer_id)
+    if type(accepted) is not bool:
+        raise ProtocolError("Field 'accepted' must be a boolean")
+    if not isinstance(reason, str):
+        raise ProtocolError("Field 'reason' must be a string")
+    _require_enum(reason, TRANSFER_ACCEPT_REASONS, "transfer_accept reason")
+    return make_message(
+        "transfer_accept",
+        {
+            "transfer_id": transfer_id,
+            "accepted": accepted,
+            "reason": reason,
+        },
+        msg_id=msg_id,
+        ts=ts,
+    )
+
+
+def build_transfer_cancel(
+    transfer_id: str,
+    reason: str = "user_cancelled",
+    *,
+    msg_id: str | None = None,
+    ts: int | None = None,
+) -> dict:
+    """Build a canonical `transfer_cancel` control message."""
+    _validate_transfer_id(transfer_id)
+    if not isinstance(reason, str):
+        raise ProtocolError("Field 'reason' must be a string")
+    _require_enum(reason, TRANSFER_CANCEL_REASONS, "transfer_cancel reason")
+    return make_message(
+        "transfer_cancel",
+        {
+            "transfer_id": transfer_id,
+            "reason": reason,
+        },
+        msg_id=msg_id,
+        ts=ts,
+    )
+
+
+def build_transfer_complete(
+    transfer_id: str,
+    status: str,
+    bytes_transferred: int,
+    sha256: str = "",
+    saved_name: str = "",
+    error: str = "",
+    *,
+    msg_id: str | None = None,
+    ts: int | None = None,
+) -> dict:
+    """Build a canonical `transfer_complete` control message."""
+    _validate_transfer_id(transfer_id)
+    if not isinstance(status, str):
+        raise ProtocolError("Field 'status' must be a string")
+    _require_enum(status, TRANSFER_STATUSES, "transfer status")
+    _validate_int_range(bytes_transferred, "bytes_transferred", 0, TRANSFER_MAX_BYTES_FILE)
+    _validate_sha256(sha256)
+    if not isinstance(saved_name, str):
+        raise ProtocolError("Field 'saved_name' must be a string")
+    if not isinstance(error, str):
+        raise ProtocolError("Field 'error' must be a string")
+    return make_message(
+        "transfer_complete",
+        {
+            "transfer_id": transfer_id,
+            "status": status,
+            "bytes_transferred": bytes_transferred,
+            "sha256": sha256,
+            "saved_name": saved_name,
+            "error": error,
+        },
         msg_id=msg_id,
         ts=ts,
     )
