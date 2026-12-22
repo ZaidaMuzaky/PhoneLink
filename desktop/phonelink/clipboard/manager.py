@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import shutil
 import tempfile
 import uuid
@@ -30,7 +31,10 @@ from phonelink.state.models import (
 from phonelink.state.store import ClipboardState, PhoneStateStore
 from phonelink.transfer.manager import TransferManager
 
+_LOGGER = logging.getLogger(__name__)
+
 MAX_PENDING_IMAGES = 16
+_RAW_IMAGE_READ_CHUNK_BYTES = 65_536
 
 _MIME_TO_EXT: dict[str, str] = {
     "image/png": "png",
@@ -77,6 +81,9 @@ class ClipboardAdapter(Protocol):
 class GdkClipboardAdapter:
     """GTK4/GDK4 clipboard adapter using lazy `gi` imports."""
 
+    def __init__(self) -> None:
+        self.last_canonical_image_hash: str | None = None
+
     def _get_clipboard(self) -> tuple[Any, Any, Any] | None:
         try:
             import gi
@@ -98,7 +105,10 @@ class GdkClipboardAdapter:
         clipboard, Gdk, _GLib = ctx
         try:
             provider = Gdk.ContentProvider.new_for_value(text)
-            return bool(clipboard.set_content(provider))
+            ok = bool(clipboard.set_content(provider))
+            if ok:
+                self.last_canonical_image_hash = None
+            return ok
         except Exception:
             return False
 
@@ -118,9 +128,63 @@ class GdkClipboardAdapter:
         try:
             texture = Gdk.Texture.new_from_bytes(GLib.Bytes.new(data))
             provider = Gdk.ContentProvider.new_for_value(texture)
-            return bool(clipboard.set_content(provider))
+            ok = bool(clipboard.set_content(provider))
+            if not ok:
+                return False
+            self.last_canonical_image_hash = None
+            with contextlib.suppress(Exception):
+                gbytes = texture.save_to_png_bytes()
+                raw_png = gbytes.get_data() if gbytes is not None else None
+                if raw_png:
+                    self.last_canonical_image_hash = sha256_hex(bytes(raw_png))
+            return True
         except Exception:
             return False
+
+    def _read_stream_bounded_async(
+        self,
+        stream: Any,
+        GLib: Any,
+        on_done: Callable[[bytes | None, bool], None],
+        *,
+        limit: int = MAX_CLIPBOARD_IMAGE_BYTES,
+    ) -> None:
+        """Read `stream` asynchronously up to `limit` bytes, always closing it.
+
+        Invokes `on_done(raw_bytes, oversized)`.
+        """
+        buf = bytearray()
+
+        def _finish(data: bytes | None, oversized: bool) -> None:
+            with contextlib.suppress(Exception):
+                stream.close(None)
+            on_done(data, oversized)
+
+        def _read_next() -> None:
+            remaining = limit - len(buf)
+            to_read = min(_RAW_IMAGE_READ_CHUNK_BYTES, remaining + 1)
+            try:
+                stream.read_bytes_async(to_read, GLib.PRIORITY_DEFAULT, None, _on_chunk)
+            except Exception:
+                _finish(None, False)
+
+        def _on_chunk(src: Any, result: Any) -> None:
+            try:
+                gbytes = src.read_bytes_finish(result)
+                chunk = gbytes.get_data() if gbytes is not None else b""
+            except Exception:
+                _finish(None, False)
+                return
+            if not chunk:
+                _finish(bytes(buf), False)
+                return
+            if len(buf) + len(chunk) > limit:
+                _finish(None, True)
+                return
+            buf.extend(chunk)
+            _read_next()
+
+        _read_next()
 
     def read_clip(self, callback: Callable[[LocalClip | None], None]) -> None:
         ctx = self._get_clipboard()
@@ -128,38 +192,89 @@ class GdkClipboardAdapter:
             callback(None)
             return
         clipboard, Gdk, GLib = ctx
+
+        def _read_texture() -> None:
+            def _on_texture(cb: Any, result: Any) -> None:
+                try:
+                    texture = cb.read_texture_finish(result)
+                    if texture is None:
+                        callback(None)
+                        return
+                    gbytes = texture.save_to_png_bytes()
+                    raw = gbytes.get_data() if gbytes is not None else None
+                    if not raw:
+                        callback(None)
+                        return
+                    callback(
+                        LocalClip(
+                            content_type="image",
+                            mime_type="image/png",
+                            image_bytes=bytes(raw),
+                        )
+                    )
+                except GLib.Error:
+                    callback(None)
+                except Exception:
+                    callback(None)
+
+            try:
+                clipboard.read_texture_async(None, _on_texture)
+            except Exception:
+                callback(None)
+
         try:
             formats = clipboard.get_formats()
-            has_image = any(formats.contain_mime_type(m) for m in _IMAGE_MIME_ORDER)
-            if not has_image:
-                with contextlib.suppress(Exception):
-                    has_image = bool(formats.contain_gtype(Gdk.Texture))
-
-            if has_image:
-                def _on_texture(cb: Any, result: Any) -> None:
+            preferred_mimes = [m for m in _IMAGE_MIME_ORDER if formats.contain_mime_type(m)]
+            if preferred_mimes:
+                def _on_raw_image(cb: Any, result: Any) -> None:
                     try:
-                        texture = cb.read_texture_finish(result)
-                        if texture is None:
-                            callback(None)
+                        stream, out_mime = cb.read_finish(result)
+                    except GLib.Error:
+                        _read_texture()
+                        return
+                    except Exception:
+                        _read_texture()
+                        return
+                    if stream is None:
+                        _read_texture()
+                        return
+
+                    def _on_raw_done(raw: bytes | None, oversized: bool) -> None:
+                        if oversized:
+                            # Empty image_bytes triggers the oversize check without allocating >20 MiB.
+                            callback(
+                                LocalClip(
+                                    content_type="image",
+                                    mime_type=out_mime or preferred_mimes[0],
+                                    image_bytes=b"",
+                                )
+                            )
                             return
-                        gbytes = texture.save_to_png_bytes()
-                        raw = gbytes.get_data() if gbytes is not None else None
                         if not raw:
-                            callback(None)
+                            _read_texture()
+                            return
+                        detected = detect_image_mime(raw)
+                        if detected is None:
+                            _read_texture()
                             return
                         callback(
                             LocalClip(
                                 content_type="image",
-                                mime_type="image/png",
-                                image_bytes=bytes(raw),
+                                mime_type=detected,
+                                image_bytes=raw,
                             )
                         )
-                    except GLib.Error:
-                        callback(None)
-                    except Exception:
-                        callback(None)
 
-                clipboard.read_texture_async(None, _on_texture)
+                    self._read_stream_bounded_async(stream, GLib, _on_raw_done)
+
+                clipboard.read_async(preferred_mimes, GLib.PRIORITY_DEFAULT, None, _on_raw_image)
+                return
+
+            has_texture = False
+            with contextlib.suppress(Exception):
+                has_texture = bool(formats.contain_gtype(Gdk.Texture))
+            if has_texture:
+                _read_texture()
                 return
 
             has_text = (
@@ -233,6 +348,7 @@ class DesktopClipboardManager:
         self._pending_meta: OrderedDict[str, ClipboardSyncPayload] = OrderedDict()
         self._completed_images: OrderedDict[str, tuple[Path, str]] = OrderedDict()
         self._background_tasks: set[asyncio.Task[Any]] = set()
+        self._last_remote_canonical_hash: str | None = None
 
         self._transfer_manager.register_purpose_handler(
             "clipboard_image",
@@ -240,6 +356,10 @@ class DesktopClipboardManager:
             on_committed=self._on_image_committed,
             on_cleanup=self._on_image_cleanup,
         )
+
+    def _record_remote_canonical_image_hash(self) -> None:
+        canonical = getattr(self._adapter, "last_canonical_image_hash", None)
+        self._last_remote_canonical_hash = canonical if isinstance(canonical, str) else None
 
     def _run_on_main(self, fn: Callable[[], None]) -> None:
         if self._schedule_main is not None:
@@ -352,6 +472,8 @@ class DesktopClipboardManager:
         def _apply() -> None:
             can_apply = self._is_window_active is None or bool(self._is_window_active())
             applied = bool(self._adapter.set_image(data, detected)) if can_apply else False
+            if applied:
+                self._record_remote_canonical_image_hash()
             self._store.set_clipboard_state(
                 ClipboardState(
                     content_type="image",
@@ -379,6 +501,7 @@ class DesktopClipboardManager:
             def _apply_text() -> None:
                 can_apply = self._is_window_active is None or bool(self._is_window_active())
                 applied = bool(self._adapter.set_text(parsed.text)) if can_apply else False
+                self._last_remote_canonical_hash = None
                 self._store.set_clipboard_state(
                     ClipboardState(
                         content_type="text",
@@ -413,10 +536,14 @@ class DesktopClipboardManager:
         self._loop_guard.record_remote(state.content_hash)
         if state.content_type == "text":
             applied = bool(self._adapter.set_text(state.text))
+            if applied:
+                self._last_remote_canonical_hash = None
         elif state.content_type == "image":
             if not state.image_bytes:
                 return False
             applied = bool(self._adapter.set_image(state.image_bytes, state.mime_type))
+            if applied:
+                self._record_remote_canonical_image_hash()
         else:
             return False
 
@@ -435,7 +562,10 @@ class DesktopClipboardManager:
             return False
 
         self._loop_guard.record_remote(sha256_hex(data))
-        return bool(self._adapter.set_image(data, detected))
+        applied = bool(self._adapter.set_image(data, detected))
+        if applied:
+            self._record_remote_canonical_image_hash()
+        return applied
 
     def send_local_clipboard(self, *, force: bool = True) -> None:
         """Read the local clipboard and send it to the phone if allowed by size and loop rules."""
@@ -456,6 +586,7 @@ class DesktopClipboardManager:
             digest = sha256_hex(encoded)
             if not self._loop_guard.should_send_local(digest, force=force):
                 return
+            self._last_remote_canonical_hash = None
             self._loop_guard.record_sent(digest)
             msg = build_clipboard_sync(
                 "text",
@@ -481,8 +612,15 @@ class DesktopClipboardManager:
                     self._on_status_toast("Unsupported clipboard image format")
                 return
             digest = sha256_hex(data)
+            if (
+                not force
+                and self._last_remote_canonical_hash is not None
+                and digest == self._last_remote_canonical_hash
+            ):
+                return
             if not self._loop_guard.should_send_local(digest, force=force):
                 return
+            self._last_remote_canonical_hash = None
             self._loop_guard.record_sent(digest)
             transfer_id = f"tx-clip-{uuid.uuid4().hex[:16]}"
             ext = _MIME_TO_EXT.get(detected, "png")
@@ -528,11 +666,26 @@ class DesktopClipboardManager:
                 mime_type=mime_type,
                 transfer_id=transfer_id,
             )
-            await self._send_control(msg)
-        except Exception:
+        except Exception as exc:
+            _LOGGER.warning("Failed to queue outgoing clipboard image %s: %s", transfer_id, exc)
             if force:
                 self._run_on_main(lambda: self._on_status_toast("Failed to send clipboard image"))
             return
+
+        try:
+            await self._send_control(msg)
+        except Exception as exc:
+            _LOGGER.warning(
+                "Failed to send clipboard_sync for image %s; cancelling outgoing transfer: %s",
+                transfer_id,
+                exc,
+            )
+            with contextlib.suppress(Exception):
+                await self._transfer_manager.cancel_transfer(transfer_id, "io_error")
+            if force:
+                self._run_on_main(lambda: self._on_status_toast("Failed to send clipboard image"))
+            return
+
         self._run_on_main(lambda: self._on_status_toast("Clipboard image sent"))
 
     def on_disconnected(self) -> None:
