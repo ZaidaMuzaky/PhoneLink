@@ -18,9 +18,17 @@ from phonelink.protocol.framing import ProtocolError, encode_frame, make_message
 from phonelink.protocol.media_framing import MediaPacket, read_media_frame
 from phonelink.security.identity import DeviceIdentity, TrustStore
 from phonelink.security.pairing import PairingSession, PairingState
+from phonelink.transfer.naming import is_valid_transfer_id
 
 APP_VERSION = "0.1.0"
-DEFAULT_CAPABILITIES = ["notifications", "device_status", "quick_toggles", "media", "screen"]
+DEFAULT_CAPABILITIES = [
+    "notifications",
+    "device_status",
+    "quick_toggles",
+    "media",
+    "screen",
+    "files",
+]
 
 
 @dataclass
@@ -62,6 +70,10 @@ class ControlServer:
         on_media_frame: Callable[[str, MediaPacket], Awaitable[None]] | None = None,
         on_media_connection_change: Callable[[bool, str | None], Awaitable[None]] | None = None,
         media_idle_timeout: float = 30.0,
+        on_transfer_connected: (
+            Callable[[str, str, asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]] | None
+        ) = None,
+        transfer_idle_timeout: float = 60.0,
     ) -> None:
         self._identity = identity
         self._trust_store = trust_store
@@ -78,11 +90,18 @@ class ControlServer:
         self._on_media_frame = on_media_frame
         self._on_media_connection_change = on_media_connection_change
         self._media_idle_timeout = media_idle_timeout
+        self._on_transfer_connected = on_transfer_connected
+        # Stored/exposed for callers; per-frame idle timeouts are enforced inside
+        # on_transfer_connected so long-running active transfers are not killed by
+        # a whole-callback timeout.
+        self._transfer_idle_timeout = transfer_idle_timeout
 
         self._ssl_ctx: ssl.SSLContext | None = None
         self._server: asyncio.AbstractServer | None = None
         self._active: dict[tuple[str, str], _ClientConnection] = {}
         self._client_tasks: set[asyncio.Task[None]] = set()
+        self._transfer_tasks: set[asyncio.Task[None]] = set()
+        self._transfer_writers: set[asyncio.StreamWriter] = set()
 
     def _build_ssl_context(self) -> ssl.SSLContext:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -345,11 +364,45 @@ class ControlServer:
 
             payload = hello["payload"]
             channel = payload.get("channel")
-            if channel not in ("control", "media"):
+            if channel not in ("control", "media", "transfer"):
                 return
 
             claimed_id = payload.get("device_id")
             if isinstance(claimed_id, str) and claimed_id.lower() != peer_fp:
+                return
+
+            if channel == "transfer":
+                session_id = payload.get("session_id")
+                if not isinstance(session_id, str) or not is_valid_transfer_id(session_id):
+                    return
+
+                server_hello = make_message(
+                    "hello",
+                    {
+                        "channel": "transfer",
+                        "session_id": session_id,
+                        "device_id": self._identity.sha256_hex,
+                        "device_name": self._host_name,
+                        "app_version": APP_VERSION,
+                        "capabilities": list(DEFAULT_CAPABILITIES),
+                    },
+                )
+                writer.write(encode_frame(server_hello))
+                await writer.drain()
+
+                if self._on_transfer_connected is None:
+                    return
+
+                current_task = asyncio.current_task()
+                if current_task is not None:
+                    self._transfer_tasks.add(current_task)
+                self._transfer_writers.add(writer)
+                try:
+                    await self._on_transfer_connected(peer_fp, session_id, reader, writer)
+                finally:
+                    if current_task is not None:
+                        self._transfer_tasks.discard(current_task)
+                    self._transfer_writers.discard(writer)
                 return
 
             conn = _ClientConnection(
@@ -453,7 +506,10 @@ class ControlServer:
         conns = list(self._active.values())
         for conn in conns:
             conn.close()
-        tasks = list(self._client_tasks)
+        for writer in list(self._transfer_writers):
+            if not writer.is_closing():
+                writer.close()
+        tasks = list(self._client_tasks | self._transfer_tasks)
         for task in tasks:
             task.cancel()
         if tasks:
