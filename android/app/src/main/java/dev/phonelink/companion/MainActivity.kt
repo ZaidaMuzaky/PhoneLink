@@ -3,6 +3,7 @@ package dev.phonelink.companion
 import android.Manifest
 import android.os.Build
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -15,11 +16,15 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
@@ -34,10 +39,12 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.phonelink.companion.net.ConnectionState
 import dev.phonelink.companion.net.ControlClient
@@ -45,10 +52,13 @@ import dev.phonelink.companion.notifications.NotificationBridge
 import dev.phonelink.companion.security.IdentityStore
 import dev.phonelink.companion.security.PinnedDesktop
 import dev.phonelink.companion.service.ConnectionForegroundService
+import dev.phonelink.companion.transfer.TransferBridge
+import dev.phonelink.companion.transfer.TransferRecord
 import dev.phonelink.companion.ui.NotificationFilterScreen
 import dev.phonelink.companion.ui.OnboardingScreen
 import dev.phonelink.companion.ui.PairingScreen
 import dev.phonelink.companion.ui.PermissionChecker
+import java.util.Locale
 
 private enum class AppScreen {
     ONBOARDING,
@@ -224,6 +234,23 @@ private fun DashboardScreen(
     modifier: Modifier = Modifier,
 ) {
     var confirmUnpair by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    val transfers by TransferBridge.transfers.collectAsState()
+    val openDocumentsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            if (ConnectionForegroundService.connectionState.value is ConnectionState.Connected) {
+                runCatching {
+                    ConnectionForegroundService.sendFiles(context, uris)
+                }.onFailure {
+                    Toast.makeText(context, "Unable to start file transfer", Toast.LENGTH_SHORT).show()
+                }
+            } else {
+                Toast.makeText(context, "Connect to desktop first to send files", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
 
     if (confirmUnpair) {
         AlertDialog(
@@ -264,7 +291,9 @@ private fun DashboardScreen(
     }
 
     Column(
-        modifier = modifier.padding(16.dp),
+        modifier = modifier
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         Text(
@@ -336,6 +365,27 @@ private fun DashboardScreen(
             }
         }
 
+        Button(
+            onClick = { openDocumentsLauncher.launch(arrayOf("*/*")) },
+            enabled = isConnected,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("Send Files")
+        }
+
+        if (transfers.isNotEmpty()) {
+            RecentTransfersCard(
+                transfers = transfers.take(5),
+                hasFinished = transfers.any { !it.isActive },
+                onCancel = { transferId ->
+                    ConnectionForegroundService.cancelTransfer(context, transferId)
+                },
+                onClearFinished = {
+                    TransferBridge.clearFinished()
+                },
+            )
+        }
+
         OutlinedButton(
             onClick = onOpenSetup,
             modifier = Modifier.fillMaxWidth(),
@@ -362,4 +412,152 @@ private fun DashboardScreen(
             Text("Unpair Desktop")
         }
     }
+}
+
+@Composable
+private fun RecentTransfersCard(
+    transfers: List<TransferRecord>,
+    hasFinished: Boolean,
+    onCancel: (String) -> Unit,
+    onClearFinished: () -> Unit,
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant,
+        ),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Recent Transfers",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                TextButton(
+                    onClick = onClearFinished,
+                    enabled = hasFinished,
+                ) {
+                    Text("Clear")
+                }
+            }
+
+            transfers.forEachIndexed { index, rec ->
+                if (index > 0) {
+                    HorizontalDivider()
+                }
+                TransferRow(
+                    record = rec,
+                    onCancel = { onCancel(rec.transferId) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TransferRow(
+    record: TransferRecord,
+    onCancel: () -> Unit,
+) {
+    val directionPrefix = if (record.direction == "phone_to_desktop") "↑" else "↓"
+    val displayName = record.savedName.ifBlank { record.filename }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "$directionPrefix $displayName",
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (record.isActive) {
+                TextButton(onClick = onCancel) {
+                    Text("Cancel")
+                }
+            }
+        }
+
+        if (record.isActive) {
+            if (record.sizeBytes > 0L) {
+                val progress = (record.bytesTransferred.toFloat() / record.sizeBytes.toFloat())
+                    .coerceIn(0f, 1f)
+                LinearProgressIndicator(
+                    progress = { progress },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text(
+                    text = if (record.state == TransferRecord.STATE_PENDING) {
+                        "Waiting… (${formatTransferBytes(record.sizeBytes)})"
+                    } else {
+                        "${formatTransferBytes(record.bytesTransferred)} / ${formatTransferBytes(record.sizeBytes)}"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            } else {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                Text(
+                    text = if (record.state == TransferRecord.STATE_PENDING) "Waiting…" else "Transferring…",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        } else {
+            val statusText = when (record.state) {
+                TransferRecord.STATE_COMPLETED -> {
+                    if (record.direction == "phone_to_desktop") {
+                        "Sent • ${formatTransferBytes(record.bytesTransferred)}"
+                    } else {
+                        "Saved to Download/PhoneLink • ${formatTransferBytes(record.bytesTransferred)}"
+                    }
+                }
+                TransferRecord.STATE_FAILED -> {
+                    if (record.error.isNotBlank()) "Failed: ${record.error}" else "Failed"
+                }
+                TransferRecord.STATE_CANCELLED -> {
+                    if (record.error.isNotBlank() && record.error != "user_cancelled") {
+                        "Cancelled (${record.error})"
+                    } else {
+                        "Cancelled"
+                    }
+                }
+                else -> record.state
+            }
+            Text(
+                text = statusText,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (record.state == TransferRecord.STATE_FAILED) {
+                    MaterialTheme.colorScheme.error
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+private fun formatTransferBytes(bytes: Long): String = when {
+    bytes < 1_024L -> "$bytes B"
+    bytes < 1_048_576L -> "${bytes / 1_024L} KB"
+    bytes < 1_073_741_824L -> String.format(Locale.US, "%.1f MB", bytes / 1_048_576.0)
+    else -> String.format(Locale.US, "%.2f GB", bytes / 1_073_741_824.0)
 }

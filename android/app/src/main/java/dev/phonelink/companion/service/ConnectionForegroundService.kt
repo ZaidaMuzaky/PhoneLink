@@ -5,12 +5,20 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ClipData
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.AssetFileDescriptor
 import android.net.Network
+import android.net.Uri
+import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.provider.OpenableColumns
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -24,6 +32,7 @@ import dev.phonelink.companion.media.MediaSessionBridge
 import dev.phonelink.companion.net.ConnectionState
 import dev.phonelink.companion.net.ControlClient
 import dev.phonelink.companion.net.DiscoveryClient
+import dev.phonelink.companion.net.TransferClient
 import dev.phonelink.companion.notifications.AppCatalogProvider
 import dev.phonelink.companion.notifications.NotificationBridge
 import dev.phonelink.companion.notifications.NotificationBridgeEvent
@@ -38,6 +47,7 @@ import dev.phonelink.companion.protocol.NotificationFilterUpdatePayload
 import dev.phonelink.companion.protocol.NotificationPostPayload
 import dev.phonelink.companion.protocol.NotificationReplyPayload
 import dev.phonelink.companion.protocol.NotificationSyncPayload
+import dev.phonelink.companion.protocol.Phase2Plan1Limits
 import dev.phonelink.companion.protocol.QuickTogglePayload
 import dev.phonelink.companion.protocol.ScreenConfigPayload
 import dev.phonelink.companion.protocol.ScreenStartPayload
@@ -47,6 +57,18 @@ import dev.phonelink.companion.screen.ScreenCaptureForegroundService
 import dev.phonelink.companion.screen.ScreenSessionBridge
 import dev.phonelink.companion.screen.ScreenSessionEvent
 import dev.phonelink.companion.security.IdentityStore
+import dev.phonelink.companion.transfer.AndroidMediaStoreStorage
+import dev.phonelink.companion.transfer.TransferBridge
+import dev.phonelink.companion.transfer.TransferConnector
+import dev.phonelink.companion.transfer.TransferManager
+import dev.phonelink.companion.transfer.TransferNaming
+import dev.phonelink.companion.transfer.TransferRecord
+import dev.phonelink.companion.transfer.TransferSource
+import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.util.Locale
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -79,9 +101,15 @@ class ConnectionForegroundService : Service() {
     private lateinit var mediaSessionBridge: MediaSessionBridge
     private lateinit var notificationFilterStore: NotificationFilterStore
     private lateinit var appCatalogProvider: AppCatalogProvider
+    private lateinit var transferClient: TransferClient
+    private lateinit var transferManager: TransferManager
 
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val snapshotPushMutex = Mutex()
     private val screenConfigLock = Any()
+    private val transferNotifLock = Any()
+    @Volatile
+    private var currentActiveNetwork: Network? = null
     @Volatile
     private var latestScreenConfig: ScreenConfigPayload = ScreenConfigPayload.IDLE
     private var connectionLoopJob: Job? = null
@@ -102,6 +130,19 @@ class ConnectionForegroundService : Service() {
         deviceStatusMonitor.start()
         mediaSessionBridge.start()
         controlClient = ControlClient(identityStore, onMessage = ::handleIncomingMessage)
+        transferClient = TransferClient(identityStore)
+        transferManager = TransferManager(
+            connector = TransferConnector { transferId ->
+                transferClient.connect(transferId, currentActiveNetwork)
+            },
+            storage = AndroidMediaStoreStorage(applicationContext),
+            sendControl = { envelope -> controlClient.send(envelope) },
+            onRecordUpdate = { rec ->
+                TransferBridge.update(rec)
+                updateTransferNotification()
+            },
+            scope = serviceScope,
+        )
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         createNotificationChannel()
         NotificationBridge.requestRebindIfNeeded(applicationContext)
@@ -126,6 +167,34 @@ class ConnectionForegroundService : Service() {
                 return START_NOT_STICKY
             }
 
+            ACTION_SEND_FILES -> {
+                promoteToForeground(currentConnectionStatusText())
+                if (!identityStore.isPaired()) {
+                    _connectionState.value = ConnectionState.Disconnected
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                ensureConnectionLoopRunning()
+                val uris = extractUrisFromIntent(intent)
+                if (uris.isEmpty()) {
+                    showToast("No supported files to send")
+                } else if (_connectionState.value !is ConnectionState.Connected) {
+                    showToast("Connect to desktop first to send files")
+                } else {
+                    enqueueOutgoingUris(uris)
+                }
+                return START_STICKY
+            }
+
+            ACTION_CANCEL_TRANSFER -> {
+                val transferId = intent.getStringExtra(EXTRA_TRANSFER_ID)
+                if (!transferId.isNullOrBlank()) {
+                    transferManager.cancelTransfer(transferId)
+                }
+                return START_STICKY
+            }
+
             ACTION_START, null -> {
                 promoteToForeground("Waiting for paired desktop…")
                 if (!identityStore.isPaired()) {
@@ -146,6 +215,7 @@ class ConnectionForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        currentActiveNetwork = null
         stopActiveSession()
         stopConnectionLoop()
         deviceStatusMonitor.stop()
@@ -167,6 +237,7 @@ class ConnectionForegroundService : Service() {
     }
 
     private suspend fun handleNetworkState(network: Network?) {
+        currentActiveNetwork = network
         if (network == null) {
             _connectionState.value = ConnectionState.Disconnected
             updateNotification("Waiting for Wi-Fi or VPN…")
@@ -526,6 +597,13 @@ class ConnectionForegroundService : Service() {
                     val event = InputEventPayload.fromJsonObject(envelope.payload)
                     AccessibilityInputBridge.dispatch(event)
                 }
+
+                MessageTypes.TRANSFER_OFFER,
+                MessageTypes.TRANSFER_ACCEPT,
+                MessageTypes.TRANSFER_CANCEL,
+                MessageTypes.TRANSFER_COMPLETE -> {
+                    transferManager.handleControlMessage(envelope)
+                }
             }
         }.onFailure { err ->
             if (err is CancellationException) throw err
@@ -584,10 +662,325 @@ class ConnectionForegroundService : Service() {
         connectionLoopJob = null
     }
 
+    private fun currentConnectionStatusText(): String = when (val state = _connectionState.value) {
+        is ConnectionState.Connected -> "Connected to ${state.hostName}"
+        is ConnectionState.Connecting -> "Connecting…"
+        else -> "Waiting for paired desktop…"
+    }
+
+    private fun extractUrisFromIntent(intent: Intent): List<Uri> {
+        val seen = LinkedHashSet<Uri>()
+        intent.clipData?.let { clip ->
+            for (i in 0 until clip.itemCount) {
+                clip.getItemAt(i)?.uri?.let { uri ->
+                    if (isSupportedTransferUri(uri)) seen.add(uri)
+                }
+            }
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra(Intent.EXTRA_STREAM) as? Uri
+            }
+        }.getOrNull()?.let { uri ->
+            if (isSupportedTransferUri(uri)) seen.add(uri)
+        }
+        runCatching {
+            val list = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
+            }
+            list?.forEach { uri ->
+                if (uri != null && isSupportedTransferUri(uri)) seen.add(uri)
+            }
+        }
+        return ArrayList(seen)
+    }
+
+    private fun isSupportedTransferUri(uri: Uri): Boolean {
+        val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return false
+        return scheme == "content" || scheme == "file"
+    }
+
+    private sealed interface SourceResolution {
+        data class Resolved(val source: TransferSource) : SourceResolution
+        data class Unreadable(val filename: String) : SourceResolution
+        data class TooLarge(val filename: String, val mimeType: String, val sizeBytes: Long) : SourceResolution
+    }
+
+    private fun enqueueOutgoingUris(uris: List<Uri>) {
+        serviceScope.launch {
+            var skippedUnreadable = 0
+            var skippedTooLarge = 0
+            for (uri in uris) {
+                when (val resolution = resolveTransferSource(uri)) {
+                    is SourceResolution.Unreadable -> {
+                        skippedUnreadable++
+                        TransferBridge.update(
+                            TransferRecord(
+                                transferId = "tx-err-${UUID.randomUUID().toString().replace("-", "")}",
+                                direction = "phone_to_desktop",
+                                purpose = "file",
+                                filename = resolution.filename,
+                                mimeType = "",
+                                sizeBytes = 0L,
+                                bytesTransferred = 0L,
+                                state = TransferRecord.STATE_FAILED,
+                                error = "unreadable_file",
+                            ),
+                        )
+                    }
+
+                    is SourceResolution.TooLarge -> {
+                        skippedTooLarge++
+                        TransferBridge.update(
+                            TransferRecord(
+                                transferId = "tx-err-${UUID.randomUUID().toString().replace("-", "")}",
+                                direction = "phone_to_desktop",
+                                purpose = "file",
+                                filename = resolution.filename,
+                                mimeType = resolution.mimeType,
+                                sizeBytes = resolution.sizeBytes,
+                                bytesTransferred = 0L,
+                                state = TransferRecord.STATE_FAILED,
+                                error = "too_large",
+                            ),
+                        )
+                    }
+
+                    is SourceResolution.Resolved -> {
+                        val source = resolution.source
+                        runCatching {
+                            transferManager.enqueueOutgoing(source, purpose = "file")
+                        }.onFailure { err ->
+                            skippedUnreadable++
+                            TransferBridge.update(
+                                TransferRecord(
+                                    transferId = "tx-err-${UUID.randomUUID().toString().replace("-", "")}",
+                                    direction = "phone_to_desktop",
+                                    purpose = "file",
+                                    filename = source.filename,
+                                    mimeType = source.mimeType,
+                                    sizeBytes = source.sizeBytes,
+                                    bytesTransferred = 0L,
+                                    state = TransferRecord.STATE_FAILED,
+                                    error = err.message ?: "enqueue_failed",
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+            when {
+                skippedTooLarge > 0 && skippedUnreadable == 0 ->
+                    showToast("Skipped $skippedTooLarge file(s) over 4 GiB limit")
+                skippedUnreadable > 0 && skippedTooLarge == 0 ->
+                    showToast("Skipped $skippedUnreadable unreadable file(s)")
+                skippedUnreadable > 0 && skippedTooLarge > 0 ->
+                    showToast("Skipped $skippedUnreadable unreadable and $skippedTooLarge oversized file(s)")
+            }
+        }
+    }
+
+    private fun resolveTransferSource(uri: Uri): SourceResolution {
+        val resolver = applicationContext.contentResolver
+        var displayName: String? = null
+        var queriedSize: Long = -1L
+
+        runCatching {
+            resolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+                        displayName = cursor.getString(nameIdx)
+                    }
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                        queriedSize = cursor.getLong(sizeIdx)
+                    }
+                }
+            }
+        }
+
+        val isFileScheme = uri.scheme.equals("file", ignoreCase = true)
+        val rawName: String = displayName?.takeIf { it.isNotBlank() }
+            ?: (if (isFileScheme) uri.path?.let { File(it).name } else null)
+            ?: uri.lastPathSegment
+            ?: "file"
+        val filename = TransferNaming.sanitizeFilename(rawName, fallback = "file")
+
+        val mimeType = runCatching { resolver.getType(uri) }.getOrNull().orEmpty()
+
+        val maxBytes = Phase2Plan1Limits.MAX_BYTES_FILE
+        var sizeBytes = queriedSize
+        if (sizeBytes < 0L && isFileScheme && uri.path != null) {
+            sizeBytes = runCatching {
+                val f = File(uri.path!!)
+                if (f.isFile) f.length() else -1L
+            }.getOrDefault(-1L)
+        }
+        if (sizeBytes < 0L) {
+            sizeBytes = runCatching {
+                resolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                    val len = afd.length
+                    if (len != AssetFileDescriptor.UNKNOWN_LENGTH && len >= 0L) len else -1L
+                } ?: -1L
+            }.getOrDefault(-1L)
+        }
+        if (sizeBytes < 0L) {
+            val counted = countStreamBytes(uri, maxBytes)
+            when {
+                counted == null -> return SourceResolution.Unreadable(filename)
+                counted == STREAM_TOO_LARGE -> return SourceResolution.TooLarge(filename, mimeType, maxBytes + 1L)
+                else -> sizeBytes = counted
+            }
+        } else {
+            if (sizeBytes > maxBytes) {
+                return SourceResolution.TooLarge(filename, mimeType, sizeBytes)
+            }
+            // Verify readability before enqueuing
+            val readable = runCatching {
+                resolver.openInputStream(uri)?.use { true } ?: false
+            }.getOrDefault(false)
+            if (!readable) return SourceResolution.Unreadable(filename)
+        }
+
+        val source = object : TransferSource {
+            override val filename: String = filename
+            override val mimeType: String = mimeType
+            override val sizeBytes: Long = sizeBytes
+            override val photoId: String = ""
+            override fun openInputStream(): InputStream =
+                resolver.openInputStream(uri)
+                    ?: throw IOException("Unable to open stream for $uri")
+        }
+        return SourceResolution.Resolved(source)
+    }
+
+    private fun countStreamBytes(uri: Uri, maxBytes: Long): Long? = runCatching {
+        applicationContext.contentResolver.openInputStream(uri)?.use { input ->
+            val buf = ByteArray(16_384)
+            var total = 0L
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                total += n.toLong()
+                if (total > maxBytes) return@use STREAM_TOO_LARGE
+            }
+            total
+        }
+    }.getOrNull()
+
+    private fun updateTransferNotification() {
+        synchronized(transferNotifLock) {
+            if (!::notificationManager.isInitialized) return
+            val active = TransferBridge.transfers.value.filter { it.isActive }
+            if (active.isEmpty()) {
+                runCatching { notificationManager.cancel(TRANSFER_NOTIF_ID) }
+                return
+            }
+
+            val launchIntent = Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val contentIntent = PendingIntent.getActivity(
+                this,
+                TRANSFER_NOTIF_ID,
+                launchIntent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+
+            val smallIcon = if (active.size == 1 && active[0].direction == "desktop_to_phone") {
+                android.R.drawable.stat_sys_download
+            } else {
+                android.R.drawable.stat_sys_upload
+            }
+
+            val builder = NotificationCompat.Builder(this, CHANNEL_TRANSFERS_ID)
+                .setSmallIcon(smallIcon)
+                .setContentIntent(contentIntent)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+
+            if (active.size == 1) {
+                val item = active[0]
+                val verb = if (item.direction == "phone_to_desktop") "Sending" else "Receiving"
+                builder.setContentTitle("$verb ${item.filename}")
+                if (item.sizeBytes > 0L) {
+                    val pct = ((item.bytesTransferred * 100L) / item.sizeBytes).toInt().coerceIn(0, 100)
+                    builder.setProgress(100, pct, false)
+                    builder.setContentText(
+                        "${formatByteCount(item.bytesTransferred)} / ${formatByteCount(item.sizeBytes)}",
+                    )
+                } else {
+                    builder.setProgress(0, 0, true)
+                    builder.setContentText("Starting…")
+                }
+            } else {
+                val totalBytes = active.sumOf { it.sizeBytes.coerceAtLeast(0L) }
+                val transferredBytes = active.sumOf { it.bytesTransferred.coerceAtLeast(0L) }
+                builder.setContentTitle("Transferring ${active.size} files")
+                if (totalBytes > 0L) {
+                    val pct = ((transferredBytes * 100L) / totalBytes).toInt().coerceIn(0, 100)
+                    builder.setProgress(100, pct, false)
+                    builder.setContentText(
+                        "${formatByteCount(transferredBytes)} / ${formatByteCount(totalBytes)}",
+                    )
+                } else {
+                    builder.setProgress(0, 0, true)
+                    builder.setContentText("${active.size} active transfers")
+                }
+            }
+
+            runCatching {
+                notificationManager.notify(TRANSFER_NOTIF_ID, builder.build())
+            }
+        }
+    }
+
+    private fun cancelTransferNotification() {
+        synchronized(transferNotifLock) {
+            if (::notificationManager.isInitialized) {
+                runCatching {
+                    notificationManager.cancel(TRANSFER_NOTIF_ID)
+                }
+            }
+        }
+    }
+
+    private fun showToast(message: String) {
+        mainHandler.post {
+            Toast.makeText(applicationContext, message, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun formatByteCount(bytes: Long): String = when {
+        bytes < 1_024L -> "$bytes B"
+        bytes < 1_048_576L -> "${bytes / 1_024L} KB"
+        bytes < 1_073_741_824L -> String.format(Locale.US, "%.1f MB", bytes / 1_048_576.0)
+        else -> String.format(Locale.US, "%.2f GB", bytes / 1_073_741_824.0)
+    }
+
     private fun stopActiveSession() {
         activeSessionJob?.cancel()
         activeSessionJob = null
         cancelCapturePromptNotification()
+        if (::transferManager.isInitialized) {
+            transferManager.cancelAll("disconnected")
+        }
+        cancelTransferNotification()
         if (ScreenSessionBridge.isStreaming.value) {
             ScreenSessionBridge.requestStop("disconnected")
         }
@@ -612,8 +1005,17 @@ class ConnectionForegroundService : Service() {
         ).apply {
             description = "Prompts you to approve screen sharing requested from your desktop"
         }
+        val transfersChannel = NotificationChannel(
+            CHANNEL_TRANSFERS_ID,
+            "File Transfers",
+            NotificationManager.IMPORTANCE_LOW,
+        ).apply {
+            description = "Shows active file transfer progress"
+            setShowBadge(false)
+        }
         notificationManager.createNotificationChannel(channel)
         notificationManager.createNotificationChannel(capturePromptChannel)
+        notificationManager.createNotificationChannel(transfersChannel)
     }
 
     private fun promoteToForeground(statusText: String) {
@@ -657,13 +1059,19 @@ class ConnectionForegroundService : Service() {
         const val ACTION_START = "dev.phonelink.companion.action.START"
         const val ACTION_DISCONNECT = "dev.phonelink.companion.action.DISCONNECT"
         const val ACTION_UNPAIR = "dev.phonelink.companion.action.UNPAIR"
+        const val ACTION_SEND_FILES = "dev.phonelink.companion.action.SEND_FILES"
+        const val ACTION_CANCEL_TRANSFER = "dev.phonelink.companion.action.CANCEL_TRANSFER"
+        const val EXTRA_TRANSFER_ID = "transfer_id"
 
         const val CHANNEL_ID = "phonelink_connection"
         const val CAPTURE_PROMPT_CHANNEL_ID = "phonelink_capture_prompt"
+        const val CHANNEL_TRANSFERS_ID = "phonelink_transfers"
         const val NOTIF_ID = 1001
+        const val TRANSFER_NOTIF_ID = 1004
 
         private const val INITIAL_BACKOFF_MS = 2_000L
         private const val MAX_BACKOFF_MS = 30_000L
+        private const val STREAM_TOO_LARGE = -2L
 
         private val _connectionState =
             MutableStateFlow<ConnectionState>(ConnectionState.Disconnected)
@@ -688,6 +1096,30 @@ class ConnectionForegroundService : Service() {
             _connectionState.value = ConnectionState.Disconnected
             val intent = Intent(context, ConnectionForegroundService::class.java).apply {
                 action = ACTION_UNPAIR
+            }
+            runCatching { context.startService(intent) }
+        }
+
+        fun sendFiles(context: Context, uris: List<Uri>) {
+            if (uris.isEmpty()) return
+            val clip = ClipData.newRawUri("PhoneLink files", uris.first()).apply {
+                for (i in 1 until uris.size) {
+                    addItem(ClipData.Item(uris[i]))
+                }
+            }
+            val intent = Intent(context, ConnectionForegroundService::class.java).apply {
+                action = ACTION_SEND_FILES
+                clipData = clip
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun cancelTransfer(context: Context, transferId: String) {
+            if (transferId.isBlank()) return
+            val intent = Intent(context, ConnectionForegroundService::class.java).apply {
+                action = ACTION_CANCEL_TRANSFER
+                putExtra(EXTRA_TRANSFER_ID, transferId)
             }
             runCatching { context.startService(intent) }
         }
