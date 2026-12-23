@@ -187,6 +187,7 @@ class PhoneLinkApp(Adw.Application):
             send_control=self._send_control_async,
             on_update=self._on_transfer_update,
             on_completed=self._on_transfer_completed,
+            on_offer_rejected=self._on_transfer_offer_rejected,
         )
         self._transfer_manager.register_purpose_handler(
             "photo",
@@ -725,6 +726,10 @@ class PhoneLinkApp(Adw.Application):
         GLib.idle_add(self._handle_transfer_update_on_main, record)
 
     def _handle_transfer_update_on_main(self, record: TransferRecord) -> bool:
+        if record.purpose == "photo":
+            if record.state in ("failed", "cancelled"):
+                self._handle_photo_transfer_completed_on_main(record)
+            return False
         if record.purpose != "file":
             return False
         self._store.upsert_transfer(record)
@@ -923,6 +928,35 @@ class PhoneLinkApp(Adw.Application):
                 self._pending_copy_photo_ids.discard(photo_id)
                 self._pending_save_photo_ids.discard(photo_id)
         return photo_id, pending_copy, pending_save
+
+    def _on_transfer_offer_rejected(self, offer: TransferOffer, reason: str) -> None:
+        if offer.purpose != "photo":
+            return
+        GLib.idle_add(
+            self._handle_photo_offer_rejected_on_main,
+            offer.transfer_id,
+            offer.photo_id,
+            reason,
+        )
+
+    def _handle_photo_offer_rejected_on_main(
+        self,
+        transfer_id: str,
+        offer_photo_id: str,
+        reason: str,
+    ) -> bool:
+        photo_id, _pending_copy, _pending_save = self._pop_photo_download(transfer_id)
+        if photo_id is None and offer_photo_id:
+            with self._photo_download_lock:
+                tid = self._photo_download_by_photo_id.pop(offer_photo_id, None)
+                if tid is not None:
+                    self._photo_download_by_tid.pop(tid, None)
+                self._pending_copy_photo_ids.discard(offer_photo_id)
+                self._pending_save_photo_ids.discard(offer_photo_id)
+            photo_id = offer_photo_id
+        if photo_id is not None and self._main_window is not None:
+            self._main_window.on_photo_download_failed(photo_id, reason or "rejected")
+        return False
 
     def _handle_photo_download_rejected_on_main(self, transfer_id: str, reason: str) -> bool:
         photo_id, _pending_copy, _pending_save = self._pop_photo_download(transfer_id)
@@ -1177,7 +1211,12 @@ class PhoneLinkApp(Adw.Application):
             return
         with self._photo_download_lock:
             self._pending_copy_photo_ids.add(photo.photo_id)
-        self._start_photo_download(photo.photo_id)
+        if not self._start_photo_download(photo.photo_id):
+            with self._photo_download_lock:
+                self._pending_copy_photo_ids.discard(photo.photo_id)
+            cached = self._photo_cache.get(photo.photo_id)
+            if cached is not None:
+                self._perform_copy_photo(cached)
 
     def _open_save_photo_dialog(self, photo: PhotoItem, src_path: Path) -> None:
         try:
@@ -1220,11 +1259,15 @@ class PhoneLinkApp(Adw.Application):
             return
         with self._photo_download_lock:
             self._pending_save_photo_ids.add(photo.photo_id)
-        self._start_photo_download(photo.photo_id)
+        if not self._start_photo_download(photo.photo_id):
+            with self._photo_download_lock:
+                self._pending_save_photo_ids.discard(photo.photo_id)
+            cached = self._photo_cache.get(photo.photo_id)
+            if cached is not None:
+                self._open_save_photo_dialog(photo, cached)
 
     def _on_drag_unready_photo(self, photo: PhotoItem) -> None:
-        self._start_photo_download(photo.photo_id)
-        if self._main_window is not None:
+        if self._start_photo_download(photo.photo_id) and self._main_window is not None:
             self._main_window.show_toast("Downloading photo… drag again when ready")
 
     async def _on_connection_change(self, connected: bool, device_id: str | None) -> None:

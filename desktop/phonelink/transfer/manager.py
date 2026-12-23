@@ -138,6 +138,7 @@ class TransferManager:
         send_control: Callable[[dict], Awaitable[None]],
         on_update: Callable[[TransferRecord], None],
         on_completed: Callable[[TransferRecord], None] | None = None,
+        on_offer_rejected: Callable[[TransferOffer, str], None] | None = None,
         max_concurrent: int = 4,
         chunk_bytes: int = DEFAULT_TRANSFER_CHUNK_BYTES,
         idle_timeout: float = 60.0,
@@ -153,6 +154,7 @@ class TransferManager:
         self._send_control = send_control
         self._on_update = on_update
         self._on_completed = on_completed
+        self._on_offer_rejected = on_offer_rejected
         self._max_concurrent = max_concurrent
         self._chunk_bytes = chunk_bytes
         self._idle_timeout = idle_timeout
@@ -302,6 +304,13 @@ class TransferManager:
             return True
         return False
 
+    async def _reject_offer(self, offer: TransferOffer, reason: str) -> None:
+        await self._safe_send_control(
+            build_transfer_accept(offer.transfer_id, False, reason)
+        )
+        if self._on_offer_rejected is not None:
+            self._on_offer_rejected(offer, reason)
+
     async def _handle_offer(self, payload: object) -> None:
         try:
             offer = parse_transfer_offer(payload)
@@ -315,12 +324,11 @@ class TransferManager:
             return
 
         if offer.direction != "phone_to_desktop":
-            await self._safe_send_control(
-                build_transfer_accept(offer.transfer_id, False, "unsupported")
-            )
+            await self._reject_offer(offer, "unsupported")
             return
 
         if offer.transfer_id in self._entries or offer.transfer_id in self._pending_incoming_ids:
+            # Duplicate transfer_id: reject peer offer without tearing down the live transfer.
             await self._safe_send_control(
                 build_transfer_accept(offer.transfer_id, False, "rejected")
             )
@@ -328,22 +336,16 @@ class TransferManager:
 
         handler = self._handlers.get(offer.purpose)
         if handler is None:
-            await self._safe_send_control(
-                build_transfer_accept(offer.transfer_id, False, "unsupported")
-            )
+            await self._reject_offer(offer, "unsupported")
             return
 
         max_allowed = TRANSFER_MAX_BYTES_BY_PURPOSE.get(offer.purpose)
         if max_allowed is None or offer.size_bytes > max_allowed:
-            await self._safe_send_control(
-                build_transfer_accept(offer.transfer_id, False, "too_large")
-            )
+            await self._reject_offer(offer, "too_large")
             return
 
         if self._active_incoming >= self._max_concurrent:
-            await self._safe_send_control(
-                build_transfer_accept(offer.transfer_id, False, "busy")
-            )
+            await self._reject_offer(offer, "busy")
             return
 
         # Reserve both the transfer_id and the incoming concurrency slot before awaiting
@@ -355,24 +357,18 @@ class TransferManager:
         except OSError:
             self._pending_incoming_ids.discard(offer.transfer_id)
             self._active_incoming = max(0, self._active_incoming - 1)
-            await self._safe_send_control(
-                build_transfer_accept(offer.transfer_id, False, "storage_error")
-            )
+            await self._reject_offer(offer, "storage_error")
             return
         except Exception:
             self._pending_incoming_ids.discard(offer.transfer_id)
             self._active_incoming = max(0, self._active_incoming - 1)
-            await self._safe_send_control(
-                build_transfer_accept(offer.transfer_id, False, "rejected")
-            )
+            await self._reject_offer(offer, "rejected")
             return
 
         if prepared is None:
             self._pending_incoming_ids.discard(offer.transfer_id)
             self._active_incoming = max(0, self._active_incoming - 1)
-            await self._safe_send_control(
-                build_transfer_accept(offer.transfer_id, False, "rejected")
-            )
+            await self._reject_offer(offer, "rejected")
             return
 
         part_path, final_label = prepared  # type: ignore[misc]

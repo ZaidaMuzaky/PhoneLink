@@ -769,3 +769,107 @@ def test_disconnect_resets_photos_cancels_timer_clears_tracking_and_cleans_parts
         assert app._pending_copy_photo_ids == set()
         assert app._pending_save_photo_ids == set()
         assert not part_file.exists()
+
+
+def test_mid_stream_photo_failure_and_cancel_via_on_transfer_update():
+    with _make_app() as (_app_mod, app, win, server, _adapter, local_idle, _timers, _cancelled, _notifs, _tmp):
+        # Test failed state emitted only via on_transfer_update.
+        p_fail = _sample_photo("201")
+        app._on_open_photo(p_fail)
+        tid_fail = server.sent_messages[-1]["payload"]["transfer_id"]
+        app._on_transfer_update(
+            TransferRecord(
+                transfer_id=tid_fail,
+                direction="phone_to_desktop",
+                purpose="photo",
+                filename=p_fail.filename,
+                mime_type=p_fail.mime_type,
+                size_bytes=p_fail.size_bytes,
+                state="failed",
+                error="checksum_mismatch",
+            )
+        )
+        _drain_idle(local_idle)
+        assert ("201", "checksum_mismatch") in win.photo_failed
+        assert "201" not in app._photo_download_by_photo_id
+        assert tid_fail not in app._photo_download_by_tid
+        assert app._store.transfers == []
+        assert win.transfer_updates == []
+
+        # Test cancelled state emitted only via on_transfer_update.
+        p_cancel = _sample_photo("202")
+        app._on_open_photo(p_cancel)
+        tid_cancel = server.sent_messages[-1]["payload"]["transfer_id"]
+        app._on_transfer_update(
+            TransferRecord(
+                transfer_id=tid_cancel,
+                direction="phone_to_desktop",
+                purpose="photo",
+                filename=p_cancel.filename,
+                mime_type=p_cancel.mime_type,
+                size_bytes=p_cancel.size_bytes,
+                state="cancelled",
+                error="user_cancelled",
+            )
+        )
+        _drain_idle(local_idle)
+        assert ("202", "user_cancelled") in win.photo_failed
+        assert "202" not in app._photo_download_by_photo_id
+        assert tid_cancel not in app._photo_download_by_tid
+        assert app._store.transfers == []
+
+
+def test_local_offer_busy_rejection_unblocks_photo_download():
+    with _make_app() as (_app_mod, app, win, server, _adapter, local_idle, _timers, _cancelled, _notifs, _tmp):
+        # Saturate max_concurrent=4 incoming slots with 4 prefetch photo offers.
+        async def _saturate() -> None:
+            for idx in range(4):
+                offer = build_transfer_offer(
+                    f"tx-fill-{idx}",
+                    "phone_to_desktop",
+                    "photo",
+                    f"fill_{idx}.jpg",
+                    "image/jpeg",
+                    len(VALID_JPEG_BYTES),
+                    photo_id=f"fill-{idx}",
+                )
+                await app._on_message(offer)
+
+        asyncio.run(_saturate())
+        _drain_idle(local_idle)
+
+        # Open a 5th photo and have Android offer it -> TransferManager rejects as busy.
+        photo5 = _sample_photo("505")
+        app._on_open_photo(photo5)
+        tid5 = server.sent_messages[-1]["payload"]["transfer_id"]
+        offer5 = build_transfer_offer(
+            tid5,
+            "phone_to_desktop",
+            "photo",
+            photo5.filename,
+            photo5.mime_type,
+            photo5.size_bytes,
+            photo_id=photo5.photo_id,
+        )
+        asyncio.run(app._on_message(offer5))
+        _drain_idle(local_idle)
+
+        assert win.photo_failed == [("505", "busy")]
+        assert "505" not in app._photo_download_by_photo_id
+        assert tid5 not in app._photo_download_by_tid
+
+
+def test_drag_unready_disconnected_does_not_toast_downloading():
+    with _make_app() as (_app_mod, app, win, server, _adapter, _local_idle, _timers, _cancelled, _notifs, _tmp):
+        app._connected = False
+        app._on_drag_unready_photo(_sample_photo("303"))
+        assert server.sent_messages == []
+        assert all("Downloading photo" not in msg for msg in win.toasts)
+        assert win.photo_failed == [("303", "disconnected")]
+
+        # Also verify on_copy_photo / on_save_photo do not leave stale pending IDs when disconnected.
+        app._on_copy_photo(_sample_photo("304"))
+        app._on_save_photo(_sample_photo("305"))
+        assert app._pending_copy_photo_ids == set()
+        assert app._pending_save_photo_ids == set()
+
