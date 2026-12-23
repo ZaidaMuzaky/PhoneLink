@@ -16,6 +16,7 @@ object Phase2Plan3Limits {
     const val THUMB_DIM_MIN: Int = 96
     const val THUMB_DIM_MAX: Int = 512
     const val THUMB_MAX_BYTES: Int = 49_152
+    const val THUMB_MAX_B64_CHARS: Int = ((THUMB_MAX_BYTES + 2) / 3) * 4
 
     val THUMB_ERRORS: Set<String> = setOf("", "not_found", "permission_denied", "decode_error")
     val CHANGED_REASONS: Set<String> = setOf("media_store_changed", "permission_changed")
@@ -139,6 +140,11 @@ data class PhotosListResponsePayload(
     val hasMore: Boolean,
 ) {
     fun validate() {
+        if (photos.size > Phase2Plan3Limits.LIST_LIMIT_MAX) {
+            throw ProtocolException(
+                "Field 'photos' exceeds ${Phase2Plan3Limits.LIST_LIMIT_MAX} items, got ${photos.size}",
+            )
+        }
         photos.forEach { it.validate() }
         if (nextCursor.isNotEmpty() && !Phase2Plan3Limits.isValidCursor(nextCursor)) {
             throw ProtocolException("Invalid next_cursor '$nextCursor'")
@@ -418,6 +424,11 @@ private fun validateThumbnailB64(dataB64: String, error: String) {
         return
     }
     if (dataB64.isEmpty()) return
+    if (dataB64.length > Phase2Plan3Limits.THUMB_MAX_B64_CHARS) {
+        throw ProtocolException(
+            "Field 'data_b64' encoded length ${dataB64.length} exceeds ${Phase2Plan3Limits.THUMB_MAX_B64_CHARS} chars",
+        )
+    }
     val decoded = try {
         Base64.getDecoder().decode(dataB64)
     } catch (e: IllegalArgumentException) {

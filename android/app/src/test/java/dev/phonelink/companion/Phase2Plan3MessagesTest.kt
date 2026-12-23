@@ -217,6 +217,21 @@ class Phase2Plan3MessagesTest {
             Json.parseToJsonElement("""{"limit":100,"cursor":"0:0"}""").jsonObject,
         ).limit)
         val ids20 = (1..20).map { it.toString() }
+        val items100 = (1..Phase2Plan3Limits.LIST_LIMIT_MAX).map { i ->
+            PhotoItemPayload(i.toString(), "p$i.jpg", "image/jpeg", 0, 0, 0, 0)
+        }
+        val items101 = items100 + PhotoItemPayload("101", "p101.jpg", "image/jpeg", 0, 0, 0, 0)
+        assertEquals(
+            Phase2Plan3Limits.LIST_LIMIT_MAX,
+            PhotosListResponsePayload(true, false, items100, "", false)
+                .toJsonObject().getValue("photos").jsonArray.size,
+        )
+        assertEquals(
+            Phase2Plan3Limits.LIST_LIMIT_MAX,
+            PhotosListResponsePayload.fromJsonObject(
+                PhotosListResponsePayload(true, false, items100, "", false).toJsonObject(),
+            ).photos.size,
+        )
         assertEquals(20, PhotoThumbnailRequestPayload(ids20, 96).toJsonObject().getValue("photo_ids").jsonArray.size)
         assertEquals(512, PhotoThumbnailRequestPayload(listOf("1"), 512).maxDim)
 
@@ -265,6 +280,19 @@ class Phase2Plan3MessagesTest {
             "bad next_cursor" to {
                 PhotosListResponsePayload(true, false, emptyList(), "bad", false).toJsonObject()
             },
+            "photos_list_response 101 items" to {
+                PhotosListResponsePayload(true, false, items101, "", false).toJsonObject()
+            },
+            "photos_list_response 101 items fromJsonObject" to {
+                val arrJson = items101.joinToString(",") {
+                    """{"photo_id":"${it.photoId}","filename":"${it.filename}","mime_type":"image/jpeg","size_bytes":0,"width":0,"height":0,"date_taken_ms":0}"""
+                }
+                PhotosListResponsePayload.fromJsonObject(
+                    Json.parseToJsonElement(
+                        """{"permission_granted":true,"partial_access":false,"photos":[$arrJson],"next_cursor":"","has_more":false}""",
+                    ).jsonObject,
+                )
+            },
             "thumb empty ids" to { PhotoThumbnailRequestPayload(emptyList(), 256).toJsonObject() },
             "thumb 21 ids" to { PhotoThumbnailRequestPayload(ids20 + "21", 256).toJsonObject() },
             "thumb blank id" to { PhotoThumbnailRequestPayload(listOf("  "), 256).toJsonObject() },
@@ -272,6 +300,16 @@ class Phase2Plan3MessagesTest {
             "thumb dim 513" to { PhotoThumbnailRequestPayload(listOf("1"), 513).toJsonObject() },
             "thumb over 49152 bytes" to {
                 PhotoThumbnailResponsePayload("42", "image/jpeg", 10, 10, overB64, "").toJsonObject()
+            },
+            "thumb over max b64 chars pre-decode" to {
+                PhotoThumbnailResponsePayload(
+                    "42",
+                    "image/jpeg",
+                    10,
+                    10,
+                    "A".repeat(Phase2Plan3Limits.THUMB_MAX_B64_CHARS + 4),
+                    "",
+                ).toJsonObject()
             },
             "thumb invalid base64" to {
                 PhotoThumbnailResponsePayload("42", "image/jpeg", 10, 10, "not!base64", "").toJsonObject()

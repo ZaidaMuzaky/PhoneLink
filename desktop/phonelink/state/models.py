@@ -1293,6 +1293,7 @@ PHOTO_THUMB_MAX_IDS = 20
 PHOTO_THUMB_DIM_MIN = 96
 PHOTO_THUMB_DIM_MAX = 512
 PHOTO_THUMB_MAX_BYTES = 49_152
+PHOTO_THUMB_MAX_B64_CHARS = ((PHOTO_THUMB_MAX_BYTES + 2) // 3) * 4
 
 PHASE2_PLAN3_MESSAGE_TYPES = frozenset({
     "photos_list_request",
@@ -1419,6 +1420,10 @@ def _validate_thumbnail_b64(data_b64: object, error: str) -> str:
         return data_b64
     if data_b64 == "":
         return data_b64
+    if len(data_b64) > PHOTO_THUMB_MAX_B64_CHARS:
+        raise ProtocolError(
+            f"Field 'data_b64' encoded length {len(data_b64)} exceeds {PHOTO_THUMB_MAX_B64_CHARS} chars"
+        )
     if not data_b64.isascii():
         raise ProtocolError("Field 'data_b64' must contain ASCII base64 characters")
     try:
@@ -1487,6 +1492,10 @@ def parse_photos_list_response(payload: object) -> PhotosListResponse:
     raw_photos = data.get("photos")
     if not isinstance(raw_photos, list):
         raise ProtocolError("Field 'photos' must be a JSON array")
+    if len(raw_photos) > PHOTOS_LIST_LIMIT_MAX:
+        raise ProtocolError(
+            f"Field 'photos' exceeds {PHOTOS_LIST_LIMIT_MAX} items, got {len(raw_photos)}"
+        )
     photos = tuple(parse_photo_item(entry) for entry in raw_photos)
     next_cursor = _validate_photo_cursor_or_empty(data.get("next_cursor"), "next_cursor")
     has_more = _require_bool(data, "has_more")
@@ -1576,6 +1585,10 @@ def build_photos_list_response(
         raise ProtocolError("Field 'partial_access' must be a boolean")
     if not isinstance(photos, (list, tuple)):
         raise ProtocolError("Field 'photos' must be a sequence")
+    if len(photos) > PHOTOS_LIST_LIMIT_MAX:
+        raise ProtocolError(
+            f"Field 'photos' exceeds {PHOTOS_LIST_LIMIT_MAX} items, got {len(photos)}"
+        )
     if type(has_more) is not bool:
         raise ProtocolError("Field 'has_more' must be a boolean")
     serialized_photos = [_validate_photo_item(item) for item in photos]

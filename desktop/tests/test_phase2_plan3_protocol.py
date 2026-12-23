@@ -250,6 +250,23 @@ def test_phase2_plan3_validation_bounds_and_rejections():
         "has_more": False,
     }
     assert parse_photos_list_response(good_resp).next_cursor == ""
+    photos_100 = [{**good_item, "photo_id": str(i)} for i in range(1, PHOTOS_LIST_LIMIT_MAX + 1)]
+    assert len(parse_photos_list_response({**good_resp, "photos": photos_100}).photos) == PHOTOS_LIST_LIMIT_MAX
+    photos_101 = photos_100 + [{**good_item, "photo_id": "101"}]
+    _expect_protocol_error(
+        lambda: parse_photos_list_response({**good_resp, "photos": photos_101}),
+        "photos_list_response 101 items",
+    )
+    _expect_protocol_error(
+        lambda: build_photos_list_response(
+            permission_granted=True,
+            partial_access=False,
+            photos=[PhotoItem(**item) for item in photos_101],
+            next_cursor="",
+            has_more=False,
+        ),
+        "build photos_list_response 101 items",
+    )
     _expect_protocol_error(
         lambda: parse_photos_list_response({**good_resp, "permission_granted": 1}),
         "non-bool permission_granted",
@@ -317,18 +334,19 @@ def test_phase2_plan3_validation_bounds_and_rejections():
     assert parse_photo_thumbnail_response(base_tresp).photo_id == "42"
     for err in ("not_found", "permission_denied", "decode_error"):
         assert parse_photo_thumbnail_response({**base_tresp, "mime_type": "", "width": 0, "height": 0, "data_b64": "", "error": err}).error == err
-    for bad_tresp in (
-        {**base_tresp, "photo_id": ""},
-        {**base_tresp, "width": -1},
-        {**base_tresp, "height": -1},
-        {**base_tresp, "width": True},
-        {**base_tresp, "data_b64": over_b64},
-        {**base_tresp, "data_b64": "not!base64"},
-        {**base_tresp, "data_b64": "YWJj\n"},
-        {**base_tresp, "error": "timeout", "data_b64": ""},
-        {**base_tresp, "error": "not_found", "data_b64": "YWJj"},
+    for label, bad_tresp in (
+        ("blank photo_id", {**base_tresp, "photo_id": ""}),
+        ("negative width", {**base_tresp, "width": -1}),
+        ("negative height", {**base_tresp, "height": -1}),
+        ("bool width", {**base_tresp, "width": True}),
+        ("over max bytes", {**base_tresp, "data_b64": over_b64}),
+        ("over max b64 chars pre-decode", {**base_tresp, "data_b64": "A" * (((PHOTO_THUMB_MAX_BYTES + 2) // 3) * 4 + 4)}),
+        ("invalid base64", {**base_tresp, "data_b64": "not!base64"}),
+        ("newline base64", {**base_tresp, "data_b64": "YWJj\n"}),
+        ("invalid error enum", {**base_tresp, "error": "timeout", "data_b64": ""}),
+        ("error with non-empty data", {**base_tresp, "error": "not_found", "data_b64": "YWJj"}),
     ):
-        _expect_protocol_error(lambda r=bad_tresp: parse_photo_thumbnail_response(r), f"thumb resp {bad_tresp['error']}")
+        _expect_protocol_error(lambda r=bad_tresp: parse_photo_thumbnail_response(r), f"thumb resp {label}")
     _expect_protocol_error(
         lambda: build_photo_thumbnail_response("42", "image/jpeg", 1, 1, over_b64, ""),
         "build thumb over max bytes",
