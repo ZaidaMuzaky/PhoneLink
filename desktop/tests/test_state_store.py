@@ -765,3 +765,275 @@ def test_clipboard_state_defaults_updates_and_disconnect_preservation():
     assert ev_disc.clipboard_changed is False
     assert store.clipboard_state == state
     assert store.auto_clipboard_sync is False
+
+
+JPEG_MAGIC = b"\xff\xd8\xff"
+
+
+def _make_jpeg_b64(size: int = 16) -> tuple[bytes, str]:
+    raw = JPEG_MAGIC + (b"\x01" * max(0, size - len(JPEG_MAGIC)))
+    return raw, base64.b64encode(raw).decode("ascii")
+
+
+def _photo_item(photo_id: str, filename: str | None = None):
+    from phonelink.state.models import PhotoItem
+
+    return PhotoItem(
+        photo_id=photo_id,
+        filename=filename or f"{photo_id}.jpg",
+        mime_type="image/jpeg",
+        size_bytes=12345,
+        width=1080,
+        height=1920,
+        date_taken_ms=1733068800000,
+    )
+
+
+def test_photos_initial_defaults():
+    store = PhoneStateStore()
+    assert store.photos == []
+    assert store.photos_permission_granted is False
+    assert store.photos_partial_access is False
+    assert store.photos_next_cursor == ""
+    assert store.photos_has_more is False
+    assert store.photos_loaded is False
+    assert StoreEvents().photos_changed is False
+    assert StoreEvents().photo_thumbnail_ready is None
+    assert StoreEvents().photos_refresh_needed is False
+
+
+def test_apply_photos_list_replace_append_dedup_and_permission_denied():
+    from phonelink.state.models import PhotosListResponse
+
+    store = PhoneStateStore()
+    received: list[StoreEvents] = []
+    store.subscribe(received.append)
+
+    page1 = PhotosListResponse(
+        permission_granted=True,
+        partial_access=False,
+        photos=(_photo_item("p1"), _photo_item("p2")),
+        next_cursor="1733068800000:2",
+        has_more=True,
+    )
+    e1 = store.apply_photos_list(page1, append=False)
+    assert e1 == StoreEvents(photos_changed=True)
+    assert [p.photo_id for p in store.photos] == ["p1", "p2"]
+    assert store.photos_permission_granted is True
+    assert store.photos_partial_access is False
+    assert store.photos_next_cursor == "1733068800000:2"
+    assert store.photos_has_more is True
+    assert store.photos_loaded is True
+
+    # Returned list is a snapshot copy.
+    snap = store.photos
+    snap.clear()
+    assert len(store.photos) == 2
+
+    # Paginated append deduplicates photo_id while preserving order.
+    page2 = PhotosListResponse(
+        permission_granted=True,
+        partial_access=True,
+        photos=(_photo_item("p2", filename="p2-updated.jpg"), _photo_item("p3")),
+        next_cursor="",
+        has_more=False,
+    )
+    e2 = store.apply_photos_list(page2, append=True)
+    assert e2 == StoreEvents(photos_changed=True)
+    assert [p.photo_id for p in store.photos] == ["p1", "p2", "p3"]
+    assert store.photos[1].filename == "p2-updated.jpg"
+    assert store.photos_partial_access is True
+    assert store.photos_next_cursor == ""
+    assert store.photos_has_more is False
+
+    # Replace mode replaces existing list.
+    replace_resp = PhotosListResponse(
+        permission_granted=True,
+        partial_access=False,
+        photos=(_photo_item("p9"),),
+        next_cursor="",
+        has_more=False,
+    )
+    store.apply_photos_list(replace_resp, append=False)
+    assert [p.photo_id for p in store.photos] == ["p9"]
+
+    # Cache a thumbnail and verify permission denied clears photos, flags, and thumbnails.
+    from phonelink.state.models import PhotoThumbnailResponse
+
+    _, jpg_b64 = _make_jpeg_b64(32)
+    store.apply_photo_thumbnail(
+        PhotoThumbnailResponse(
+            photo_id="p9",
+            mime_type="image/jpeg",
+            width=128,
+            height=128,
+            data_b64=jpg_b64,
+            error="",
+        )
+    )
+    assert store.get_photo_thumbnail("p9") is not None
+
+    denied = PhotosListResponse(
+        permission_granted=False,
+        partial_access=True,
+        photos=(_photo_item("should-not-appear"),),
+        next_cursor="100:1",
+        has_more=True,
+    )
+    e_denied = store.apply_photos_list(denied, append=True)
+    assert e_denied == StoreEvents(photos_changed=True)
+    assert store.photos == []
+    assert store.photos_permission_granted is False
+    assert store.photos_partial_access is False
+    assert store.photos_next_cursor == ""
+    assert store.photos_has_more is False
+    assert store.photos_loaded is True
+    assert store.get_photo_thumbnail("p9") is None
+
+
+def test_photo_thumbnails_validation_and_lru_eviction():
+    from phonelink.state.models import PHOTO_THUMB_MAX_BYTES, PhotoThumbnailResponse
+
+    store = PhoneStateStore(max_photo_thumbs=3)
+    received: list[StoreEvents] = []
+    store.subscribe(received.append)
+
+    # Error response, empty, invalid b64, bad magic, oversized decoded bytes are all ignored.
+    bad_cases = [
+        PhotoThumbnailResponse("bad-err", "image/jpeg", 0, 0, _make_jpeg_b64(16)[1], error="not_found"),
+        PhotoThumbnailResponse("bad-empty", "image/jpeg", 0, 0, "", error=""),
+        PhotoThumbnailResponse("bad-b64", "image/jpeg", 0, 0, "!!!not-base64!!!", error=""),
+        PhotoThumbnailResponse(
+            "bad-magic",
+            "image/gif",
+            10,
+            10,
+            base64.b64encode(b"GIF89a123456").decode("ascii"),
+            error="",
+        ),
+        PhotoThumbnailResponse(
+            "bad-size",
+            "image/jpeg",
+            10,
+            10,
+            _make_jpeg_b64(PHOTO_THUMB_MAX_BYTES + 1)[1],
+            error="",
+        ),
+        PhotoThumbnailResponse(
+            "bad-non-ascii",
+            "image/jpeg",
+            10,
+            10,
+            "aGVsbG8=\u20ac",
+            error="",
+        ),
+    ]
+    for resp in bad_cases:
+        assert store.apply_photo_thumbnail(resp) == StoreEvents()
+        assert store.get_photo_thumbnail(resp.photo_id) is None
+    assert received == []
+
+    # Valid JPEG and exact-limit PNG accepted.
+    jpg_raw, jpg_b64 = _make_jpeg_b64(32)
+    png_raw, png_b64 = _make_png_b64(PHOTO_THUMB_MAX_BYTES)
+    jpg2_raw, jpg2_b64 = _make_jpeg_b64(24)
+    jpg3_raw, jpg3_b64 = _make_jpeg_b64(20)
+
+    ev1 = store.apply_photo_thumbnail(PhotoThumbnailResponse("t1", "image/jpeg", 64, 64, jpg_b64))
+    assert ev1 == StoreEvents(photo_thumbnail_ready="t1")
+    ev2 = store.apply_photo_thumbnail(PhotoThumbnailResponse("t2", "image/png", 64, 64, png_b64))
+    assert ev2 == StoreEvents(photo_thumbnail_ready="t2")
+    ev3 = store.apply_photo_thumbnail(PhotoThumbnailResponse("t3", "image/jpeg", 64, 64, jpg2_b64))
+    assert ev3 == StoreEvents(photo_thumbnail_ready="t3")
+    assert store.get_photo_thumbnail("t1") == jpg_raw  # refreshes t1 to MRU
+    assert store.get_photo_thumbnail("t2") == png_raw  # refreshes t2 to MRU -> t3 is now LRU
+
+    ev4 = store.apply_photo_thumbnail(PhotoThumbnailResponse("t4", "image/jpeg", 64, 64, jpg3_b64))
+    assert ev4 == StoreEvents(photo_thumbnail_ready="t4")
+    assert store.get_photo_thumbnail("t3") is None
+    assert store.get_photo_thumbnail("t1") == jpg_raw
+    assert store.get_photo_thumbnail("t2") == png_raw
+    assert store.get_photo_thumbnail("t4") == jpg3_raw
+    assert len(received) == 4
+
+
+def test_photos_changed_message_reset_and_disconnect():
+    from phonelink.state.models import PhotosListResponse, PhotoThumbnailResponse
+
+    store = PhoneStateStore()
+    received: list[StoreEvents] = []
+    store.subscribe(received.append)
+
+    ev_refresh = store.apply_message(_msg("photos_changed", {"reason": "media_store_changed"}))
+    assert ev_refresh == StoreEvents(photos_refresh_needed=True)
+    assert received == [ev_refresh]
+
+    # Invalid photos_changed payload raises ProtocolError.
+    from phonelink.protocol.framing import ProtocolError
+
+    try:
+        store.apply_message(_msg("photos_changed", {"reason": "bogus"}))
+    except ProtocolError:
+        pass
+    else:
+        raise AssertionError("Expected ProtocolError for invalid photos_changed reason")
+
+    # reset_photos on empty store is a no-op.
+    received.clear()
+    assert store.reset_photos() == StoreEvents()
+    assert received == []
+
+    # Populate photos and thumbnail, then reset_photos().
+    store.apply_photos_list(
+        PhotosListResponse(
+            permission_granted=True,
+            partial_access=False,
+            photos=(_photo_item("p1"),),
+            next_cursor="10:1",
+            has_more=True,
+        )
+    )
+    store.apply_photo_thumbnail(
+        PhotoThumbnailResponse("p1", "image/jpeg", 64, 64, _make_jpeg_b64(24)[1])
+    )
+    received.clear()
+
+    ev_reset = store.reset_photos()
+    assert ev_reset == StoreEvents(photos_changed=True)
+    assert received == [ev_reset]
+    assert store.photos == []
+    assert store.photos_permission_granted is False
+    assert store.photos_partial_access is False
+    assert store.photos_next_cursor == ""
+    assert store.photos_has_more is False
+    assert store.photos_loaded is False
+    assert store.get_photo_thumbnail("p1") is None
+
+    # Populate again and verify on_disconnected() resets photos state and emits photos_changed=True.
+    store.apply_photos_list(
+        PhotosListResponse(
+            permission_granted=True,
+            partial_access=True,
+            photos=(_photo_item("p2"),),
+            next_cursor="20:1",
+            has_more=True,
+        )
+    )
+    store.apply_photo_thumbnail(
+        PhotoThumbnailResponse("p2", "image/jpeg", 64, 64, _make_jpeg_b64(24)[1])
+    )
+    received.clear()
+
+    ev_disc = store.on_disconnected()
+    assert ev_disc.photos_changed is True
+    assert store.photos == []
+    assert store.photos_permission_granted is False
+    assert store.photos_partial_access is False
+    assert store.photos_next_cursor == ""
+    assert store.photos_has_more is False
+    assert store.photos_loaded is False
+    assert store.get_photo_thumbnail("p2") is None
+
+    # Second disconnect with no photos has photos_changed=False.
+    ev_disc2 = store.on_disconnected()
+    assert ev_disc2.photos_changed is False

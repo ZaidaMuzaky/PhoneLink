@@ -10,12 +10,17 @@ from dataclasses import dataclass, replace
 
 from phonelink.state.models import (
     MAX_ICON_PNG_BYTES,
+    PHOTO_THUMB_MAX_B64_CHARS,
+    PHOTO_THUMB_MAX_BYTES,
     AppFilterEntry,
     DeviceStatus,
     LockState,
     MediaMetadata,
     NotificationFilterState,
     NotificationItem,
+    PhotoItem,
+    PhotosListResponse,
+    PhotoThumbnailResponse,
     ScreenConfig,
     parse_device_status,
     parse_lock_state,
@@ -25,6 +30,7 @@ from phonelink.state.models import (
     parse_notification_filter_update,
     parse_notification_post,
     parse_notification_sync,
+    parse_photos_changed,
     parse_quick_toggle_state,
     parse_screen_config,
     parse_screen_stop,
@@ -32,7 +38,9 @@ from phonelink.state.models import (
 from phonelink.transfer.manager import TERMINAL_STATES, TransferRecord
 
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+JPEG_MAGIC = b"\xff\xd8\xff"
 MAX_ICON_CACHE_ENTRIES = 256
+MAX_PHOTO_THUMBS = 240
 
 
 def _default_device_status() -> DeviceStatus:
@@ -69,6 +77,25 @@ def _decode_valid_png(b64_text: str) -> bytes | None:
     return raw
 
 
+def _decode_valid_thumbnail(b64_text: str) -> bytes | None:
+    """Decode strict base64 into bounded JPEG or PNG thumbnail bytes, else None."""
+    if not isinstance(b64_text, str):
+        return None
+    if not b64_text or len(b64_text) > PHOTO_THUMB_MAX_B64_CHARS:
+        return None
+    if not b64_text.isascii():
+        return None
+    try:
+        raw = base64.b64decode(b64_text, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    if not raw or len(raw) > PHOTO_THUMB_MAX_BYTES:
+        return None
+    if not (raw.startswith(JPEG_MAGIC) or raw.startswith(PNG_MAGIC)):
+        return None
+    return raw
+
+
 @dataclass(frozen=True)
 class ClipboardState:
     """Latest synchronized clipboard content held by the desktop app."""
@@ -97,13 +124,22 @@ class StoreEvents:
     screen_changed: bool = False
     transfers_changed: bool = False
     clipboard_changed: bool = False
+    photos_changed: bool = False
+    photo_thumbnail_ready: str | None = None
+    photos_refresh_needed: bool = False
 
 
 class PhoneStateStore:
     """Authoritative desktop view of phone status, media, notifications, and filter state."""
 
-    def __init__(self, *, max_icon_entries: int = MAX_ICON_CACHE_ENTRIES) -> None:
+    def __init__(
+        self,
+        *,
+        max_icon_entries: int = MAX_ICON_CACHE_ENTRIES,
+        max_photo_thumbs: int = MAX_PHOTO_THUMBS,
+    ) -> None:
         self._max_icon_entries = max(1, int(max_icon_entries))
+        self._max_photo_thumbs = max(1, int(max_photo_thumbs))
         self._device_status: DeviceStatus = _default_device_status()
         self._lock_state: LockState = LockState(locked=False, screen_on=True)
         self._media_metadata: MediaMetadata = MediaMetadata.inactive()
@@ -115,6 +151,13 @@ class PhoneStateStore:
         self._clipboard_state: ClipboardState | None = None
         self._auto_clipboard_sync: bool = True
         self._icon_cache: OrderedDict[str, bytes] = OrderedDict()
+        self._photos: list[PhotoItem] = []
+        self._photos_permission_granted: bool = False
+        self._photos_partial_access: bool = False
+        self._photos_next_cursor: str = ""
+        self._photos_has_more: bool = False
+        self._photos_loaded: bool = False
+        self._photo_thumbs: OrderedDict[str, bytes] = OrderedDict()
         self._subscribers: list[Callable[[StoreEvents], None]] = []
 
     @property
@@ -161,6 +204,113 @@ class PhoneStateStore:
     def auto_clipboard_sync(self) -> bool:
         """Whether automatic clipboard synchronization is enabled."""
         return self._auto_clipboard_sync
+
+    @property
+    def photos(self) -> list[PhotoItem]:
+        """Snapshot copy of loaded phone photo metadata items."""
+        return list(self._photos)
+
+    @property
+    def photos_permission_granted(self) -> bool:
+        """Whether Android has granted photo library read permission."""
+        return self._photos_permission_granted
+
+    @property
+    def photos_partial_access(self) -> bool:
+        """Whether Android granted partial (selected photos) access only."""
+        return self._photos_partial_access
+
+    @property
+    def photos_next_cursor(self) -> str:
+        """Pagination cursor for the next page of photos, or empty string."""
+        return self._photos_next_cursor
+
+    @property
+    def photos_has_more(self) -> bool:
+        """Whether more photo pages are available from Android."""
+        return self._photos_has_more
+
+    @property
+    def photos_loaded(self) -> bool:
+        """Whether at least one `photos_list_response` has been applied since connect/reset."""
+        return self._photos_loaded
+
+    def apply_photos_list(self, resp: PhotosListResponse, *, append: bool = False) -> StoreEvents:
+        """Apply a `PhotosListResponse`, deduplicating by `photo_id` on pagination."""
+        if not resp.permission_granted:
+            self._photos = []
+            self._photo_thumbs.clear()
+            self._photos_permission_granted = False
+            self._photos_partial_access = False
+            self._photos_next_cursor = ""
+            self._photos_has_more = False
+            self._photos_loaded = True
+        else:
+            merged: list[PhotoItem] = list(self._photos) if append else []
+            index_by_id: dict[str, int] = {item.photo_id: idx for idx, item in enumerate(merged)}
+            for item in resp.photos:
+                existing_idx = index_by_id.get(item.photo_id)
+                if existing_idx is None:
+                    index_by_id[item.photo_id] = len(merged)
+                    merged.append(item)
+                else:
+                    merged[existing_idx] = item
+            self._photos = merged
+            self._photos_permission_granted = True
+            self._photos_partial_access = bool(resp.partial_access)
+            self._photos_next_cursor = resp.next_cursor
+            self._photos_has_more = bool(resp.has_more)
+            self._photos_loaded = True
+        events = StoreEvents(photos_changed=True)
+        self._notify(events)
+        return events
+
+    def apply_photo_thumbnail(self, resp: PhotoThumbnailResponse) -> StoreEvents:
+        """Validate and cache a JPEG/PNG thumbnail in the bounded LRU cache."""
+        if resp.error != "" or not resp.photo_id or not resp.photo_id.strip():
+            return StoreEvents()
+        raw = _decode_valid_thumbnail(resp.data_b64)
+        if raw is None:
+            return StoreEvents()
+        if resp.photo_id in self._photo_thumbs:
+            self._photo_thumbs.move_to_end(resp.photo_id)
+        self._photo_thumbs[resp.photo_id] = raw
+        while len(self._photo_thumbs) > self._max_photo_thumbs:
+            self._photo_thumbs.popitem(last=False)
+        events = StoreEvents(photo_thumbnail_ready=resp.photo_id)
+        self._notify(events)
+        return events
+
+    def get_photo_thumbnail(self, photo_id: str) -> bytes | None:
+        """Return cached thumbnail bytes for `photo_id` (refreshing LRU recency), or None."""
+        thumb = self._photo_thumbs.get(photo_id)
+        if thumb is not None:
+            self._photo_thumbs.move_to_end(photo_id)
+        return thumb
+
+    def reset_photos(self) -> StoreEvents:
+        """Clear loaded photos, pagination state, flags, and cached thumbnails."""
+        changed = bool(
+            self._photos
+            or self._photo_thumbs
+            or self._photos_permission_granted
+            or self._photos_partial_access
+            or self._photos_next_cursor
+            or self._photos_has_more
+            or self._photos_loaded
+        )
+        self._photos = []
+        self._photos_permission_granted = False
+        self._photos_partial_access = False
+        self._photos_next_cursor = ""
+        self._photos_has_more = False
+        self._photos_loaded = False
+        self._photo_thumbs.clear()
+        if not changed:
+            return StoreEvents()
+        events = StoreEvents(photos_changed=True)
+        self._notify(events)
+        return events
 
     def set_clipboard_state(self, state: ClipboardState | None) -> StoreEvents:
         """Update the latest synchronized clipboard state and notify if changed."""
@@ -365,6 +515,9 @@ class PhoneStateStore:
                 reason=stop.reason,
             )
             events = StoreEvents(screen_changed=True)
+        elif msg_type == "photos_changed":
+            parse_photos_changed(payload)
+            events = StoreEvents(photos_refresh_needed=True)
         else:
             return StoreEvents()
 
@@ -408,7 +561,7 @@ class PhoneStateStore:
         return self._screen_config
 
     def on_disconnected(self) -> StoreEvents:
-        """Clear transient notifications and reset phone status, lock, media, and screen state."""
+        """Clear transient notifications and reset phone status, lock, media, screen, and photos."""
         cleared_keys = tuple(item.key for item in self._sorted_notifications)
         self._notifications.clear()
         self._sorted_notifications = []
@@ -416,6 +569,22 @@ class PhoneStateStore:
         self._device_status = _default_device_status()
         self._lock_state = LockState(locked=False, screen_on=True)
         self._screen_config = ScreenConfig.idle()
+        had_photos = bool(
+            self._photos
+            or self._photo_thumbs
+            or self._photos_permission_granted
+            or self._photos_partial_access
+            or self._photos_next_cursor
+            or self._photos_has_more
+            or self._photos_loaded
+        )
+        self._photos = []
+        self._photos_permission_granted = False
+        self._photos_partial_access = False
+        self._photos_next_cursor = ""
+        self._photos_has_more = False
+        self._photos_loaded = False
+        self._photo_thumbs.clear()
         events = StoreEvents(
             withdrawn_keys=cleared_keys,
             notifications_changed=bool(cleared_keys),
@@ -423,6 +592,7 @@ class PhoneStateStore:
             lock_changed=True,
             media_changed=True,
             screen_changed=True,
+            photos_changed=had_photos,
         )
         self._notify(events)
         return events
