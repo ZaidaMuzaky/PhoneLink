@@ -239,7 +239,8 @@ class PhotoRepository(
         var encodedWidth = 0
         var encodedHeight = 0
         val jpegBytes = try {
-            compressToThumbnailBudget(Phase2Plan3Limits.THUMB_MAX_BYTES) { quality, scalePercent ->
+            var result: ByteArray? = null
+            outer@ for (scalePercent in THUMB_SCALE_STEPS) {
                 val candidate = if (scalePercent >= 100) {
                     sourceBitmap
                 } else {
@@ -248,16 +249,18 @@ class PhotoRepository(
                     Bitmap.createScaledBitmap(sourceBitmap, targetW, targetH, true)
                 }
                 try {
-                    val out = ByteArrayOutputStream()
-                    if (!candidate.compress(Bitmap.CompressFormat.JPEG, quality, out)) {
-                        null
-                    } else {
+                    for (quality in THUMB_QUALITY_STEPS) {
+                        val out = ByteArrayOutputStream()
+                        if (!candidate.compress(Bitmap.CompressFormat.JPEG, quality, out)) {
+                            continue
+                        }
                         val bytes = out.toByteArray()
                         if (bytes.isNotEmpty() && bytes.size <= Phase2Plan3Limits.THUMB_MAX_BYTES) {
                             encodedWidth = candidate.width
                             encodedHeight = candidate.height
+                            result = bytes
+                            break@outer
                         }
-                        bytes
                     }
                 } finally {
                     if (candidate !== sourceBitmap) {
@@ -265,6 +268,7 @@ class PhotoRepository(
                     }
                 }
             }
+            result
         } catch (_: Exception) {
             null
         } finally {
@@ -349,8 +353,13 @@ class PhotoRepository(
     fun startObserving(onChanged: (String) -> Unit) {
         synchronized(observerLock) {
             if (contentObserver != null) return
-            val runnable = Runnable {
-                onChanged(REASON_MEDIA_STORE_CHANGED)
+            val runnable = object : Runnable {
+                override fun run() {
+                    synchronized(observerLock) {
+                        if (debounceRunnable !== this) return
+                    }
+                    onChanged(REASON_MEDIA_STORE_CHANGED)
+                }
             }
             val observer = object : ContentObserver(mainHandler) {
                 override fun onChange(selfChange: Boolean) {
@@ -359,7 +368,7 @@ class PhotoRepository(
 
                 override fun onChange(selfChange: Boolean, uri: Uri?) {
                     synchronized(observerLock) {
-                        if (contentObserver == null) return
+                        if (contentObserver !== this) return
                         mainHandler.removeCallbacks(runnable)
                         mainHandler.postDelayed(runnable, OBSERVER_DEBOUNCE_MS)
                     }

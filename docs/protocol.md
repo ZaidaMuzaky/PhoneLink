@@ -458,7 +458,7 @@ Phase 2 Plan 2 extends the authenticated `control` channel with bidirectional te
 
 ## 3f. Phase 2 Plan 3 Control Message Payloads (Photos Gallery)
 
-Phase 2 Plan 3 extends the authenticated `control` channel with recent-photos gallery listing, on-demand JPEG/WebP thumbnail fetching, full-resolution photo download requests (fulfilled via the existing binary `transfer` channel §6b with `purpose="photo"`), and live library/permission change notifications. Clients supporting the photos gallery advertise `"photos"` in `hello.capabilities` (e.g., `["notifications", "device_status", "quick_toggles", "media", "screen", "files", "clipboard", "photos"]`).
+Phase 2 Plan 3 extends the authenticated `control` channel with recent-photos gallery listing, on-demand JPEG/PNG thumbnail fetching, full-resolution photo download requests (fulfilled via the existing binary `transfer` channel §6b with `purpose="photo"`), and live library/permission change notifications. Clients supporting the photos gallery advertise `"photos"` in `hello.capabilities` (e.g., `["notifications", "device_status", "quick_toggles", "media", "screen", "files", "clipboard", "photos"]`).
 
 ### 1. `photos_list_request` (Desktop → Android)
 

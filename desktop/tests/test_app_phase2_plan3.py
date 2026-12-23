@@ -13,6 +13,7 @@ from pathlib import Path
 from phonelink.clipboard.manager import LocalClip
 from phonelink.state.models import (
     PhotoItem,
+    TransferOffer,
     build_photo_thumbnail_response,
     build_photos_changed,
     build_photos_list_response,
@@ -872,4 +873,32 @@ def test_drag_unready_disconnected_does_not_toast_downloading():
         app._on_save_photo(_sample_photo("305"))
         assert app._pending_copy_photo_ids == set()
         assert app._pending_save_photo_ids == set()
+
+
+def test_stale_rejected_offer_does_not_clobber_active_photo_download():
+    with _make_app() as (_app_mod, app, win, server, _adapter, local_idle, _timers, _cancelled, _notifs, _tmp):
+        photo = _sample_photo("606")
+        app._on_open_photo(photo)
+        active_tid = server.sent_messages[-1]["payload"]["transfer_id"]
+        app._pending_copy_photo_ids.add("606")
+        app._pending_save_photo_ids.add("606")
+
+        stale_offer = TransferOffer(
+            transfer_id="tx-stale-606",
+            direction="phone_to_desktop",
+            purpose="photo",
+            filename=photo.filename,
+            mime_type=photo.mime_type,
+            size_bytes=photo.size_bytes,
+            photo_id="606",
+        )
+        app._on_transfer_offer_rejected(stale_offer, "busy")
+        _drain_idle(local_idle)
+
+        assert win.photo_failed == []
+        assert app._photo_download_by_photo_id.get("606") == active_tid
+        assert app._photo_download_by_tid.get(active_tid) == "606"
+        assert "606" in app._pending_copy_photo_ids
+        assert "606" in app._pending_save_photo_ids
+
 

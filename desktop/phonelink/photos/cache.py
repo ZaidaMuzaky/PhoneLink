@@ -152,11 +152,17 @@ class PhotoDiskCache:
     def commit_part(self, photo_id: str, mime_type: str, part_path: Path) -> Path:
         """Atomically promote `part_path` into the cache and enforce LRU eviction bounds."""
         dest = self.safe_path_for(photo_id, mime_type)
-        part = self._ensure_inside(Path(part_path))
+        part = Path(part_path)
+        if part.is_symlink():
+            raise ValueError(f"Part path {part!r} must not be a symlink")
+        if part.parent.resolve() != self._cache_dir.resolve():
+            raise ValueError(f"Part path {part!r} escapes cache directory {self._cache_dir!r}")
+        part = self._ensure_inside(part)
         digest = _digest_for(photo_id)
 
         self._cache_dir.mkdir(parents=True, exist_ok=True)
-        # Remove any stale extension variant for the same photo_id before promoting.
+        os.replace(part, dest)
+        # Remove any stale extension variant for the same photo_id after promotion succeeds.
         for ext in _KNOWN_EXTS:
             if ext == dest.suffix:
                 continue
@@ -164,7 +170,6 @@ class PhotoDiskCache:
             stale.unlink(missing_ok=True)
             self._lru.pop(stale.name, None)
 
-        os.replace(part, dest)
         self._mark_mru(dest)
         self._evict(protected=dest.name)
         return dest

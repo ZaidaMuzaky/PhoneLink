@@ -115,6 +115,51 @@ def test_commit_part_rejects_external_file():
         assert outside.exists()
 
 
+def test_commit_part_missing_part_preserves_prior_extension_variant():
+    with tempfile.TemporaryDirectory() as tmp:
+        cache_dir = Path(tmp) / "cache"
+        cache = PhotoDiskCache(cache_dir)
+
+        part_jpg = _write_part(cache, "photo-keep", "image/jpeg", b"valid-jpeg")
+        dest_jpg = cache.commit_part("photo-keep", "image/jpeg", part_jpg)
+        assert dest_jpg.exists()
+
+        missing_part = cache.prepare_part_path("photo-keep", "image/png")
+        assert not missing_part.exists()
+
+        try:
+            cache.commit_part("photo-keep", "image/png", missing_part)
+        except FileNotFoundError:
+            pass
+        else:
+            raise AssertionError("Expected FileNotFoundError when committing missing part_path")
+
+        assert dest_jpg.exists()
+        assert dest_jpg.read_bytes() == b"valid-jpeg"
+        assert cache.get("photo-keep") == dest_jpg
+
+
+def test_commit_part_rejects_symlink_inside_cache_dir():
+    with tempfile.TemporaryDirectory() as tmp:
+        cache_dir = Path(tmp) / "cache"
+        cache = PhotoDiskCache(cache_dir)
+
+        target_part = _write_part(cache, "photo-target", "image/jpeg", b"real-bytes")
+        symlink_part = cache_dir / ".evil.part"
+        symlink_part.symlink_to(target_part)
+
+        try:
+            cache.commit_part("photo-sym", "image/jpeg", symlink_part)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Expected ValueError when committing symlink inside cache_dir")
+
+        assert target_part.exists()
+        assert symlink_part.is_symlink()
+        assert cache.get("photo-sym") is None
+
+
 def test_max_files_eviction_55_to_50():
     with tempfile.TemporaryDirectory() as tmp:
         cache_dir = Path(tmp) / "cache"

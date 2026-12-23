@@ -935,25 +935,15 @@ class PhoneLinkApp(Adw.Application):
         GLib.idle_add(
             self._handle_photo_offer_rejected_on_main,
             offer.transfer_id,
-            offer.photo_id,
             reason,
         )
 
     def _handle_photo_offer_rejected_on_main(
         self,
         transfer_id: str,
-        offer_photo_id: str,
         reason: str,
     ) -> bool:
         photo_id, _pending_copy, _pending_save = self._pop_photo_download(transfer_id)
-        if photo_id is None and offer_photo_id:
-            with self._photo_download_lock:
-                tid = self._photo_download_by_photo_id.pop(offer_photo_id, None)
-                if tid is not None:
-                    self._photo_download_by_tid.pop(tid, None)
-                self._pending_copy_photo_ids.discard(offer_photo_id)
-                self._pending_save_photo_ids.discard(offer_photo_id)
-            photo_id = offer_photo_id
         if photo_id is not None and self._main_window is not None:
             self._main_window.on_photo_download_failed(photo_id, reason or "rejected")
         return False
@@ -1073,7 +1063,7 @@ class PhoneLinkApp(Adw.Application):
         self._photos_append_next = False
         events = self._store.apply_photos_list(resp, append=append)
         self._apply_store_events(events)
-        if resp.permission_granted and resp.photos:
+        if self._main_window is not None and resp.permission_granted and resp.photos:
             self._on_request_photo_thumbnails([p.photo_id for p in resp.photos])
         return False
 
