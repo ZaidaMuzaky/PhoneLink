@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -247,5 +249,21 @@ def test_detect_image_mime_and_sensitive_and_pure_stdlib():
     assert is_sensitive_clip(False) is False
     assert sha256_hex(b"abc") == hashlib.sha256(b"abc").hexdigest()
 
-    # Pure stdlib check: importing loop_guard must not pull in gi
-    assert "gi" not in sys.modules
+    # Pure stdlib check: importing loop_guard in a fresh interpreter must not pull in gi
+    desktop_dir = str(Path(__file__).resolve().parents[1])
+    env = dict(os.environ)
+    env["PYTHONPATH"] = desktop_dir + (
+        os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
+    )
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, phonelink.clipboard.loop_guard; assert 'gi' not in sys.modules",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Unexpected gi import: {proc.stderr}"

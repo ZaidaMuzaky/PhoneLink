@@ -1004,3 +1004,74 @@ def test_failed_send_control_does_not_suppress_immediate_retry(tmp_path: Path):
 
     asyncio.run(_run())
 
+
+def test_gdk_clipboard_adapter_image_roundtrip_and_texture_subclass():
+    """Verify real GdkClipboardAdapter advertises image/png and reads GdkMemoryTexture subclasses."""
+    try:
+        import gi
+
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Gdk", "4.0")
+        from gi.repository import Gdk, GLib, Gtk
+    except Exception:
+        return
+
+    if not Gtk.init_check() or Gdk.Display.get_default() is None:
+        return
+
+    import struct
+    import zlib
+    from phonelink.clipboard.manager import GdkClipboardAdapter
+
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(data))
+            + tag
+            + data
+            + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+        )
+
+    raw = b"".join(b"\x00" + bytes([10, 120, 220]) * 8 for _ in range(8))
+    valid_png = (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", struct.pack(">IIBBBBB", 8, 8, 8, 2, 0, 0, 0))
+        + _chunk(b"IDAT", zlib.compress(raw))
+        + _chunk(b"IEND", b"")
+    )
+
+    adapter = GdkClipboardAdapter()
+    assert adapter.set_image(valid_png, "image/png") is True
+
+    cb = Gdk.Display.get_default().get_clipboard()
+    formats = cb.get_formats()
+    assert formats.contain_mime_type("image/png") is True
+    assert formats.contain_gtype(Gdk.Texture) is True
+
+    def _read_sync() -> LocalClip | None:
+        loop = GLib.MainLoop()
+        result_box: list[LocalClip | None] = []
+
+        def _done(clip: LocalClip | None) -> None:
+            result_box.append(clip)
+            loop.quit()
+
+        adapter.read_clip(_done)
+        GLib.timeout_add(2000, loop.quit)
+        loop.run()
+        return result_box[0] if result_box else None
+
+    clip1 = _read_sync()
+    assert clip1 is not None
+    assert clip1.content_type == "image"
+    assert clip1.mime_type == "image/png"
+    assert clip1.image_bytes == valid_png
+
+    # Also verify read_clip handles a GdkMemoryTexture-only Gdk.ContentProvider.new_for_value(texture).
+    tex = Gdk.Texture.new_from_bytes(GLib.Bytes.new(valid_png))
+    assert cb.set_content(Gdk.ContentProvider.new_for_value(tex)) is True
+    clip2 = _read_sync()
+    assert clip2 is not None
+    assert clip2.content_type == "image"
+    assert clip2.mime_type == "image/png"
+    assert clip2.image_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+

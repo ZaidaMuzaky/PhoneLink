@@ -126,8 +126,9 @@ class GdkClipboardAdapter:
             return False
         clipboard, Gdk, GLib = ctx
         try:
-            texture = Gdk.Texture.new_from_bytes(GLib.Bytes.new(data))
-            provider = Gdk.ContentProvider.new_for_value(texture)
+            gbytes_in = GLib.Bytes.new(data)
+            texture = Gdk.Texture.new_from_bytes(gbytes_in)
+            provider = Gdk.ContentProvider.new_for_bytes(detected, gbytes_in)
             ok = bool(clipboard.set_content(provider))
             if not ok:
                 return False
@@ -273,6 +274,10 @@ class GdkClipboardAdapter:
             has_texture = False
             with contextlib.suppress(Exception):
                 has_texture = bool(formats.contain_gtype(Gdk.Texture))
+                if not has_texture:
+                    has_texture = any(
+                        bool(gt.is_a(Gdk.Texture)) for gt in formats.get_gtypes()
+                    )
             if has_texture:
                 _read_texture()
                 return
