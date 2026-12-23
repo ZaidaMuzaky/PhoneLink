@@ -11,6 +11,7 @@ if TYPE_CHECKING:
         qr_data_to_texture,
         qr_matrix_to_rgb_bytes,
     )
+    from phonelink.ui.photos_view import PhotoLightboxDialog, PhotosView
 
 _PAIRING_EXPORTS = frozenset(
     {
@@ -19,10 +20,18 @@ _PAIRING_EXPORTS = frozenset(
         "qr_matrix_to_rgb_bytes",
     }
 )
+_PHOTOS_EXPORTS = frozenset(
+    {
+        "PhotoLightboxDialog",
+        "PhotosView",
+    }
+)
 
 __all__ = [
     "FilesView",
     "PairingWindow",
+    "PhotoLightboxDialog",
+    "PhotosView",
     "qr_data_to_texture",
     "qr_matrix_to_rgb_bytes",
 ]
@@ -37,4 +46,8 @@ def __getattr__(name: str) -> object:
         from phonelink.ui import files_view
 
         return getattr(files_view, name)
+    if name in _PHOTOS_EXPORTS:
+        from phonelink.ui import photos_view
+
+        return getattr(photos_view, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

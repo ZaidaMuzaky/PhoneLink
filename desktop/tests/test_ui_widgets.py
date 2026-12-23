@@ -861,7 +861,7 @@ def test_main_window_files_tab_and_callbacks():
 
     pages = win._view_stack.get_pages()
     page_names = [pages.get_item(i).get_name() for i in range(pages.get_n_items())]
-    assert page_names == ["screen", "files", "device"]
+    assert page_names == ["screen", "photos", "files", "device"]
 
     files_page = win._view_stack.get_page(win._files_view)
     assert files_page.get_name() == "files"
@@ -1049,5 +1049,275 @@ def test_main_window_clipboard_ui_markup_safety_echo_guard_and_focus():
     focused.clear()
     win._on_is_active_changed(win, None)
     assert focused == ([True] if win.is_active() else [])
+
+    win.destroy()
+
+
+@pytest.mark.skipif(not _gtk_available(), reason="GTK4 display unavailable")
+def test_photos_view_states_markup_safety_thumbnail_update_and_drag(tmp_path):
+    from phonelink.state.models import PhotoItem
+    from phonelink.ui.photos_view import (
+        PhotosView,
+        format_photo_metadata,
+        validate_thumbnail_bytes,
+    )
+
+    assert validate_thumbnail_bytes(VALID_1X1_PNG) is True
+    assert validate_thumbnail_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 16) is True
+    assert validate_thumbnail_bytes(b"not-an-image") is False
+    assert validate_thumbnail_bytes(b"") is False
+    assert validate_thumbnail_bytes(b"\xff\xd8\xff" + b"\x00" * 49_152) is False
+    assert validate_thumbnail_bytes(None) is False
+
+    photo_a = PhotoItem(
+        photo_id="p-1",
+        filename="R&D <photo>.jpg",
+        mime_type="image/jpeg",
+        size_bytes=2048,
+        width=1920,
+        height=1080,
+        date_taken_ms=1_733_068_000_000,
+    )
+    photo_b = PhotoItem(
+        photo_id="p-2",
+        filename="IMG_0002.png",
+        mime_type="image/png",
+        size_bytes=4096,
+        width=800,
+        height=600,
+        date_taken_ms=1_733_067_000_000,
+    )
+    assert "R&D <photo>.jpg" in format_photo_metadata(photo_a)
+    assert "1920×1080" in format_photo_metadata(photo_a)
+    assert "2.0 KB" in format_photo_metadata(photo_a)
+
+    refreshed: list[bool] = []
+    loaded_more: list[bool] = []
+    requested_thumbs: list[list[str]] = []
+    prefetched: list[str] = []
+    opened: list[PhotoItem] = []
+    drag_unready: list[PhotoItem] = []
+    cached_paths: dict[str, object] = {}
+
+    view = PhotosView(
+        on_refresh=lambda: refreshed.append(True),
+        on_load_more=lambda: loaded_more.append(True),
+        on_request_thumbnails=requested_thumbs.append,
+        on_prefetch_photo=prefetched.append,
+        on_open_photo=opened.append,
+        on_drag_unready=drag_unready.append,
+        cached_path_lookup=lambda pid: cached_paths.get(pid),
+    )
+
+    # Disconnected state initially.
+    assert view._stack.get_visible_child_name() == "disconnected"
+
+    # Connected without permission shows permission page.
+    view.set_connection_status(True, "Xiaomi 12")
+    view.set_photos([], permission_granted=False, partial_access=False, has_more=False)
+    assert view._stack.get_visible_child_name() == "permission"
+    assert view._partial_banner.get_revealed() is False
+
+    # Connected with permission and no photos shows empty state.
+    view.set_photos([], permission_granted=True, partial_access=False, has_more=False)
+    assert view._stack.get_visible_child_name() == "empty"
+    assert view._load_more_button.get_visible() is False
+
+    # Grid state with partial_access banner and Load More button.
+    thumbs: dict[str, bytes] = {}
+    view.set_photos(
+        [photo_a, photo_b],
+        permission_granted=True,
+        partial_access=True,
+        has_more=True,
+        thumb_lookup=thumbs.get,
+    )
+    assert view._stack.get_visible_child_name() == "grid"
+    assert view._partial_banner.get_revealed() is True
+    assert view._load_more_button.get_visible() is True
+    assert requested_thumbs == [["p-1", "p-2"]]
+
+    # Markup safety on dynamic filenames.
+    tile_a = view._tiles["p-1"]
+    assert tile_a.label.get_use_markup() is False
+    assert tile_a.label.get_label() == "R&D <photo>.jpg"
+    assert tile_a.picture.get_paintable() is None
+
+    # In-place thumbnail update preserves tile and picture widget identity.
+    child_before = tile_a.child
+    picture_before = tile_a.picture
+    view.update_thumbnail("p-1", VALID_1X1_PNG)
+    assert view._tiles["p-1"].child is child_before
+    assert view._tiles["p-1"].picture is picture_before
+    assert view._tiles["p-1"].picture.get_paintable() is not None
+
+    # Invalid thumbnail bytes are ignored.
+    tile_b = view._tiles["p-2"]
+    view.update_thumbnail("p-2", b"bad")
+    assert tile_b.picture.get_paintable() is None
+
+    # Refresh & Load More callbacks.
+    view._refresh_button.emit("clicked")
+    view._load_more_button.emit("clicked")
+    assert refreshed == [True]
+    assert loaded_more == [True]
+
+    # Hiding partial access banner and Load More when flags turn False.
+    view.set_photos(
+        [photo_a, photo_b],
+        permission_granted=True,
+        partial_access=False,
+        has_more=False,
+    )
+    assert view._partial_banner.get_revealed() is False
+    assert view._load_more_button.get_visible() is False
+
+    # Drag prepare returns None and calls on_drag_unready when uncached.
+    assert view._prepare_drag_content(photo_a) is None
+    assert drag_unready == [photo_a]
+
+    # Drag prepare returns Gdk.ContentProvider when cached file exists.
+    real_file = tmp_path / "cached_photo.png"
+    real_file.write_bytes(VALID_1X1_PNG)
+    cached_paths["p-1"] = real_file
+    provider = view._prepare_drag_content(photo_a)
+    assert isinstance(provider, Gdk.ContentProvider)
+    assert drag_unready == [photo_a]
+
+    # Disconnecting switches back to disconnected state.
+    view.set_connection_status(False, "Xiaomi 12")
+    assert view._stack.get_visible_child_name() == "disconnected"
+
+
+@pytest.mark.skipif(not _gtk_available(), reason="GTK4 display unavailable")
+def test_photo_lightbox_dialog_loading_heic_fallback_and_full_res(tmp_path):
+    from phonelink.state.models import PhotoItem
+    from phonelink.ui.photos_view import PhotoLightboxDialog, UNDECODABLE_PREVIEW_NOTE
+
+    photo = PhotoItem(
+        photo_id="heic-1",
+        filename="Trip & View <2026>.heic",
+        mime_type="image/heic",
+        size_bytes=524_288,
+        width=4032,
+        height=3024,
+        date_taken_ms=1_733_068_000_000,
+    )
+    copied: list[PhotoItem] = []
+    saved: list[PhotoItem] = []
+    cancelled: list[PhotoItem] = []
+
+    # Downloading state (local_path=None): spinner + Cancel visible, Save/Open disabled.
+    dlg = PhotoLightboxDialog(
+        photo,
+        local_path=None,
+        thumb_bytes=VALID_1X1_PNG,
+        on_copy=copied.append,
+        on_save=saved.append,
+        on_cancel=cancelled.append,
+    )
+    assert dlg._title_label.get_use_markup() is False
+    assert dlg._subtitle_label.get_use_markup() is False
+    assert dlg._note_label.get_use_markup() is False
+    assert dlg._preview_state == "loading"
+    assert dlg._stack.get_visible_child_name() == "loading"
+    assert dlg._cancel_button.get_visible() is True
+    assert dlg._save_button.get_sensitive() is False
+    assert dlg._open_button.get_sensitive() is False
+
+    # Undecodable .heic fallback: displays cached thumbnail + note, keeps Save As & Open enabled.
+    heic_file = tmp_path / "sample.heic"
+    heic_file.write_bytes(b"not-a-valid-heic-stream")
+    dlg.set_local_path(heic_file)
+    assert dlg._preview_state == "thumb_fallback"
+    assert dlg._stack.get_visible_child_name() == "image"
+    assert dlg._picture.get_paintable() is not None
+    assert dlg._note_label.get_visible() is True
+    assert dlg._note_label.get_label() == UNDECODABLE_PREVIEW_NOTE
+    assert dlg._cancel_button.get_visible() is False
+    assert dlg._save_button.get_sensitive() is True
+    assert dlg._open_button.get_sensitive() is True
+    assert dlg._copy_button.get_sensitive() is True
+
+    dlg._copy_button.emit("clicked")
+    dlg._save_button.emit("clicked")
+    assert copied == [photo]
+    assert saved == [photo]
+
+    # Valid decodable full-res image hides inline fallback note.
+    png_file = tmp_path / "sample.png"
+    png_file.write_bytes(VALID_1X1_PNG)
+    dlg.set_local_path(png_file)
+    assert dlg._preview_state == "full"
+    assert dlg._picture.get_paintable() is not None
+    assert dlg._note_label.get_visible() is False
+    assert dlg._save_button.get_sensitive() is True
+    assert dlg._open_button.get_sensitive() is True
+
+    # Error state disables action buttons and displays plain-text message.
+    dlg.set_error("Download failed: <timeout>")
+    assert dlg._preview_state == "error"
+    assert dlg._stack.get_visible_child_name() == "error"
+    assert dlg._error_label.get_use_markup() is False
+    assert dlg._error_label.get_label() == "Download failed: <timeout>"
+    assert dlg._save_button.get_sensitive() is False
+    assert dlg._open_button.get_sensitive() is False
+
+
+@pytest.mark.skipif(not _gtk_available(), reason="GTK4 display unavailable")
+def test_main_window_photos_tab_order_and_on_tab_changed(tmp_path):
+    from phonelink.state.models import PhotoItem
+    from phonelink.ui.main_window import MainWindow
+
+    app = Adw.Application(application_id="dev.phonelink.TestUiPhotos")
+    tab_changes: list[str] = []
+    win = MainWindow(
+        application=app,
+        on_quick_toggle=lambda _t, _v: None,
+        on_media_action=lambda _a, _p: None,
+        on_dismiss_notification=lambda _k: None,
+        on_reply_notification=lambda _k, _t: None,
+        on_clear_all_notifications=lambda: None,
+        on_open_filter=lambda: None,
+        on_open_pairing=lambda: None,
+        on_tab_changed=tab_changes.append,
+    )
+
+    pages = win._view_stack.get_pages()
+    page_names = [pages.get_item(i).get_name() for i in range(pages.get_n_items())]
+    assert page_names == ["screen", "photos", "files", "device"]
+
+    photos_page = win._view_stack.get_page(win._photos_view)
+    assert photos_page.get_name() == "photos"
+    assert photos_page.get_title() == "Photos"
+    assert photos_page.get_icon_name() == "folder-pictures-symbolic"
+
+    win._view_stack.set_visible_child_name("photos")
+    _drain_events()
+    assert win.visible_tab_name == "photos"
+    assert "photos" in tab_changes
+
+    photo = PhotoItem(
+        photo_id="mw-1",
+        filename="mw.png",
+        mime_type="image/png",
+        size_bytes=len(VALID_1X1_PNG),
+        width=1,
+        height=1,
+        date_taken_ms=1_733_068_000_000,
+    )
+    win.set_connection_status(True, "Xiaomi 12")
+    win.set_photos([photo], permission_granted=True, partial_access=False, has_more=False)
+    assert win._photos_view._stack.get_visible_child_name() == "grid"
+    win.update_photo_thumbnail("mw-1", VALID_1X1_PNG)
+    assert win._photos_view._tiles["mw-1"].picture.get_paintable() is not None
+
+    dlg = win.open_photo_lightbox(photo, local_path=None, thumb_bytes=VALID_1X1_PNG)
+    assert dlg._preview_state == "loading"
+    png_file = tmp_path / "mw.png"
+    png_file.write_bytes(VALID_1X1_PNG)
+    win.on_photo_download_ready("mw-1", png_file)
+    assert dlg._preview_state == "full"
+    dlg.close()
 
     win.destroy()

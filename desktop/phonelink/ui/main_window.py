@@ -18,6 +18,7 @@ from phonelink.state.models import (
     MediaMetadata,
     NotificationFilterState,
     NotificationItem,
+    PhotoItem,
     ScreenConfig,
 )
 from phonelink.state.store import ClipboardState
@@ -33,6 +34,7 @@ from phonelink.ui.helpers import (
 )
 from phonelink.ui.notification_list import NotificationList
 from phonelink.ui.now_playing import NowPlayingBar
+from phonelink.ui.photos_view import PhotoLightboxDialog, PhotosView
 from phonelink.ui.screen_view import ScreenView
 
 _CLIPBOARD_PREVIEW_MAX_CHARS = 120
@@ -66,7 +68,7 @@ def _format_clipboard_preview(state: ClipboardState) -> str:
 
 
 class MainWindow(Adw.ApplicationWindow):
-    """Primary PhoneLink window with status header, notification sidebar, and screen/files/device tabs."""
+    """Primary PhoneLink window with status header, notification sidebar, and screen/photos/files/device tabs."""
 
     def __init__(
         self,
@@ -91,6 +93,16 @@ class MainWindow(Adw.ApplicationWindow):
         on_copy_latest_clipboard: Callable[[], None] | None = None,
         on_toggle_auto_clipboard_sync: Callable[[bool], None] | None = None,
         on_window_focused: Callable[[], None] | None = None,
+        on_tab_changed: Callable[[str], None] | None = None,
+        on_photos_refresh: Callable[[], None] | None = None,
+        on_photos_load_more: Callable[[], None] | None = None,
+        on_request_photo_thumbnails: Callable[[list[str]], None] | None = None,
+        on_prefetch_photo: Callable[[str], None] | None = None,
+        on_open_photo: Callable[[PhotoItem], None] | None = None,
+        on_copy_photo: Callable[[PhotoItem], None] | None = None,
+        on_save_photo: Callable[[PhotoItem], None] | None = None,
+        on_drag_unready_photo: Callable[[PhotoItem], None] | None = None,
+        cached_photo_path_lookup: Callable[[str], Path | None] | None = None,
     ) -> None:
         super().__init__(application=application)
         self._on_quick_toggle = on_quick_toggle
@@ -107,6 +119,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._on_copy_latest_clipboard = on_copy_latest_clipboard or (lambda: None)
         self._on_toggle_auto_clipboard_sync = on_toggle_auto_clipboard_sync or (lambda _enabled: None)
         self._on_window_focused = on_window_focused
+        self._on_tab_changed = on_tab_changed
 
         self._updating = False
         self._connected = False
@@ -174,6 +187,21 @@ class MainWindow(Adw.ApplicationWindow):
         screen_page = self._view_stack.add_titled(self._screen_view, "screen", "Screen")
         screen_page.set_icon_name("phone-symbolic")
 
+        # Photos tab
+        self._photos_view = PhotosView(
+            on_refresh=on_photos_refresh,
+            on_load_more=on_photos_load_more,
+            on_request_thumbnails=on_request_photo_thumbnails,
+            on_prefetch_photo=on_prefetch_photo,
+            on_open_photo=on_open_photo,
+            on_copy_photo=on_copy_photo,
+            on_save_photo=on_save_photo,
+            on_drag_unready=on_drag_unready_photo,
+            cached_path_lookup=cached_photo_path_lookup,
+        )
+        photos_page = self._view_stack.add_titled(self._photos_view, "photos", "Photos")
+        photos_page.set_icon_name("folder-pictures-symbolic")
+
         # Files tab
         self._files_view = FilesView(
             on_send_files=self._on_send_files,
@@ -192,6 +220,8 @@ class MainWindow(Adw.ApplicationWindow):
 
         device_page = self._view_stack.add_titled(device_scrolled, "device", "Device")
         device_page.set_icon_name("smartphone-symbolic")
+
+        self._view_stack.connect("notify::visible-child-name", self._on_visible_tab_changed)
 
         self._split_view.set_content(self._view_stack)
         root_box.append(self._split_view)
@@ -391,6 +421,16 @@ class MainWindow(Adw.ApplicationWindow):
             return
         self._on_toggle_auto_clipboard_sync(bool(row.get_active()))
 
+    def _on_visible_tab_changed(self, stack: Adw.ViewStack, _pspec: object) -> None:
+        name = stack.get_visible_child_name()
+        if name is not None and self._on_tab_changed is not None:
+            self._on_tab_changed(name)
+
+    @property
+    def visible_tab_name(self) -> str | None:
+        """Return the name of the currently visible ViewStack tab."""
+        return self._view_stack.get_visible_child_name()
+
     def _refresh_screen_status_page(self) -> None:
         self._screen_view.set_connection_status(
             self._connected,
@@ -406,6 +446,57 @@ class MainWindow(Adw.ApplicationWindow):
     def set_screen_paintable(self, paintable: object) -> None:
         """Set the active `Gdk.Paintable` video frame source on the Screen tab."""
         self._screen_view.set_paintable(paintable)
+
+    def set_photos(
+        self,
+        photos: list[PhotoItem],
+        *,
+        permission_granted: bool,
+        partial_access: bool,
+        has_more: bool,
+        thumb_lookup: Callable[[str], bytes | None] | None = None,
+    ) -> None:
+        """Update the Photos tab gallery grid, access banner, and Load More button."""
+        self._photos_view.set_photos(
+            photos,
+            permission_granted=permission_granted,
+            partial_access=partial_access,
+            has_more=has_more,
+            thumb_lookup=thumb_lookup,
+        )
+
+    def update_photo_thumbnail(self, photo_id: str, data: bytes | None) -> None:
+        """Update a single photo tile thumbnail in place on the Photos tab."""
+        self._photos_view.update_thumbnail(photo_id, data)
+
+    def open_photo_lightbox(
+        self,
+        photo: PhotoItem,
+        local_path: Path | None = None,
+        thumb_bytes: bytes | None = None,
+        *,
+        on_cancel: Callable[[PhotoItem], None] | None = None,
+    ) -> PhotoLightboxDialog:
+        """Open the photo lightbox dialog for `photo`."""
+        return self._photos_view.open_lightbox(
+            photo,
+            local_path=local_path,
+            thumb_bytes=thumb_bytes,
+            on_cancel=on_cancel,
+        )
+
+    def on_photo_download_ready(
+        self,
+        photo_id: str,
+        local_path: Path,
+        thumb_bytes: bytes | None = None,
+    ) -> None:
+        """Deliver a completed full-resolution photo download to an open lightbox."""
+        self._photos_view.on_photo_download_ready(photo_id, local_path, thumb_bytes=thumb_bytes)
+
+    def on_photo_download_failed(self, photo_id: str, error: str) -> None:
+        """Report a failed full-resolution photo download to an open lightbox."""
+        self._photos_view.on_photo_download_failed(photo_id, error)
 
     def set_transfers(self, records: list[TransferRecord]) -> None:
         """Update the Files tab transfer list."""
@@ -459,6 +550,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._dnd_button.set_sensitive(self._connected)
         self._ringer_button.set_sensitive(self._connected)
         self._send_clipboard_button.set_sensitive(self._connected)
+        self._photos_view.set_connection_status(self._connected, self._device_label)
         self._files_view.set_connection_status(self._connected, self._device_label)
         self._refresh_screen_status_page()
 
