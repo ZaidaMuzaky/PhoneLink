@@ -12,7 +12,7 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
+from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango
 
 from phonelink.state.models import PHOTO_THUMB_MAX_BYTES, PHOTO_THUMB_MAX_IDS, PhotoItem
 
@@ -76,7 +76,8 @@ def build_drag_content_for_path(path: Path | None) -> Gdk.ContentProvider | None
         return None
     gio_file = Gio.File.new_for_path(str(candidate))
     file_list = Gdk.FileList.new_from_list([gio_file])
-    return Gdk.ContentProvider.new_for_value(file_list)
+    value = GObject.Value(Gdk.FileList, file_list)
+    return Gdk.ContentProvider.new_for_value(value)
 
 
 def _set_banner_use_markup_false(banner: Adw.Banner) -> None:
@@ -114,6 +115,7 @@ class PhotoLightboxDialog(Adw.Dialog):
         self._on_copy = on_copy
         self._on_save = on_save
         self._on_cancel = on_cancel
+        self._cancel_emitted = False
         self._preview_state = "loading"
 
         display_name = photo.filename or photo.photo_id
@@ -236,6 +238,7 @@ class PhotoLightboxDialog(Adw.Dialog):
         toolbar_view.add_bottom_bar(action_bar)
         self.set_child(toolbar_view)
 
+        self.connect("closed", self._on_dialog_closed)
         self._apply_local_file()
 
     def _apply_local_file(self) -> None:
@@ -351,9 +354,18 @@ class PhotoLightboxDialog(Adw.Dialog):
         except GLib.Error:
             pass
 
+    def _emit_cancel_once(self) -> None:
+        if not self._cancel_emitted:
+            self._cancel_emitted = True
+            if self._on_cancel is not None:
+                self._on_cancel(self._photo)
+
+    def _on_dialog_closed(self, _dlg: Adw.Dialog) -> None:
+        if self._preview_state == "loading":
+            self._emit_cancel_once()
+
     def _on_cancel_clicked(self, _button: Gtk.Button) -> None:
-        if self._on_cancel is not None:
-            self._on_cancel(self._photo)
+        self._emit_cancel_once()
         self.close()
 
 
@@ -636,6 +648,7 @@ class PhotosView(Gtk.Box):
         new_ids = [p.photo_id for p in new_photos]
         can_update_in_place = old_ids == new_ids and all(pid in self._tiles for pid in new_ids)
 
+        missing: list[str] = []
         self._photos = new_photos
         if can_update_in_place:
             for photo in self._photos:
@@ -644,32 +657,29 @@ class PhotosView(Gtk.Box):
                 tile.label.set_label(photo.filename or photo.photo_id)
                 if thumb_lookup is not None:
                     raw = thumb_lookup(photo.photo_id)
-                    texture = _decode_thumbnail_texture(raw)
-                    if texture is not None:
-                        tile.picture.set_paintable(texture)
+                    if raw is None:
+                        missing.append(photo.photo_id)
+                    else:
+                        texture = _decode_thumbnail_texture(raw)
+                        if texture is not None:
+                            tile.picture.set_paintable(texture)
         else:
             self._clear_tiles()
             for photo in self._photos:
-                raw = thumb_lookup(photo.photo_id) if thumb_lookup is not None else None
+                raw = None
+                if thumb_lookup is not None:
+                    raw = thumb_lookup(photo.photo_id)
+                    if raw is None:
+                        missing.append(photo.photo_id)
                 tile = self._build_tile(photo, raw)
                 self._tiles[photo.photo_id] = tile
                 self._flow_box.append(tile.child)
 
         self._refresh_state()
 
-        if (
-            self._connected
-            and self._permission_granted
-            and thumb_lookup is not None
-            and self._photos
-        ):
-            missing = [
-                photo.photo_id
-                for photo in self._photos
-                if thumb_lookup(photo.photo_id) is None
-            ]
-            if missing:
-                self._on_request_thumbnails(missing[:PHOTO_THUMB_MAX_IDS])
+        if self._connected and self._permission_granted and missing:
+            for i in range(0, len(missing), PHOTO_THUMB_MAX_IDS):
+                self._on_request_thumbnails(missing[i : i + PHOTO_THUMB_MAX_IDS])
 
     def update_thumbnail(self, photo_id: str, data: bytes | None) -> None:
         """Update a single tile's thumbnail texture in place without rebuilding the grid."""

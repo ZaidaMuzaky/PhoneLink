@@ -1188,6 +1188,41 @@ def test_photos_view_states_markup_safety_thumbnail_update_and_drag(tmp_path):
     view.set_connection_status(False, "Xiaomi 12")
     assert view._stack.get_visible_child_name() == "disconnected"
 
+    # 25 uncached photos emit all missing IDs in chunked batches of [20, 5],
+    # calling thumb_lookup strictly once per photo.
+    many_photos = [
+        PhotoItem(
+            photo_id=f"batch-{i}",
+            filename=f"IMG_{i:04d}.jpg",
+            mime_type="image/jpeg",
+            size_bytes=1024,
+            width=640,
+            height=480,
+            date_taken_ms=1_733_068_000_000 - i,
+        )
+        for i in range(25)
+    ]
+    requested_batches: list[list[str]] = []
+    lookup_counts: dict[str, int] = {}
+
+    def _counting_lookup(pid: str) -> bytes | None:
+        lookup_counts[pid] = lookup_counts.get(pid, 0) + 1
+        return None
+
+    chunk_view = PhotosView(on_request_thumbnails=requested_batches.append)
+    chunk_view.set_connection_status(True, "Xiaomi 12")
+    chunk_view.set_photos(
+        many_photos,
+        permission_granted=True,
+        partial_access=False,
+        has_more=False,
+        thumb_lookup=_counting_lookup,
+    )
+    assert [len(batch) for batch in requested_batches] == [20, 5]
+    assert requested_batches[0] + requested_batches[1] == [f"batch-{i}" for i in range(25)]
+    assert all(count == 1 for count in lookup_counts.values())
+    assert len(lookup_counts) == 25
+
 
 @pytest.mark.skipif(not _gtk_available(), reason="GTK4 display unavailable")
 def test_photo_lightbox_dialog_loading_heic_fallback_and_full_res(tmp_path):
@@ -1262,6 +1297,23 @@ def test_photo_lightbox_dialog_loading_heic_fallback_and_full_res(tmp_path):
     assert dlg._error_label.get_label() == "Download failed: <timeout>"
     assert dlg._save_button.get_sensitive() is False
     assert dlg._open_button.get_sensitive() is False
+
+    # Closing while loading invokes on_cancel once; Cancel button + close also invokes once.
+    cancel_dismiss: list[PhotoItem] = []
+    dlg_dismiss = PhotoLightboxDialog(photo, local_path=None, on_cancel=cancel_dismiss.append)
+    dlg_dismiss.emit("closed")
+    assert cancel_dismiss == [photo]
+
+    cancel_btn: list[PhotoItem] = []
+    dlg_btn = PhotoLightboxDialog(photo, local_path=None, on_cancel=cancel_btn.append)
+    dlg_btn._cancel_button.emit("clicked")
+    dlg_btn.emit("closed")
+    assert cancel_btn == [photo]
+
+    cancel_done: list[PhotoItem] = []
+    dlg_done = PhotoLightboxDialog(photo, local_path=png_file, on_cancel=cancel_done.append)
+    dlg_done.emit("closed")
+    assert cancel_done == []
 
 
 @pytest.mark.skipif(not _gtk_available(), reason="GTK4 display unavailable")
