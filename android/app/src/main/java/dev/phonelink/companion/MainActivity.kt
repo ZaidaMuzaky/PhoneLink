@@ -162,6 +162,12 @@ private fun PhoneLinkApp(
         }
     }
 
+    val photoPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions(),
+    ) { _ ->
+        refreshAll()
+    }
+
     LaunchedEffect(Unit) {
         if (identityStore.isPaired() &&
             ConnectionForegroundService.connectionState.value !is ConnectionState.Connected
@@ -190,6 +196,23 @@ private fun PhoneLinkApp(
                     onContinueToPairing = {
                         refreshAll()
                         currentScreen = AppScreen.PAIRING
+                    },
+                    onRequestPhotoPermission = {
+                        val permissions = when {
+                            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> arrayOf(
+                                Manifest.permission.READ_MEDIA_IMAGES,
+                                Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
+                            )
+
+                            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> arrayOf(
+                                Manifest.permission.READ_MEDIA_IMAGES,
+                            )
+
+                            else -> arrayOf(
+                                Manifest.permission.READ_EXTERNAL_STORAGE,
+                            )
+                        }
+                        photoPermissionLauncher.launch(permissions)
                     },
                     onBackToDashboard = if (onboardingStatus.paired) {
                         { currentScreen = AppScreen.DASHBOARD }

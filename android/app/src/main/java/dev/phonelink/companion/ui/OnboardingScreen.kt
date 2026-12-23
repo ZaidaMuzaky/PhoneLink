@@ -41,6 +41,7 @@ fun OnboardingScreen(
     onRefreshStatus: () -> Unit,
     onRequestPostNotifications: () -> Unit,
     onContinueToPairing: () -> Unit,
+    onRequestPhotoPermission: () -> Unit = {},
     onBackToDashboard: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
@@ -118,6 +119,20 @@ fun OnboardingScreen(
             isPositive = status.accessibilityEnabled,
             actionLabel = if (status.accessibilityEnabled) null else "Open Settings",
             onAction = { PermissionChecker.openAccessibilitySettings(context) },
+        )
+
+        val (photoBadge, photoPositive, photoAction) = when (status.photoPermissionState) {
+            PhotoPermissionState.GRANTED_ALL -> Triple("All Photos", true, null)
+            PhotoPermissionState.GRANTED_SELECTED -> Triple("Selected Photos", true, "Manage")
+            PhotoPermissionState.DENIED -> Triple("Not granted", false, "Grant")
+        }
+        PermissionStatusCard(
+            title = "Photos Access",
+            description = "Allows your Fedora desktop to browse recent photos, view thumbnails, and download full-resolution images.",
+            badgeText = photoBadge,
+            isPositive = photoPositive,
+            actionLabel = photoAction,
+            onAction = onRequestPhotoPermission,
         )
 
         PermissionStatusCard(

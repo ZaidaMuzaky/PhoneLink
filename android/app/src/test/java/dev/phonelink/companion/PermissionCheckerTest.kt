@@ -2,6 +2,8 @@ package dev.phonelink.companion
 
 import dev.phonelink.companion.ui.OnboardingStatus
 import dev.phonelink.companion.ui.OnboardingStep
+import dev.phonelink.companion.ui.PermissionChecker
+import dev.phonelink.companion.ui.PhotoPermissionState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -128,5 +130,99 @@ class PermissionCheckerTest {
 
         assertTrue(status.isReadyForPhase1Pairing())
         assertTrue(status.missingSteps().isEmpty())
+        assertEquals(PhotoPermissionState.DENIED, status.photoPermissionState)
+    }
+
+    @Test
+    fun resolvePhotoPermissionStateApi34Plus() {
+        assertEquals(
+            PhotoPermissionState.GRANTED_ALL,
+            PermissionChecker.resolvePhotoPermissionState(
+                sdkInt = 34,
+                hasReadMediaImages = true,
+                hasVisualUserSelected = false,
+                hasReadExternalStorage = false,
+            ),
+        )
+        assertEquals(
+            PhotoPermissionState.GRANTED_ALL,
+            PermissionChecker.resolvePhotoPermissionState(
+                sdkInt = 35,
+                hasReadMediaImages = true,
+                hasVisualUserSelected = true,
+                hasReadExternalStorage = false,
+            ),
+        )
+        assertEquals(
+            PhotoPermissionState.GRANTED_SELECTED,
+            PermissionChecker.resolvePhotoPermissionState(
+                sdkInt = 34,
+                hasReadMediaImages = false,
+                hasVisualUserSelected = true,
+                hasReadExternalStorage = false,
+            ),
+        )
+        assertEquals(
+            PhotoPermissionState.DENIED,
+            PermissionChecker.resolvePhotoPermissionState(
+                sdkInt = 34,
+                hasReadMediaImages = false,
+                hasVisualUserSelected = false,
+                hasReadExternalStorage = true,
+            ),
+        )
+    }
+
+    @Test
+    fun resolvePhotoPermissionStateApi33() {
+        assertEquals(
+            PhotoPermissionState.GRANTED_ALL,
+            PermissionChecker.resolvePhotoPermissionState(
+                sdkInt = 33,
+                hasReadMediaImages = true,
+                hasVisualUserSelected = false,
+                hasReadExternalStorage = false,
+            ),
+        )
+        assertEquals(
+            PhotoPermissionState.DENIED,
+            PermissionChecker.resolvePhotoPermissionState(
+                sdkInt = 33,
+                hasReadMediaImages = false,
+                hasVisualUserSelected = true,
+                hasReadExternalStorage = true,
+            ),
+        )
+    }
+
+    @Test
+    fun resolvePhotoPermissionStateApi31And32() {
+        assertEquals(
+            PhotoPermissionState.GRANTED_ALL,
+            PermissionChecker.resolvePhotoPermissionState(
+                sdkInt = 31,
+                hasReadMediaImages = false,
+                hasVisualUserSelected = false,
+                hasReadExternalStorage = true,
+            ),
+        )
+        assertEquals(
+            PhotoPermissionState.GRANTED_ALL,
+            PermissionChecker.resolvePhotoPermissionState(
+                sdkInt = 32,
+                hasReadMediaImages = false,
+                hasVisualUserSelected = false,
+                hasReadExternalStorage = true,
+            ),
+        )
+        assertEquals(
+            PhotoPermissionState.DENIED,
+            PermissionChecker.resolvePhotoPermissionState(
+                sdkInt = 32,
+                hasReadMediaImages = true,
+                hasVisualUserSelected = true,
+                hasReadExternalStorage = false,
+            ),
+        )
     }
 }

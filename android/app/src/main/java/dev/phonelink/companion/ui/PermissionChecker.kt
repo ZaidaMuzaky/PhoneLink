@@ -26,6 +26,12 @@ enum class OnboardingStep {
     PAIR_DESKTOP,
 }
 
+enum class PhotoPermissionState {
+    GRANTED_ALL,
+    GRANTED_SELECTED,
+    DENIED,
+}
+
 data class OnboardingStatus(
     val postNotifications: Boolean,
     val dndAccess: Boolean,
@@ -33,6 +39,7 @@ data class OnboardingStatus(
     val paired: Boolean,
     val notificationAccess: Boolean = false,
     val accessibilityEnabled: Boolean = false,
+    val photoPermissionState: PhotoPermissionState = PhotoPermissionState.DENIED,
 ) {
     /**
      * Phase 1 pairing only requires POST_NOTIFICATIONS so that the connectedDevice
@@ -78,6 +85,7 @@ object PermissionChecker {
             NotificationManagerCompat.getEnabledListenerPackages(context).contains(context.packageName)
 
         val accessibilityEnabled = isAccessibilityServiceEnabled(context)
+        val photoPermissionState = checkPhotoPermission(context)
 
         return OnboardingStatus(
             postNotifications = postNotifications,
@@ -86,6 +94,53 @@ object PermissionChecker {
             paired = identityStore.isPaired(),
             notificationAccess = notificationAccess,
             accessibilityEnabled = accessibilityEnabled,
+            photoPermissionState = photoPermissionState,
+        )
+    }
+
+    fun resolvePhotoPermissionState(
+        sdkInt: Int,
+        hasReadMediaImages: Boolean,
+        hasVisualUserSelected: Boolean,
+        hasReadExternalStorage: Boolean,
+    ): PhotoPermissionState = when {
+        sdkInt >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> when {
+            hasReadMediaImages -> PhotoPermissionState.GRANTED_ALL
+            hasVisualUserSelected -> PhotoPermissionState.GRANTED_SELECTED
+            else -> PhotoPermissionState.DENIED
+        }
+
+        sdkInt >= Build.VERSION_CODES.TIRAMISU -> {
+            if (hasReadMediaImages) PhotoPermissionState.GRANTED_ALL else PhotoPermissionState.DENIED
+        }
+
+        else -> {
+            if (hasReadExternalStorage) PhotoPermissionState.GRANTED_ALL else PhotoPermissionState.DENIED
+        }
+    }
+
+    fun checkPhotoPermission(context: Context): PhotoPermissionState {
+        val sdkInt = Build.VERSION.SDK_INT
+        val hasReadMediaImages = sdkInt >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.READ_MEDIA_IMAGES,
+            ) == PackageManager.PERMISSION_GRANTED
+        val hasVisualUserSelected = sdkInt >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
+            ) == PackageManager.PERMISSION_GRANTED
+        val hasReadExternalStorage = sdkInt < Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.READ_EXTERNAL_STORAGE,
+            ) == PackageManager.PERMISSION_GRANTED
+        return resolvePhotoPermissionState(
+            sdkInt = sdkInt,
+            hasReadMediaImages = hasReadMediaImages,
+            hasVisualUserSelected = hasVisualUserSelected,
+            hasReadExternalStorage = hasReadExternalStorage,
         )
     }
 
