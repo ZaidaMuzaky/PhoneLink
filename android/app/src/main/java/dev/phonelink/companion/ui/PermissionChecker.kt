@@ -144,6 +144,11 @@ object PermissionChecker {
         )
     }
 
+    fun shouldNotifyPhotoPermissionChange(
+        previous: PhotoPermissionState,
+        current: PhotoPermissionState,
+    ): Boolean = previous != current
+
     fun isAccessibilityServiceEnabled(context: Context): Boolean {
         if (AccessibilityInputBridge.isEnabled.value) return true
         val expectedComponent = ComponentName(context, PhoneLinkAccessibilityService::class.java)

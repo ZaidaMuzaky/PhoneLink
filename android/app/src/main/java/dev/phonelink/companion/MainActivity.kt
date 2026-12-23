@@ -63,6 +63,7 @@ import dev.phonelink.companion.ui.NotificationFilterScreen
 import dev.phonelink.companion.ui.OnboardingScreen
 import dev.phonelink.companion.ui.PairingScreen
 import dev.phonelink.companion.ui.PermissionChecker
+import dev.phonelink.companion.ui.PhotoPermissionState
 import java.util.Locale
 
 private enum class AppScreen {
@@ -73,9 +74,22 @@ private enum class AppScreen {
 }
 
 class MainActivity : ComponentActivity() {
+    private var lastPhotoPermissionState: PhotoPermissionState? = null
+
+    internal fun syncPhotoPermissionState(forceNotify: Boolean = false) {
+        val current = PermissionChecker.checkPhotoPermission(applicationContext)
+        val previous = lastPhotoPermissionState
+        lastPhotoPermissionState = current
+        if (forceNotify ||
+            (previous != null && PermissionChecker.shouldNotifyPhotoPermissionChange(previous, current))
+        ) {
+            ConnectionForegroundService.notifyPhotoPermissionChanged(applicationContext)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        lastPhotoPermissionState = PermissionChecker.checkPhotoPermission(applicationContext)
         val identityStore = IdentityStore(applicationContext)
         runCatching { identityStore.getOrCreateClientIdentity() }
         val controlClient = ControlClient(identityStore)
@@ -86,6 +100,7 @@ class MainActivity : ComponentActivity() {
                     PhoneLinkApp(
                         identityStore = identityStore,
                         controlClient = controlClient,
+                        onPhotoPermissionDialogResult = { syncPhotoPermissionState(forceNotify = true) },
                     )
                 }
             }
@@ -95,6 +110,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         NotificationBridge.requestRebindIfNeeded(applicationContext)
+        syncPhotoPermissionState(forceNotify = false)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -134,6 +150,7 @@ class MainActivity : ComponentActivity() {
 private fun PhoneLinkApp(
     identityStore: IdentityStore,
     controlClient: ControlClient,
+    onPhotoPermissionDialogResult: () -> Unit,
 ) {
     val context = LocalContext.current
     var onboardingStatus by remember {
@@ -166,7 +183,7 @@ private fun PhoneLinkApp(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
     ) { _ ->
         refreshAll()
-        ConnectionForegroundService.notifyPhotoPermissionChanged(context)
+        onPhotoPermissionDialogResult()
     }
 
     LaunchedEffect(Unit) {

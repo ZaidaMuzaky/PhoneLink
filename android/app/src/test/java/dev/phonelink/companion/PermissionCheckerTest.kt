@@ -225,4 +225,38 @@ class PermissionCheckerTest {
             ),
         )
     }
+
+    @Test
+    fun shouldNotifyPhotoPermissionChangeDetectsTransitionsOnly() {
+        assertTrue(
+            PermissionChecker.shouldNotifyPhotoPermissionChange(
+                previous = PhotoPermissionState.DENIED,
+                current = PhotoPermissionState.GRANTED_SELECTED,
+            ),
+        )
+        assertTrue(
+            PermissionChecker.shouldNotifyPhotoPermissionChange(
+                previous = PhotoPermissionState.GRANTED_SELECTED,
+                current = PhotoPermissionState.GRANTED_ALL,
+            ),
+        )
+        assertTrue(
+            PermissionChecker.shouldNotifyPhotoPermissionChange(
+                previous = PhotoPermissionState.GRANTED_ALL,
+                current = PhotoPermissionState.DENIED,
+            ),
+        )
+        assertFalse(
+            PermissionChecker.shouldNotifyPhotoPermissionChange(
+                previous = PhotoPermissionState.GRANTED_ALL,
+                current = PhotoPermissionState.GRANTED_ALL,
+            ),
+        )
+        assertFalse(
+            PermissionChecker.shouldNotifyPhotoPermissionChange(
+                previous = PhotoPermissionState.GRANTED_SELECTED,
+                current = PhotoPermissionState.GRANTED_SELECTED,
+            ),
+        )
+    }
 }
