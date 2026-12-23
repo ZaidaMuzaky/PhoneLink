@@ -43,14 +43,25 @@ PHASE2_PLAN2_TYPES = {
 }
 
 
+PHASE2_PLAN3_TYPES = {
+    "photos_list_request",
+    "photos_list_response",
+    "photo_thumbnail_request",
+    "photo_thumbnail_response",
+    "photo_download_request",
+    "photos_changed",
+}
+
+
 def test_control_frames_vectors_schema_and_non_ascii():
     vectors = json.loads((ROOT / "shared/test-vectors/control_frames.json").read_text(encoding="utf-8"))
-    assert len(vectors["valid"]) == 34
+    assert len(vectors["valid"]) == 40
     present_types = {case["message"]["type"] for case in vectors["valid"]}
     assert PLAN2_TYPES <= present_types
     assert PLAN3_TYPES <= present_types
     assert PHASE2_PLAN1_TYPES <= present_types
     assert PHASE2_PLAN2_TYPES <= present_types
+    assert PHASE2_PLAN3_TYPES <= present_types
     assert any(not case["message"]["payload"].get("device_name", "").isascii() for case in vectors["valid"])
     assert any(
         case["message"]["type"] == "input_event"
@@ -67,6 +78,11 @@ def test_control_frames_vectors_schema_and_non_ascii():
         case["message"]["type"] == "clipboard_sync"
         and case["message"]["payload"].get("content_type") == "text"
         and not case["message"]["payload"].get("text", "").isascii()
+        for case in vectors["valid"]
+    )
+    assert any(
+        case["message"]["type"] == "photos_list_response"
+        and any(not item.get("filename", "").isascii() for item in case["message"]["payload"].get("photos", []))
         for case in vectors["valid"]
     )
     for case in vectors["valid"]:

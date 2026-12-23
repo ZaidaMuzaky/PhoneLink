@@ -29,6 +29,7 @@ DEFAULT_CAPABILITIES = [
     "screen",
     "files",
     "clipboard",
+    "photos",
 ]
 
 

@@ -1,6 +1,6 @@
 # PhoneLink Wire Protocol Specification (v1)
 
-**Status:** Active (Phase 2, Plan 2)  
+**Status:** Active (Phase 2, Plan 3)  
 **Single Source of Truth:** Every wire message, frame format, pairing formula, and discovery record MUST match this document and `shared/test-vectors/`.
 
 ---
@@ -456,6 +456,80 @@ Phase 2 Plan 2 extends the authenticated `control` channel with bidirectional te
 
 ---
 
+## 3f. Phase 2 Plan 3 Control Message Payloads (Photos Gallery)
+
+Phase 2 Plan 3 extends the authenticated `control` channel with recent-photos gallery listing, on-demand JPEG/WebP thumbnail fetching, full-resolution photo download requests (fulfilled via the existing binary `transfer` channel §6b with `purpose="photo"`), and live library/permission change notifications. Clients supporting the photos gallery advertise `"photos"` in `hello.capabilities` (e.g., `["notifications", "device_status", "quick_toggles", "media", "screen", "files", "clipboard", "photos"]`).
+
+### 1. `photos_list_request` (Desktop → Android)
+
+```json
+{"limit":40,"cursor":"1733068000:42"}
+```
+
+- Key order: `limit`, `cursor`.
+- `limit`: integer `1..100`.
+- `cursor`: `""` (start from newest) or `<nonneg_int>:<nonneg_int>` (`<date_added_sec>:<id>` ASCII digits only).
+
+### 2. `photos_list_response` (Android → Desktop)
+
+```json
+{"permission_granted":true,"partial_access":false,"photos":[{"photo_id":"42","filename":"旅行写真 2026.jpg","mime_type":"image/jpeg","size_bytes":2048576,"width":4032,"height":3024,"date_taken_ms":1733068000000}],"next_cursor":"1733067999:41","has_more":true}
+```
+
+- Outer key order: `permission_granted`, `partial_access`, `photos`, `next_cursor`, `has_more`.
+- Photo item key order: `photo_id`, `filename`, `mime_type`, `size_bytes`, `width`, `height`, `date_taken_ms`.
+- `permission_granted`, `partial_access`, `has_more`: boolean.
+- `photos`: JSON array of photo items (up to `100` items per page).
+- `photo_id`: non-blank string.
+- `filename`, `mime_type`: string (UTF-8 non-ASCII allowed in `filename`).
+- `size_bytes`, `width`, `height`, `date_taken_ms`: integer `>= 0`.
+- `next_cursor`: `""` or `<nonneg_int>:<nonneg_int>` ASCII digits only.
+
+### 3. `photo_thumbnail_request` (Desktop → Android)
+
+```json
+{"photo_ids":["42","41"],"max_dim":256}
+```
+
+- Key order: `photo_ids`, `max_dim`.
+- `photo_ids`: JSON array of `1..20` items, each a non-blank string.
+- `max_dim`: integer `96..512` (longest edge target in pixels).
+
+### 4. `photo_thumbnail_response` (Android → Desktop)
+
+```json
+{"photo_id":"42","mime_type":"image/jpeg","width":256,"height":192,"data_b64":"/9j/4AAQSkZJRgABAQAAAQABAAD/2Q==","error":""}
+```
+
+- Key order: `photo_id`, `mime_type`, `width`, `height`, `data_b64`, `error`.
+- `photo_id`: non-blank string.
+- `mime_type`: string (e.g., `"image/jpeg"`, or `""` on error).
+- `width`, `height`: integer `>= 0`.
+- `data_b64`: strict RFC 4648 standard Base64 string whose decoded byte length is `<= 49_152` bytes (48 KiB). MUST be `""` when `error != ""`.
+- `error`: `"" | "not_found" | "permission_denied" | "decode_error"`.
+
+### 5. `photo_download_request` (Desktop → Android)
+
+```json
+{"transfer_id":"tx-photo-001","photo_id":"42"}
+```
+
+- Key order: `transfer_id`, `photo_id`.
+- `transfer_id`: string matching `^[A-Za-z0-9_-]{1,128}$`.
+- `photo_id`: non-blank string.
+- Android fulfills the request by sending `transfer_offer(direction="phone_to_desktop", purpose="photo", photo_id=...)` on the control channel and streaming full-resolution bytes over `channel="transfer"` (§6b).
+
+### 6. `photos_changed` (Android → Desktop)
+
+```json
+{"reason":"media_store_changed"}
+```
+
+- Key order: `reason`.
+- `reason`: `"media_store_changed" | "permission_changed"`.
+
+---
+
 ## 4. QR Payload, SAS Formula & Pairing Security
 
 ### QR Code Payload JSON
@@ -573,12 +647,13 @@ After completing mTLS and sending `hello` with `"channel": "transfer"` on port `
 - **Plan 3 (Screen Mirroring & Remote Control):** `screen_start`, `screen_stop`, `screen_config`, `request_keyframe`, `input_event` (`tap`, `swipe`, `scroll`, `nav_action`, `text_input`).
 - **Phase 2 Plan 1 (File Transfer):** `transfer_offer`, `transfer_accept`, `transfer_cancel`, `transfer_complete`.
 - **Phase 2 Plan 2 (Shared Clipboard):** `clipboard_sync`.
+- **Phase 2 Plan 3 (Photos Gallery):** `photos_list_request`, `photos_list_response`, `photo_thumbnail_request`, `photo_thumbnail_response`, `photo_download_request`, `photos_changed`.
 
 ---
 
 ## 8. Shared Test Vectors
 
-- `shared/test-vectors/control_frames.json`: Canonical Plan 1, Plan 2, Plan 3, Phase 2 Plan 1, and Phase 2 Plan 2 control frame byte parity (34 valid vectors including non-ASCII UTF-8 strings) and invalid frame lengths (`0`, `1048577`, `2147483648`).
+- `shared/test-vectors/control_frames.json`: Canonical Plan 1, Plan 2, Plan 3, Phase 2 Plan 1, Phase 2 Plan 2, and Phase 2 Plan 3 control frame byte parity (40 valid vectors including non-ASCII UTF-8 strings) and invalid frame lengths (`0`, `1048577`, `2147483648`).
 - `shared/test-vectors/media_frames.json`: Canonical Plan 3 binary media frame vectors (`config_sps_pps`, `keyframe_idr`, `delta_slice`), invalid frame lengths (`0`, `9`, `4194305`, `2147483648`), and invalid flags (`4`, `255`).
 - `shared/test-vectors/transfer_frames.json`: Canonical Phase 2 Plan 1 binary transfer frame vectors (`data_chunk`, `eof_sha256`, `abort_stream`), invalid frame lengths (`0`, `8`, `1048577`, `2147483648`), invalid flags (`3`, `4`, `255`), and invalid per-flag payload lengths (`DATA`: `[0]`, `EOF`: `[0, 31, 33]`, `ABORT`: `[1]`).
 - `shared/test-vectors/pairing_payload.json`: Valid/invalid QR pairing payloads and canonical SAS test vectors.

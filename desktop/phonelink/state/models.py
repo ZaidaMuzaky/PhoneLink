@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import re
 from dataclasses import dataclass, field
@@ -1278,6 +1280,407 @@ def build_clipboard_sync(
             "transfer_id": validated.transfer_id,
             "source": validated.source,
         },
+        msg_id=msg_id,
+        ts=ts,
+    )
+
+
+# --- Phase 2 Plan 3: Photos Gallery ---
+
+PHOTOS_LIST_LIMIT_MIN = 1
+PHOTOS_LIST_LIMIT_MAX = 100
+PHOTO_THUMB_MAX_IDS = 20
+PHOTO_THUMB_DIM_MIN = 96
+PHOTO_THUMB_DIM_MAX = 512
+PHOTO_THUMB_MAX_BYTES = 49_152
+
+PHASE2_PLAN3_MESSAGE_TYPES = frozenset({
+    "photos_list_request",
+    "photos_list_response",
+    "photo_thumbnail_request",
+    "photo_thumbnail_response",
+    "photo_download_request",
+    "photos_changed",
+})
+
+PHOTO_THUMB_ERRORS = frozenset({"", "not_found", "permission_denied", "decode_error"})
+PHOTOS_CHANGED_REASONS = frozenset({"media_store_changed", "permission_changed"})
+
+_PHOTO_CURSOR_RE = re.compile(r"^[0-9]+:[0-9]+\Z", re.ASCII)
+
+
+def is_valid_photo_cursor(cursor: str) -> bool:
+    """Return True iff `cursor` matches `<nonneg_int>:<nonneg_int>` (ASCII digits only)."""
+    return isinstance(cursor, str) and _PHOTO_CURSOR_RE.match(cursor) is not None
+
+
+@dataclass(frozen=True)
+class PhotosListRequest:
+    """Paginated gallery listing request sent by Desktop."""
+
+    limit: int
+    cursor: str = ""
+
+
+@dataclass(frozen=True)
+class PhotoItem:
+    """Metadata entry for a single photo in `photos_list_response`."""
+
+    photo_id: str
+    filename: str
+    mime_type: str
+    size_bytes: int
+    width: int
+    height: int
+    date_taken_ms: int
+
+
+@dataclass(frozen=True)
+class PhotosListResponse:
+    """Paginated photo library response reported by Android."""
+
+    permission_granted: bool
+    partial_access: bool
+    photos: tuple[PhotoItem, ...]
+    next_cursor: str
+    has_more: bool
+
+
+@dataclass(frozen=True)
+class PhotoThumbnailRequest:
+    """Batch thumbnail request sent by Desktop."""
+
+    photo_ids: tuple[str, ...]
+    max_dim: int
+
+
+@dataclass(frozen=True)
+class PhotoThumbnailResponse:
+    """Single thumbnail result or error reported by Android."""
+
+    photo_id: str
+    mime_type: str
+    width: int
+    height: int
+    data_b64: str
+    error: str = ""
+
+
+@dataclass(frozen=True)
+class PhotoDownloadRequest:
+    """Full-resolution photo download request sent by Desktop."""
+
+    transfer_id: str
+    photo_id: str
+
+
+@dataclass(frozen=True)
+class PhotosChangedNotice:
+    """MediaStore or permission change notification sent by Android."""
+
+    reason: str
+
+
+def _validate_photo_cursor_or_empty(cursor: object, field_name: str) -> str:
+    if not isinstance(cursor, str):
+        raise ProtocolError(f"Field '{field_name}' must be a string")
+    if cursor != "" and not is_valid_photo_cursor(cursor):
+        raise ProtocolError(f"Invalid {field_name}: {cursor!r}")
+    return cursor
+
+
+def _validate_photo_id(photo_id: object) -> str:
+    if not isinstance(photo_id, str) or not photo_id.strip():
+        raise ProtocolError("Field 'photo_id' must be a non-blank string")
+    return photo_id
+
+
+def _validate_photo_ids(photo_ids: object) -> tuple[str, ...]:
+    if not isinstance(photo_ids, (list, tuple)):
+        raise ProtocolError("Field 'photo_ids' must be a JSON array")
+    if len(photo_ids) < 1 or len(photo_ids) > PHOTO_THUMB_MAX_IDS:
+        raise ProtocolError(
+            f"Field 'photo_ids' must contain 1..{PHOTO_THUMB_MAX_IDS} items, got {len(photo_ids)}"
+        )
+    validated: list[str] = []
+    for item in photo_ids:
+        if not isinstance(item, str) or not item.strip():
+            raise ProtocolError("Entries in 'photo_ids' must be non-blank strings")
+        validated.append(item)
+    return tuple(validated)
+
+
+def _validate_thumbnail_b64(data_b64: object, error: str) -> str:
+    if not isinstance(data_b64, str):
+        raise ProtocolError("Field 'data_b64' must be a string")
+    if error != "":
+        if data_b64 != "":
+            raise ProtocolError("Field 'data_b64' must be empty when 'error' is non-empty")
+        return data_b64
+    if data_b64 == "":
+        return data_b64
+    if not data_b64.isascii():
+        raise ProtocolError("Field 'data_b64' must contain ASCII base64 characters")
+    try:
+        decoded = base64.b64decode(data_b64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ProtocolError(f"Field 'data_b64' is not valid strict base64: {exc}") from exc
+    if len(decoded) > PHOTO_THUMB_MAX_BYTES:
+        raise ProtocolError(
+            f"Field 'data_b64' decoded size {len(decoded)} exceeds {PHOTO_THUMB_MAX_BYTES} bytes"
+        )
+    return data_b64
+
+
+def _validate_photo_item(item: PhotoItem) -> dict:
+    _validate_photo_id(item.photo_id)
+    if not isinstance(item.filename, str):
+        raise ProtocolError("Field 'filename' must be a string")
+    if not isinstance(item.mime_type, str):
+        raise ProtocolError("Field 'mime_type' must be a string")
+    if type(item.size_bytes) is not int or item.size_bytes < 0:
+        raise ProtocolError("Field 'size_bytes' must be an integer >= 0")
+    if type(item.width) is not int or item.width < 0:
+        raise ProtocolError("Field 'width' must be an integer >= 0")
+    if type(item.height) is not int or item.height < 0:
+        raise ProtocolError("Field 'height' must be an integer >= 0")
+    if type(item.date_taken_ms) is not int or item.date_taken_ms < 0:
+        raise ProtocolError("Field 'date_taken_ms' must be an integer >= 0")
+    return {
+        "photo_id": item.photo_id,
+        "filename": item.filename,
+        "mime_type": item.mime_type,
+        "size_bytes": item.size_bytes,
+        "width": item.width,
+        "height": item.height,
+        "date_taken_ms": item.date_taken_ms,
+    }
+
+
+def parse_photos_list_request(payload: object) -> PhotosListRequest:
+    """Parse and validate a `photos_list_request` payload."""
+    data = _require_dict(payload, "photos_list_request")
+    limit = _require_int(data, "limit", min_value=PHOTOS_LIST_LIMIT_MIN, max_value=PHOTOS_LIST_LIMIT_MAX)
+    cursor = _validate_photo_cursor_or_empty(data.get("cursor"), "cursor")
+    return PhotosListRequest(limit=limit, cursor=cursor)
+
+
+def parse_photo_item(payload: object) -> PhotoItem:
+    """Parse and validate a single photo metadata item."""
+    data = _require_dict(payload, "photo")
+    return PhotoItem(
+        photo_id=_require_str(data, "photo_id", allow_empty=False),
+        filename=_require_str(data, "filename", allow_empty=True),
+        mime_type=_require_str(data, "mime_type", allow_empty=True),
+        size_bytes=_require_int(data, "size_bytes", min_value=0),
+        width=_require_int(data, "width", min_value=0),
+        height=_require_int(data, "height", min_value=0),
+        date_taken_ms=_require_int(data, "date_taken_ms", min_value=0),
+    )
+
+
+def parse_photos_list_response(payload: object) -> PhotosListResponse:
+    """Parse and validate a `photos_list_response` payload."""
+    data = _require_dict(payload, "photos_list_response")
+    permission_granted = _require_bool(data, "permission_granted")
+    partial_access = _require_bool(data, "partial_access")
+    raw_photos = data.get("photos")
+    if not isinstance(raw_photos, list):
+        raise ProtocolError("Field 'photos' must be a JSON array")
+    photos = tuple(parse_photo_item(entry) for entry in raw_photos)
+    next_cursor = _validate_photo_cursor_or_empty(data.get("next_cursor"), "next_cursor")
+    has_more = _require_bool(data, "has_more")
+    return PhotosListResponse(
+        permission_granted=permission_granted,
+        partial_access=partial_access,
+        photos=photos,
+        next_cursor=next_cursor,
+        has_more=has_more,
+    )
+
+
+def parse_photo_thumbnail_request(payload: object) -> PhotoThumbnailRequest:
+    """Parse and validate a `photo_thumbnail_request` payload."""
+    data = _require_dict(payload, "photo_thumbnail_request")
+    photo_ids = _validate_photo_ids(data.get("photo_ids"))
+    max_dim = _require_int(data, "max_dim", min_value=PHOTO_THUMB_DIM_MIN, max_value=PHOTO_THUMB_DIM_MAX)
+    return PhotoThumbnailRequest(photo_ids=photo_ids, max_dim=max_dim)
+
+
+def parse_photo_thumbnail_response(payload: object) -> PhotoThumbnailResponse:
+    """Parse and validate a `photo_thumbnail_response` payload."""
+    data = _require_dict(payload, "photo_thumbnail_response")
+    photo_id = _require_str(data, "photo_id", allow_empty=False)
+    mime_type = _require_str(data, "mime_type", allow_empty=True)
+    width = _require_int(data, "width", min_value=0)
+    height = _require_int(data, "height", min_value=0)
+    error = _require_enum(_require_str(data, "error", allow_empty=True), PHOTO_THUMB_ERRORS, "photo thumbnail error")
+    data_b64 = _validate_thumbnail_b64(data.get("data_b64"), error)
+    return PhotoThumbnailResponse(
+        photo_id=photo_id,
+        mime_type=mime_type,
+        width=width,
+        height=height,
+        data_b64=data_b64,
+        error=error,
+    )
+
+
+def parse_photo_download_request(payload: object) -> PhotoDownloadRequest:
+    """Parse and validate a `photo_download_request` payload."""
+    data = _require_dict(payload, "photo_download_request")
+    transfer_id = _validate_transfer_id(data.get("transfer_id"))
+    photo_id = _require_str(data, "photo_id", allow_empty=False)
+    return PhotoDownloadRequest(transfer_id=transfer_id, photo_id=photo_id)
+
+
+def parse_photos_changed(payload: object) -> PhotosChangedNotice:
+    """Parse and validate a `photos_changed` payload."""
+    data = _require_dict(payload, "photos_changed")
+    reason = _require_enum(_require_str(data, "reason"), PHOTOS_CHANGED_REASONS, "photos_changed reason")
+    return PhotosChangedNotice(reason=reason)
+
+
+def build_photos_list_request(
+    limit: int = 40,
+    cursor: str = "",
+    *,
+    msg_id: str | None = None,
+    ts: int | None = None,
+) -> dict:
+    """Build a canonical `photos_list_request` control message."""
+    validated_limit = _validate_int_range(limit, "limit", PHOTOS_LIST_LIMIT_MIN, PHOTOS_LIST_LIMIT_MAX)
+    validated_cursor = _validate_photo_cursor_or_empty(cursor, "cursor")
+    return make_message(
+        "photos_list_request",
+        {"limit": validated_limit, "cursor": validated_cursor},
+        msg_id=msg_id,
+        ts=ts,
+    )
+
+
+def build_photos_list_response(
+    permission_granted: bool,
+    partial_access: bool,
+    photos: list[PhotoItem] | tuple[PhotoItem, ...],
+    next_cursor: str,
+    has_more: bool,
+    *,
+    msg_id: str | None = None,
+    ts: int | None = None,
+) -> dict:
+    """Build a canonical `photos_list_response` control message."""
+    if type(permission_granted) is not bool:
+        raise ProtocolError("Field 'permission_granted' must be a boolean")
+    if type(partial_access) is not bool:
+        raise ProtocolError("Field 'partial_access' must be a boolean")
+    if not isinstance(photos, (list, tuple)):
+        raise ProtocolError("Field 'photos' must be a sequence")
+    if type(has_more) is not bool:
+        raise ProtocolError("Field 'has_more' must be a boolean")
+    serialized_photos = [_validate_photo_item(item) for item in photos]
+    validated_next = _validate_photo_cursor_or_empty(next_cursor, "next_cursor")
+    return make_message(
+        "photos_list_response",
+        {
+            "permission_granted": permission_granted,
+            "partial_access": partial_access,
+            "photos": serialized_photos,
+            "next_cursor": validated_next,
+            "has_more": has_more,
+        },
+        msg_id=msg_id,
+        ts=ts,
+    )
+
+
+def build_photo_thumbnail_request(
+    photo_ids: list[str] | tuple[str, ...],
+    max_dim: int = 256,
+    *,
+    msg_id: str | None = None,
+    ts: int | None = None,
+) -> dict:
+    """Build a canonical `photo_thumbnail_request` control message."""
+    validated_ids = list(_validate_photo_ids(photo_ids))
+    validated_dim = _validate_int_range(max_dim, "max_dim", PHOTO_THUMB_DIM_MIN, PHOTO_THUMB_DIM_MAX)
+    return make_message(
+        "photo_thumbnail_request",
+        {"photo_ids": validated_ids, "max_dim": validated_dim},
+        msg_id=msg_id,
+        ts=ts,
+    )
+
+
+def build_photo_thumbnail_response(
+    photo_id: str,
+    mime_type: str,
+    width: int,
+    height: int,
+    data_b64: str,
+    error: str = "",
+    *,
+    msg_id: str | None = None,
+    ts: int | None = None,
+) -> dict:
+    """Build a canonical `photo_thumbnail_response` control message."""
+    validated_id = _validate_photo_id(photo_id)
+    if not isinstance(mime_type, str):
+        raise ProtocolError("Field 'mime_type' must be a string")
+    if type(width) is not int or width < 0:
+        raise ProtocolError("Field 'width' must be an integer >= 0")
+    if type(height) is not int or height < 0:
+        raise ProtocolError("Field 'height' must be an integer >= 0")
+    if not isinstance(error, str):
+        raise ProtocolError("Field 'error' must be a string")
+    validated_error = _require_enum(error, PHOTO_THUMB_ERRORS, "photo thumbnail error")
+    validated_b64 = _validate_thumbnail_b64(data_b64, validated_error)
+    return make_message(
+        "photo_thumbnail_response",
+        {
+            "photo_id": validated_id,
+            "mime_type": mime_type,
+            "width": width,
+            "height": height,
+            "data_b64": validated_b64,
+            "error": validated_error,
+        },
+        msg_id=msg_id,
+        ts=ts,
+    )
+
+
+def build_photo_download_request(
+    transfer_id: str,
+    photo_id: str,
+    *,
+    msg_id: str | None = None,
+    ts: int | None = None,
+) -> dict:
+    """Build a canonical `photo_download_request` control message."""
+    validated_tx = _validate_transfer_id(transfer_id)
+    validated_photo = _validate_photo_id(photo_id)
+    return make_message(
+        "photo_download_request",
+        {"transfer_id": validated_tx, "photo_id": validated_photo},
+        msg_id=msg_id,
+        ts=ts,
+    )
+
+
+def build_photos_changed(
+    reason: str,
+    *,
+    msg_id: str | None = None,
+    ts: int | None = None,
+) -> dict:
+    """Build a canonical `photos_changed` control message."""
+    if not isinstance(reason, str):
+        raise ProtocolError("Field 'reason' must be a string")
+    validated_reason = _require_enum(reason, PHOTOS_CHANGED_REASONS, "photos_changed reason")
+    return make_message(
+        "photos_changed",
+        {"reason": validated_reason},
         msg_id=msg_id,
         ts=ts,
     )

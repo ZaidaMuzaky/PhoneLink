@@ -40,6 +40,13 @@ object MessageTypes {
     const val TRANSFER_COMPLETE = "transfer_complete"
 
     const val CLIPBOARD_SYNC = "clipboard_sync"
+
+    const val PHOTOS_LIST_REQUEST = "photos_list_request"
+    const val PHOTOS_LIST_RESPONSE = "photos_list_response"
+    const val PHOTO_THUMBNAIL_REQUEST = "photo_thumbnail_request"
+    const val PHOTO_THUMBNAIL_RESPONSE = "photo_thumbnail_response"
+    const val PHOTO_DOWNLOAD_REQUEST = "photo_download_request"
+    const val PHOTOS_CHANGED = "photos_changed"
 }
 
 @Serializable
@@ -95,6 +102,7 @@ fun makeHello(
         "screen",
         "files",
         "clipboard",
+        "photos",
     ),
 ): Envelope = makeEnvelope(
     type = MessageTypes.HELLO,
