@@ -166,6 +166,7 @@ private fun PhoneLinkApp(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
     ) { _ ->
         refreshAll()
+        ConnectionForegroundService.notifyPhotoPermissionChanged(context)
     }
 
     LaunchedEffect(Unit) {

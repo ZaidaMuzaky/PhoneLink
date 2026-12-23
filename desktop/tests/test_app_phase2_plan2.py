@@ -219,6 +219,11 @@ class _FakeMainWindow:
         self.notification_updates: list[tuple] = []
         self.connection_updates: list[tuple] = []
         self.filter_dialog_updates: list[object] = []
+        self.photos_updates: list[tuple[list[object], bool, bool, bool]] = []
+        self.thumb_updates: list[tuple[str, bytes | None]] = []
+        self.lightbox_opens: list[tuple] = []
+        self.photo_ready: list[tuple] = []
+        self.photo_failed: list[tuple[str, str]] = []
 
     def is_active(self) -> bool:
         return self.active
@@ -258,6 +263,30 @@ class _FakeMainWindow:
 
     def update_filter_dialog_if_open(self, filter_state, icon_lookup) -> None:
         self.filter_dialog_updates.append(filter_state)
+
+    def set_photos(
+        self,
+        photos,
+        *,
+        permission_granted: bool,
+        partial_access: bool,
+        has_more: bool,
+        thumb_lookup=None,
+    ) -> None:
+        self.photos_updates.append((list(photos), permission_granted, partial_access, has_more))
+
+    def update_photo_thumbnail(self, photo_id: str, data: bytes | None) -> None:
+        self.thumb_updates.append((photo_id, data))
+
+    def open_photo_lightbox(self, photo, local_path=None, thumb_bytes=None, *, on_cancel=None):
+        self.lightbox_opens.append((photo, local_path, thumb_bytes))
+        return object()
+
+    def on_photo_download_ready(self, photo_id: str, local_path: Path, thumb_bytes=None) -> None:
+        self.photo_ready.append((photo_id, local_path, thumb_bytes))
+
+    def on_photo_download_failed(self, photo_id: str, error: str) -> None:
+        self.photo_failed.append((photo_id, error))
 
 
 class _FakeLoop:

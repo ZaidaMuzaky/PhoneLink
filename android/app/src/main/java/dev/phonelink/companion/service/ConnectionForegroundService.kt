@@ -43,6 +43,8 @@ import dev.phonelink.companion.notifications.NotificationBridge
 import dev.phonelink.companion.notifications.NotificationBridgeEvent
 import dev.phonelink.companion.notifications.NotificationFilterStore
 import dev.phonelink.companion.notifications.PhoneLinkNotificationListener
+import dev.phonelink.companion.photos.PhotoRepository
+import dev.phonelink.companion.photos.PhotoSourceResult
 import dev.phonelink.companion.protocol.ClipboardSyncPayload
 import dev.phonelink.companion.protocol.Envelope
 import dev.phonelink.companion.protocol.InputEventPayload
@@ -55,10 +57,16 @@ import dev.phonelink.companion.protocol.NotificationReplyPayload
 import dev.phonelink.companion.protocol.NotificationSyncPayload
 import dev.phonelink.companion.protocol.Phase2Plan1Limits
 import dev.phonelink.companion.protocol.Phase2Plan2Limits
+import dev.phonelink.companion.protocol.PhotoDownloadRequestPayload
+import dev.phonelink.companion.protocol.PhotoThumbnailRequestPayload
+import dev.phonelink.companion.protocol.PhotoThumbnailResponsePayload
+import dev.phonelink.companion.protocol.PhotosChangedPayload
+import dev.phonelink.companion.protocol.PhotosListRequestPayload
 import dev.phonelink.companion.protocol.QuickTogglePayload
 import dev.phonelink.companion.protocol.ScreenConfigPayload
 import dev.phonelink.companion.protocol.ScreenStartPayload
 import dev.phonelink.companion.protocol.ScreenStopPayload
+import dev.phonelink.companion.protocol.TransferAcceptPayload
 import dev.phonelink.companion.protocol.TransferOfferPayload
 import dev.phonelink.companion.screen.ScreenCaptureActivity
 import dev.phonelink.companion.screen.ScreenCaptureForegroundService
@@ -86,6 +94,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -122,7 +131,9 @@ class ConnectionForegroundService : Service() {
     private lateinit var clipboardCoordinator: ClipboardSyncCoordinator
     private lateinit var clipboardIncomingDir: File
     private lateinit var clipboardOutgoingDir: File
+    private lateinit var photoRepository: PhotoRepository
     private val outgoingClipboardFiles = ConcurrentHashMap<String, File>()
+    private val activePhotoJobs: MutableSet<Job> = ConcurrentHashMap.newKeySet()
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val snapshotPushMutex = Mutex()
@@ -207,6 +218,10 @@ class ConnectionForegroundService : Service() {
         )
         transferManager.registerPurposeHandler("clipboard_image") { offer ->
             createIncomingClipboardImageTarget(offer)
+        }
+        photoRepository = PhotoRepository(applicationContext)
+        runCatching {
+            photoRepository.startObserving { reason -> emitPhotosChanged(reason) }
         }
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         createNotificationChannel()
@@ -309,6 +324,11 @@ class ConnectionForegroundService : Service() {
                 return START_STICKY
             }
 
+            ACTION_PHOTO_PERMISSION_CHANGED -> {
+                emitPhotosChanged("permission_changed")
+                return START_STICKY
+            }
+
             ACTION_START, null -> {
                 promoteToForeground("Waiting for paired desktop…")
                 if (!identityStore.isPaired()) {
@@ -330,6 +350,9 @@ class ConnectionForegroundService : Service() {
 
     override fun onDestroy() {
         currentActiveNetwork = null
+        if (::photoRepository.isInitialized) {
+            photoRepository.stopObserving()
+        }
         stopActiveSession()
         stopConnectionLoop()
         deviceStatusMonitor.stop()
@@ -723,6 +746,103 @@ class ConnectionForegroundService : Service() {
                     val payload = ClipboardSyncPayload.fromJsonObject(envelope.payload)
                     clipboardCoordinator.handleIncomingSync(payload)
                 }
+
+                MessageTypes.PHOTOS_LIST_REQUEST -> {
+                    val req = PhotosListRequestPayload.fromJsonObject(envelope.payload)
+                    launchTrackedPhotoJob {
+                        val response = runCatching {
+                            photoRepository.listPhotos(req.limit, req.cursor)
+                        }.getOrElse { err ->
+                            if (err is CancellationException) throw err
+                            return@launchTrackedPhotoJob
+                        }
+                        sendSafely(response.toEnvelope())
+                    }
+                }
+
+                MessageTypes.PHOTO_THUMBNAIL_REQUEST -> {
+                    val req = PhotoThumbnailRequestPayload.fromJsonObject(envelope.payload)
+                    launchTrackedPhotoJob {
+                        for (photoId in req.photoIds) {
+                            if (!currentCoroutineContext().isActive) break
+                            val response = runCatching {
+                                photoRepository.loadThumbnail(photoId, req.maxDim)
+                            }.getOrElse { err ->
+                                if (err is CancellationException) throw err
+                                PhotoThumbnailResponsePayload(
+                                    photoId = photoId,
+                                    mimeType = "",
+                                    width = 0,
+                                    height = 0,
+                                    dataB64 = "",
+                                    error = "decode_error",
+                                )
+                            }
+                            sendSafely(response.toEnvelope())
+                        }
+                    }
+                }
+
+                MessageTypes.PHOTO_DOWNLOAD_REQUEST -> {
+                    val req = PhotoDownloadRequestPayload.fromJsonObject(envelope.payload)
+                    launchTrackedPhotoJob {
+                        val result = runCatching {
+                            photoRepository.openPhotoSource(req.photoId)
+                        }.getOrElse { err ->
+                            if (err is CancellationException) throw err
+                            PhotoSourceResult.NotFound
+                        }
+                        when (result) {
+                            is PhotoSourceResult.Ready -> {
+                                try {
+                                    transferManager.enqueueOutgoing(
+                                        source = result.source,
+                                        purpose = "photo",
+                                        transferId = req.transferId,
+                                    )
+                                } catch (_: IllegalArgumentException) {
+                                    sendSafely(
+                                        TransferAcceptPayload(
+                                            transferId = req.transferId,
+                                            accepted = false,
+                                            reason = "rejected",
+                                        ).toEnvelope(),
+                                    )
+                                }
+                            }
+
+                            PhotoSourceResult.NotFound -> {
+                                sendSafely(
+                                    TransferAcceptPayload(
+                                        transferId = req.transferId,
+                                        accepted = false,
+                                        reason = "not_found",
+                                    ).toEnvelope(),
+                                )
+                            }
+
+                            PhotoSourceResult.PermissionDenied -> {
+                                sendSafely(
+                                    TransferAcceptPayload(
+                                        transferId = req.transferId,
+                                        accepted = false,
+                                        reason = "rejected",
+                                    ).toEnvelope(),
+                                )
+                            }
+
+                            PhotoSourceResult.TooLarge -> {
+                                sendSafely(
+                                    TransferAcceptPayload(
+                                        transferId = req.transferId,
+                                        accepted = false,
+                                        reason = "too_large",
+                                    ).toEnvelope(),
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }.onFailure { err ->
             if (err is CancellationException) throw err
@@ -1092,9 +1212,34 @@ class ConnectionForegroundService : Service() {
         else -> String.format(Locale.US, "%.2f GB", bytes / 1_073_741_824.0)
     }
 
+    private fun launchTrackedPhotoJob(block: suspend () -> Unit) {
+        val job = serviceScope.launch(start = CoroutineStart.LAZY) {
+            block()
+        }
+        activePhotoJobs.add(job)
+        job.invokeOnCompletion { activePhotoJobs.remove(job) }
+        job.start()
+    }
+
+    private fun cancelActivePhotoJobs() {
+        val jobs = activePhotoJobs.toList()
+        activePhotoJobs.clear()
+        for (job in jobs) {
+            job.cancel()
+        }
+    }
+
+    private fun emitPhotosChanged(reason: String) {
+        if (_connectionState.value !is ConnectionState.Connected) return
+        serviceScope.launch {
+            sendSafely(PhotosChangedPayload(reason).toEnvelope())
+        }
+    }
+
     private fun stopActiveSession() {
         activeSessionJob?.cancel()
         activeSessionJob = null
+        cancelActivePhotoJobs()
         cancelCapturePromptNotification()
         if (::transferManager.isInitialized) {
             transferManager.cancelAll("disconnected")
@@ -1418,6 +1563,7 @@ class ConnectionForegroundService : Service() {
         const val ACTION_CANCEL_TRANSFER = "dev.phonelink.companion.action.CANCEL_TRANSFER"
         const val ACTION_SEND_CLIPBOARD_TEXT = "dev.phonelink.companion.action.SEND_CLIPBOARD_TEXT"
         const val ACTION_SEND_CLIPBOARD_IMAGE = "dev.phonelink.companion.action.SEND_CLIPBOARD_IMAGE"
+        const val ACTION_PHOTO_PERMISSION_CHANGED = "dev.phonelink.companion.action.PHOTO_PERMISSION_CHANGED"
         const val EXTRA_TRANSFER_ID = "transfer_id"
         const val EXTRA_CLIPBOARD_TEXT = "clipboard_text"
         const val EXTRA_CLIPBOARD_FORCE = "clipboard_force"
@@ -1502,6 +1648,14 @@ class ConnectionForegroundService : Service() {
                 putExtra(EXTRA_CLIPBOARD_FORCE, force)
             }
             ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun notifyPhotoPermissionChanged(context: Context) {
+            if (_connectionState.value !is ConnectionState.Connected) return
+            val intent = Intent(context, ConnectionForegroundService::class.java).apply {
+                action = ACTION_PHOTO_PERMISSION_CHANGED
+            }
+            runCatching { context.startService(intent) }
         }
     }
 }

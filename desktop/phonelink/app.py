@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
 import logging
+import shutil
 import socket
 import sys
 import threading
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -19,7 +22,7 @@ gi.require_version("Adw", "1")
 
 from gi.repository import Adw, Gio, GLib
 
-from phonelink.clipboard.loop_guard import ClipboardLoopGuard
+from phonelink.clipboard.loop_guard import ClipboardLoopGuard, detect_image_mime
 from phonelink.clipboard.manager import DesktopClipboardManager
 from phonelink.desktop_integration.autostart import AutostartManager
 from phonelink.desktop_integration.notifications import GnomeNotificationBridge
@@ -27,26 +30,39 @@ from phonelink.media.video_pipeline import VideoPipeline
 from phonelink.net.avahi import AvahiPublisher
 from phonelink.net.server import ControlServer
 from phonelink.net.sleep_monitor import SleepMonitor
+from phonelink.photos.cache import PhotoDiskCache
 from phonelink.protocol.framing import ProtocolError
 from phonelink.protocol.media_framing import MediaPacket
 from phonelink.security.identity import DeviceIdentity, TrustStore, load_or_create_identity
 from phonelink.security.pairing import PairingSession, list_candidate_lan_ips
 from phonelink.state.models import (
+    CLIPBOARD_IMAGE_MIME_TYPES,
+    MAX_CLIPBOARD_IMAGE_BYTES,
     PHASE2_PLAN1_MESSAGE_TYPES,
     PHASE2_PLAN2_MESSAGE_TYPES,
+    PHASE2_PLAN3_MESSAGE_TYPES,
+    PHOTO_THUMB_MAX_IDS,
     PLAN2_MESSAGE_TYPES,
     PLAN3_MESSAGE_TYPES,
+    PhotoItem,
+    TransferOffer,
     build_media_action,
     build_notification_dismiss,
     build_notification_filter_update,
     build_notification_reply,
+    build_photo_download_request,
+    build_photo_thumbnail_request,
+    build_photos_list_request,
     build_quick_toggle,
     build_request_keyframe,
     build_screen_start,
     build_screen_stop,
+    parse_photo_thumbnail_response,
+    parse_photos_list_response,
 )
 from phonelink.state.store import PhoneStateStore, StoreEvents
 from phonelink.transfer.manager import TransferManager, TransferRecord
+from phonelink.transfer.naming import sanitize_filename
 from phonelink.ui.main_window import MainWindow
 from phonelink.ui.pairing_window import PairingWindow
 
@@ -66,6 +82,24 @@ def _default_downloads_dir() -> Path:
     if callable(get_dir) and user_dirs is not None:
         base = get_dir(user_dirs.DIRECTORY_DOWNLOAD)
     return Path(base or (Path.home() / "Downloads")) / "PhoneLink"
+
+
+def _default_photos_cache_dir() -> Path:
+    """Resolve the user's cache/phonelink/photos directory via GLib with a home fallback."""
+    get_dir = getattr(GLib, "get_user_cache_dir", None)
+    base = get_dir() if callable(get_dir) else None
+    return Path(base or (Path.home() / ".cache")) / "phonelink" / "photos"
+
+
+def _save_photo_to_path(src: Path, dest: Path) -> bool:
+    """Copy a cached photo file to `dest`, returning True on success."""
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dest)
+        return True
+    except OSError as exc:
+        logger.warning("Failed to save photo %s to %s: %s", src, dest, exc)
+        return False
 
 
 def build_avahi_txt_records(hostname: str, identity: DeviceIdentity) -> list[bytes]:
@@ -104,6 +138,7 @@ class PhoneLinkApp(Adw.Application):
         port: int = DEFAULT_PORT,
         autostart_dir: Path | None = None,
         downloads_dir: Path | None = None,
+        photos_cache_dir: Path | None = None,
     ) -> None:
         super().__init__(
             application_id=APP_ID,
@@ -113,6 +148,21 @@ class PhoneLinkApp(Adw.Application):
         self._downloads_dir = (
             Path(downloads_dir) if downloads_dir is not None else _default_downloads_dir()
         )
+        self._photos_cache_dir = (
+            Path(photos_cache_dir)
+            if photos_cache_dir is not None
+            else _default_photos_cache_dir()
+        )
+        self._photo_cache = PhotoDiskCache(self._photos_cache_dir)
+        self._photo_download_lock = threading.Lock()
+        self._photo_download_by_photo_id: dict[str, str] = {}
+        self._photo_download_by_tid: dict[str, str] = {}
+        self._pending_copy_photo_ids: set[str] = set()
+        self._pending_save_photo_ids: set[str] = set()
+        self._in_flight_thumb_ids: set[str] = set()
+        self._failed_thumb_ids: set[str] = set()
+        self._photos_append_next: bool = False
+        self._photos_refresh_timer_id: int | None = None
         self._port = int(port)
         self._bound_port = self._port
         self._hostname = socket.gethostname()
@@ -137,6 +187,12 @@ class PhoneLinkApp(Adw.Application):
             send_control=self._send_control_async,
             on_update=self._on_transfer_update,
             on_completed=self._on_transfer_completed,
+        )
+        self._transfer_manager.register_purpose_handler(
+            "photo",
+            prepare_target=self._prepare_photo_target,
+            on_committed=self._on_photo_committed,
+            on_cleanup=self._on_photo_cleanup,
         )
         self._clipboard_loop_guard = ClipboardLoopGuard()
         self._clipboard_manager = DesktopClipboardManager(
@@ -208,6 +264,7 @@ class PhoneLinkApp(Adw.Application):
         self._is_held = True
 
         self._register_actions()
+        self._photo_cache.cleanup_part_files()
 
         self._identity = load_or_create_identity(self._config_dir)
         self._trust_store = TrustStore(self._config_dir / "trusted_devices.json")
@@ -314,6 +371,16 @@ class PhoneLinkApp(Adw.Application):
                 on_copy_latest_clipboard=self._on_copy_latest_clipboard_from_ui,
                 on_toggle_auto_clipboard_sync=self._on_toggle_auto_clipboard_sync_from_ui,
                 on_window_focused=self._on_window_focused_from_ui,
+                on_tab_changed=self._on_tab_changed,
+                on_photos_refresh=lambda: self._request_photos_page(cursor="", append=False),
+                on_photos_load_more=self._on_photos_load_more,
+                on_request_photo_thumbnails=self._on_request_photo_thumbnails,
+                on_prefetch_photo=self._on_prefetch_photo,
+                on_open_photo=self._on_open_photo,
+                on_copy_photo=self._on_copy_photo,
+                on_save_photo=self._on_save_photo,
+                on_drag_unready_photo=self._on_drag_unready_photo,
+                cached_photo_path_lookup=self._photo_cache.get,
             )
             self._sync_main_window_all()
         return self._main_window
@@ -485,6 +552,7 @@ class PhoneLinkApp(Adw.Application):
             self._store.clipboard_state,
             auto_sync=self._store.auto_clipboard_sync,
         )
+        self._sync_main_window_photos()
         if self._video_pipeline is not None and self._video_pipeline.is_running:
             self._main_window.set_screen_paintable(self._video_pipeline.paintable)
 
@@ -535,6 +603,13 @@ class PhoneLinkApp(Adw.Application):
                 self._store.clipboard_state,
                 auto_sync=self._store.auto_clipboard_sync,
             )
+        if events.photos_changed:
+            self._sync_main_window_photos()
+        if events.photo_thumbnail_ready is not None:
+            pid = events.photo_thumbnail_ready
+            self._main_window.update_photo_thumbnail(pid, self._store.get_photo_thumbnail(pid))
+        if events.photos_refresh_needed:
+            self._schedule_photos_refresh()
         if events.toggle_error is not None:
             self._main_window.show_banner_error(events.toggle_error)
 
@@ -552,6 +627,7 @@ class PhoneLinkApp(Adw.Application):
         if not connected:
             self._media_connected = False
             self._stop_video_pipeline()
+            self._reset_photos_state()
             events = self._store.on_disconnected()
             self._apply_store_events(events)
         if self._main_window is not None:
@@ -573,6 +649,13 @@ class PhoneLinkApp(Adw.Application):
                 GLib.idle_add(self._sync_window_status)
             return
         if msg_type in PHASE2_PLAN1_MESSAGE_TYPES:
+            if msg_type == "transfer_accept":
+                payload = message.get("payload")
+                if isinstance(payload, dict) and payload.get("accepted") is False:
+                    tid = payload.get("transfer_id")
+                    reason = str(payload.get("reason") or "rejected")
+                    if isinstance(tid, str) and self._is_tracked_photo_download(tid):
+                        GLib.idle_add(self._handle_photo_download_rejected_on_main, tid, reason)
             await self._transfer_manager.handle_control_message(message)
             return
         if msg_type in PHASE2_PLAN2_MESSAGE_TYPES:
@@ -580,6 +663,14 @@ class PhoneLinkApp(Adw.Application):
                 await self._clipboard_manager.handle_clipboard_sync(message.get("payload"))
             except ProtocolError as exc:
                 logger.warning("Ignoring invalid clipboard_sync message: %s", exc)
+            return
+        if msg_type in PHASE2_PLAN3_MESSAGE_TYPES:
+            if msg_type == "photos_list_response":
+                GLib.idle_add(self._handle_photos_list_response_on_main, message)
+            elif msg_type == "photo_thumbnail_response":
+                GLib.idle_add(self._handle_photo_thumbnail_response_on_main, message)
+            elif msg_type == "photos_changed":
+                GLib.idle_add(self._handle_plan2_message_on_main, message)
             return
         if msg_type in PLAN2_MESSAGE_TYPES or msg_type in PLAN3_MESSAGE_TYPES:
             GLib.idle_add(self._handle_plan2_message_on_main, message)
@@ -645,6 +736,9 @@ class PhoneLinkApp(Adw.Application):
         GLib.idle_add(self._handle_transfer_completed_on_main, record)
 
     def _handle_transfer_completed_on_main(self, record: TransferRecord) -> bool:
+        if record.purpose == "photo":
+            self._handle_photo_transfer_completed_on_main(record)
+            return False
         if record.purpose != "file":
             return False
         if record.state == "completed":
@@ -787,6 +881,351 @@ class PhoneLinkApp(Adw.Application):
     def _on_toggle_auto_clipboard_sync_from_ui(self, enabled: bool) -> None:
         events = self._store.set_auto_clipboard_sync(enabled)
         self._apply_store_events(events)
+
+    # --- Phase 2 Plan 3: Photos Gallery ---
+
+    def _prepare_photo_target(self, offer: TransferOffer) -> tuple[Path, str]:
+        if not offer.photo_id or not offer.photo_id.strip():
+            raise ValueError("photo transfer requires non-blank photo_id")
+        part_path = self._photo_cache.prepare_part_path(offer.photo_id, offer.mime_type)
+        with self._photo_download_lock:
+            self._photo_download_by_tid.setdefault(offer.transfer_id, offer.photo_id)
+        return part_path, offer.filename
+
+    def _on_photo_committed(
+        self,
+        offer: TransferOffer,
+        target_path: Path,
+        _sha256_hex: str,
+    ) -> str:
+        committed = self._photo_cache.commit_part(offer.photo_id, offer.mime_type, target_path)
+        with self._photo_download_lock:
+            self._photo_download_by_tid.setdefault(offer.transfer_id, offer.photo_id)
+        return str(committed)
+
+    def _on_photo_cleanup(self, _offer: TransferOffer, part_path: Path | None) -> None:
+        if part_path is not None:
+            with contextlib.suppress(OSError):
+                part_path.unlink(missing_ok=True)
+
+    def _is_tracked_photo_download(self, transfer_id: str) -> bool:
+        with self._photo_download_lock:
+            return transfer_id in self._photo_download_by_tid
+
+    def _pop_photo_download(self, transfer_id: str) -> tuple[str | None, bool, bool]:
+        with self._photo_download_lock:
+            photo_id = self._photo_download_by_tid.pop(transfer_id, None)
+            if photo_id is not None and self._photo_download_by_photo_id.get(photo_id) == transfer_id:
+                self._photo_download_by_photo_id.pop(photo_id, None)
+            pending_copy = bool(photo_id and photo_id in self._pending_copy_photo_ids)
+            pending_save = bool(photo_id and photo_id in self._pending_save_photo_ids)
+            if photo_id is not None:
+                self._pending_copy_photo_ids.discard(photo_id)
+                self._pending_save_photo_ids.discard(photo_id)
+        return photo_id, pending_copy, pending_save
+
+    def _handle_photo_download_rejected_on_main(self, transfer_id: str, reason: str) -> bool:
+        photo_id, _pending_copy, _pending_save = self._pop_photo_download(transfer_id)
+        if photo_id is not None and self._main_window is not None:
+            self._main_window.on_photo_download_failed(photo_id, reason or "rejected")
+        return False
+
+    def _find_photo_item(self, photo_id: str, fallback: TransferRecord) -> PhotoItem:
+        for item in self._store.photos:
+            if item.photo_id == photo_id:
+                return item
+        return PhotoItem(
+            photo_id=photo_id,
+            filename=fallback.filename,
+            mime_type=fallback.mime_type,
+            size_bytes=fallback.size_bytes,
+            width=0,
+            height=0,
+            date_taken_ms=0,
+        )
+
+    def _handle_photo_transfer_completed_on_main(self, record: TransferRecord) -> None:
+        photo_id, pending_copy, pending_save = self._pop_photo_download(record.transfer_id)
+        if photo_id is None:
+            return
+        if record.state == "completed" and record.saved_path:
+            local_path = Path(record.saved_path)
+            if self._main_window is not None:
+                self._main_window.on_photo_download_ready(
+                    photo_id,
+                    local_path,
+                    thumb_bytes=self._store.get_photo_thumbnail(photo_id),
+                )
+            if pending_copy:
+                self._perform_copy_photo(local_path)
+            if pending_save:
+                self._open_save_photo_dialog(self._find_photo_item(photo_id, record), local_path)
+        elif record.state in ("failed", "cancelled"):
+            if self._main_window is not None:
+                self._main_window.on_photo_download_failed(photo_id, record.error or record.state)
+
+    def _sync_main_window_photos(self) -> None:
+        if self._main_window is None:
+            return
+        self._main_window.set_photos(
+            self._store.photos,
+            permission_granted=self._store.photos_permission_granted,
+            partial_access=self._store.photos_partial_access,
+            has_more=self._store.photos_has_more,
+            thumb_lookup=self._store.get_photo_thumbnail,
+        )
+
+    def _cancel_photos_refresh_timer(self) -> None:
+        timer_id = self._photos_refresh_timer_id
+        self._photos_refresh_timer_id = None
+        if timer_id is not None:
+            source_remove = getattr(GLib, "source_remove", None)
+            if callable(source_remove):
+                with contextlib.suppress(Exception):
+                    source_remove(timer_id)
+
+    def _on_photos_refresh_timer(self) -> bool:
+        self._photos_refresh_timer_id = None
+        if self._connected and self._store.photos_loaded:
+            self._request_photos_page(cursor="", append=False)
+        return False
+
+    def _schedule_photos_refresh(self) -> None:
+        if not self._connected or not self._store.photos_loaded:
+            return
+        self._cancel_photos_refresh_timer()
+        timeout_add = getattr(GLib, "timeout_add", None)
+        if callable(timeout_add):
+            self._photos_refresh_timer_id = timeout_add(400, self._on_photos_refresh_timer)
+        else:
+            self._request_photos_page(cursor="", append=False)
+
+    def _reset_photos_state(self) -> None:
+        self._cancel_photos_refresh_timer()
+        with self._photo_download_lock:
+            self._photo_download_by_photo_id.clear()
+            self._photo_download_by_tid.clear()
+            self._pending_copy_photo_ids.clear()
+            self._pending_save_photo_ids.clear()
+        self._in_flight_thumb_ids.clear()
+        self._failed_thumb_ids.clear()
+        self._photos_append_next = False
+        self._photo_cache.cleanup_part_files()
+
+    def _on_tab_changed(self, name: str) -> None:
+        if name == "photos" and self._connected and not self._store.photos_loaded:
+            self._request_photos_page(cursor="", append=False)
+
+    def _request_photos_page(self, cursor: str = "", *, append: bool = False) -> None:
+        if not self._connected:
+            return
+        self._photos_append_next = bool(append)
+        if not append:
+            self._in_flight_thumb_ids.clear()
+            self._failed_thumb_ids.clear()
+        self.send_control_safe(build_photos_list_request(limit=40, cursor=cursor))
+
+    def _on_photos_load_more(self) -> None:
+        if self._store.photos_has_more and self._store.photos_next_cursor:
+            self._request_photos_page(cursor=self._store.photos_next_cursor, append=True)
+
+    def _handle_photos_list_response_on_main(self, message: dict) -> bool:
+        try:
+            resp = parse_photos_list_response(message.get("payload"))
+        except ProtocolError as exc:
+            logger.warning("Ignoring invalid photos_list_response: %s", exc)
+            return False
+        append = self._photos_append_next
+        self._photos_append_next = False
+        events = self._store.apply_photos_list(resp, append=append)
+        self._apply_store_events(events)
+        if resp.permission_granted and resp.photos:
+            self._on_request_photo_thumbnails([p.photo_id for p in resp.photos])
+        return False
+
+    def _on_request_photo_thumbnails(self, photo_ids: list[str]) -> None:
+        if not self._connected or not photo_ids:
+            return
+        seen: set[str] = set()
+        to_request: list[str] = []
+        for pid in photo_ids:
+            if not isinstance(pid, str) or not pid.strip() or pid in seen:
+                continue
+            seen.add(pid)
+            if self._store.get_photo_thumbnail(pid) is not None:
+                continue
+            if pid in self._in_flight_thumb_ids or pid in self._failed_thumb_ids:
+                continue
+            to_request.append(pid)
+        if not to_request:
+            return
+        self._in_flight_thumb_ids.update(to_request)
+        for i in range(0, len(to_request), PHOTO_THUMB_MAX_IDS):
+            chunk = to_request[i : i + PHOTO_THUMB_MAX_IDS]
+            if not self.send_control_safe(build_photo_thumbnail_request(chunk, max_dim=256)):
+                self._in_flight_thumb_ids.difference_update(chunk)
+
+    def _handle_photo_thumbnail_response_on_main(self, message: dict) -> bool:
+        try:
+            resp = parse_photo_thumbnail_response(message.get("payload"))
+        except ProtocolError as exc:
+            logger.warning("Ignoring invalid photo_thumbnail_response: %s", exc)
+            return False
+        self._in_flight_thumb_ids.discard(resp.photo_id)
+        if resp.error != "":
+            self._failed_thumb_ids.add(resp.photo_id)
+            return False
+        events = self._store.apply_photo_thumbnail(resp)
+        if events.photo_thumbnail_ready is not None:
+            self._failed_thumb_ids.discard(resp.photo_id)
+            self._apply_store_events(events)
+        else:
+            self._failed_thumb_ids.add(resp.photo_id)
+        return False
+
+    def _start_photo_download(self, photo_id: str) -> bool:
+        if not photo_id or not photo_id.strip():
+            return False
+        if self._photo_cache.get(photo_id) is not None:
+            return False
+        with self._photo_download_lock:
+            if photo_id in self._photo_download_by_photo_id:
+                return True
+            transfer_id = f"tx-photo-{uuid.uuid4().hex[:16]}"
+            self._photo_download_by_photo_id[photo_id] = transfer_id
+            self._photo_download_by_tid[transfer_id] = photo_id
+        sent = self.send_control_safe(build_photo_download_request(transfer_id, photo_id))
+        if not sent:
+            with self._photo_download_lock:
+                if self._photo_download_by_photo_id.get(photo_id) == transfer_id:
+                    self._photo_download_by_photo_id.pop(photo_id, None)
+                self._photo_download_by_tid.pop(transfer_id, None)
+                self._pending_copy_photo_ids.discard(photo_id)
+                self._pending_save_photo_ids.discard(photo_id)
+            if self._main_window is not None:
+                self._main_window.on_photo_download_failed(photo_id, "disconnected")
+            return False
+        return True
+
+    def _on_cancel_photo_download(self, photo_id: str) -> None:
+        with self._photo_download_lock:
+            tid = self._photo_download_by_photo_id.pop(photo_id, None)
+            if tid is not None:
+                self._photo_download_by_tid.pop(tid, None)
+            self._pending_copy_photo_ids.discard(photo_id)
+            self._pending_save_photo_ids.discard(photo_id)
+        if tid is not None:
+            self._on_cancel_transfer_from_ui(tid)
+
+    def _on_prefetch_photo(self, photo_id: str) -> None:
+        if self._photo_cache.get(photo_id) is None:
+            self._start_photo_download(photo_id)
+
+    def _on_open_photo(self, photo: PhotoItem) -> None:
+        local_path = self._photo_cache.get(photo.photo_id)
+        thumb_bytes = self._store.get_photo_thumbnail(photo.photo_id)
+        if self._main_window is not None:
+            self._main_window.open_photo_lightbox(
+                photo,
+                local_path=local_path,
+                thumb_bytes=thumb_bytes,
+                on_cancel=lambda p: self._on_cancel_photo_download(p.photo_id),
+            )
+        if local_path is None:
+            self._start_photo_download(photo.photo_id)
+
+    def _perform_copy_photo(self, local_path: Path) -> None:
+        try:
+            size = local_path.stat().st_size
+            if size < 1:
+                if self._main_window is not None:
+                    self._main_window.show_toast("Photo is empty")
+                return
+            if size > MAX_CLIPBOARD_IMAGE_BYTES:
+                if self._main_window is not None:
+                    self._main_window.show_toast("Image exceeds 20 MiB clipboard limit")
+                return
+            data = local_path.read_bytes()
+        except OSError:
+            if self._main_window is not None:
+                self._main_window.show_toast("Could not read cached photo")
+            return
+
+        if len(data) > MAX_CLIPBOARD_IMAGE_BYTES:
+            if self._main_window is not None:
+                self._main_window.show_toast("Image exceeds 20 MiB clipboard limit")
+            return
+
+        detected = detect_image_mime(data)
+        if detected is None or detected not in CLIPBOARD_IMAGE_MIME_TYPES:
+            if self._main_window is not None:
+                self._main_window.show_toast(
+                    "Format not supported for clipboard copy — use Save As"
+                )
+            return
+
+        if self._clipboard_manager.set_local_image(data, detected):
+            if self._main_window is not None:
+                self._main_window.show_toast("Image copied to clipboard")
+        elif self._main_window is not None:
+            self._main_window.show_toast("Could not copy image to clipboard")
+
+    def _on_copy_photo(self, photo: PhotoItem) -> None:
+        local_path = self._photo_cache.get(photo.photo_id)
+        if local_path is not None:
+            self._perform_copy_photo(local_path)
+            return
+        with self._photo_download_lock:
+            self._pending_copy_photo_ids.add(photo.photo_id)
+        self._start_photo_download(photo.photo_id)
+
+    def _open_save_photo_dialog(self, photo: PhotoItem, src_path: Path) -> None:
+        try:
+            gi.require_version("Gtk", "4.0")
+            from gi.repository import Gtk
+
+            dialog = Gtk.FileDialog()
+            dialog.set_initial_name(sanitize_filename(photo.filename, fallback="photo.jpg"))
+        except Exception as exc:
+            logger.warning("Save dialog unavailable: %s", exc)
+            if self._main_window is not None:
+                self._main_window.show_toast("Could not open save dialog")
+            return
+
+        def _on_saved(dlg: Any, result: Any) -> None:
+            try:
+                gfile = dlg.save_finish(result)
+            except GLib.Error:
+                return
+            except Exception as exc:
+                logger.warning("Save dialog failed: %s", exc)
+                if self._main_window is not None:
+                    self._main_window.show_toast("Could not save photo")
+                return
+            raw_path = gfile.get_path() if gfile is not None else None
+            if not raw_path:
+                return
+            if _save_photo_to_path(src_path, Path(raw_path)):
+                if self._main_window is not None:
+                    self._main_window.show_toast(f"Saved {Path(raw_path).name}")
+            elif self._main_window is not None:
+                self._main_window.show_toast("Failed to save photo")
+
+        dialog.save(self._main_window, None, _on_saved)
+
+    def _on_save_photo(self, photo: PhotoItem) -> None:
+        local_path = self._photo_cache.get(photo.photo_id)
+        if local_path is not None:
+            self._open_save_photo_dialog(photo, local_path)
+            return
+        with self._photo_download_lock:
+            self._pending_save_photo_ids.add(photo.photo_id)
+        self._start_photo_download(photo.photo_id)
+
+    def _on_drag_unready_photo(self, photo: PhotoItem) -> None:
+        self._start_photo_download(photo.photo_id)
+        if self._main_window is not None:
+            self._main_window.show_toast("Downloading photo… drag again when ready")
 
     async def _on_connection_change(self, connected: bool, device_id: str | None) -> None:
         self._connected = connected
@@ -1083,6 +1522,7 @@ class PhoneLinkApp(Adw.Application):
             self._net_thread = None
 
         self._clipboard_manager.cleanup()
+        self._reset_photos_state()
         Adw.Application.do_shutdown(self)
 
 
