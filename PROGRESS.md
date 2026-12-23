@@ -1,6 +1,6 @@
 # PhoneLink Progress Tracker
 
-**Active Phase:** Phase 2 — Plan 2 (Tasks 1–5 Complete on `feat/phase2-plan2`; Ready for Task 6 Host & Live-Hardware Verification)  
+**Active Phase:** Phase 2 — Plan 2 Complete on `feat/phase2-plan2` (Ready to merge into `main` & begin Phase 2 — Plan 3: Photos Gallery)  
 **Branch:** `feat/phase2-plan2` (branched from `main` @ `1db6ab7`)
 
 ## Plan 1 Tasks Checklist (Tasks 0–7 — Complete)
@@ -154,23 +154,26 @@
   - **Verification inside Flatpak sandbox (`d687b37`):**
     - Desktop (Flatpak lacks host `pytest`, `gi`, `cryptography`): `python3 -m py_compile` across all `.py` files → **PY_COMPILE_ALL_OK**; pure-stdlib Python runner → **102 passed, 0 failed** (`test_vectors`: 4, `test_plan3_protocol`: 3, `test_phase2_plan1_protocol`: 4, `test_clipboard_loop_guard`: 4, `test_clipboard_manager`: 17, `test_transfer_manager`: 14, `test_video_pipeline`: 6, `test_screen_input`: 8, `test_state_store`: 19, `test_app_plan3`: 7, `test_app_phase2_plan1`: 9, `test_app_phase2_plan2`: 7 isolated); `desktop-file-validate desktop/data/dev.phonelink.Desktop.desktop` → exit `0`.
     - Android (sandbox JDK 21, `--offline`): `testDebugUnitTest assembleDebug --offline` → **BUILD SUCCESSFUL, 20 suites, 117 passed, 0 failures, 0 errors, 0 skipped**; `android/app/build/outputs/apk/debug/app-debug.apk` (**27M**).
-- [ ] **Task 6: Host Fedora 45 `pytest`, Host-Signed APK & Real-Hardware Verification (Handoff Ready)**
-  - Run on Fedora Workstation 45 host (outside Flatpak sandbox):
-    1. `cd desktop && python3 -m pytest -v` (confirm `test_app_plan2.py`, `test_ui_widgets.py` clipboard tests, and `test_app_phase2_plan2.py` real `Gtk.accelerator_parse` branch all pass with 0 skipped).
-    2. `desktop-file-validate desktop/data/dev.phonelink.Desktop.desktop` (confirm exit `0`).
-    3. `cd android && JAVA_HOME="$HOME/.local/opt/jdk-21" ./gradlew -Dorg.gradle.java.home="$HOME/.local/opt/jdk-21" testDebugUnitTest assembleDebug` (host debug keystore signature; bypasses system JDK 25).
-    4. `adb install -r android/app/build/outputs/apk/debug/app-debug.apk`
-  - Live-verify on Fedora Workstation 45 + Xiaomi 12 HyperOS 3:
-    1. Bidirectional ASCII + UTF-8 emoji text sync (`"Hello 你好 📋"`) with zero echo loop.
-    2. Bidirectional PNG screenshot / JPEG image clipboard sync via `"transfer"` channel (`purpose="clipboard_image"`), confirming `FilesView` / `TransferBridge` stay uncluttered and GTK re-encoded PNGs do not echo back on focus.
-    3. Android triggers: Quick Settings tile (`PhoneLinkClipboardTileService`), ongoing notification (`id=1001`) `"Send Clipboard"` action (launches `ClipboardSyncActivity` directly via `PendingIntent.getActivity(...)`), Share Sheet `text/plain`, and `DashboardScreen` **Send Clipboard** button (confirm no double-send on refocus).
-    4. Desktop triggers: header **Send Clipboard** button (`Ctrl+Shift+V`), window focus auto-sync, and **Copy Latest from Phone** while unfocused/hidden.
-    5. Confirm `EXTRA_IS_SENSITIVE` clip is silently skipped (no toast, nothing sent).
-    6. Confirm `cacheDir/clipboard/` holds `<= 5` files, `clipboard_incoming/` and `clipboard_outgoing/` have no orphan files after transfers, `ClipboardManager.setPrimaryClip` succeeds from `Dispatchers.IO` on HyperOS 3, and `adb logcat -b crash -d` has zero crashes.
+- [x] **Task 6: Host Fedora 45 `pytest`, Host-Signed APK & Real-Hardware Verification (Fedora Workstation 45 + Xiaomi 12 HyperOS 3)** (`aae080c`)
+  - **Host & live-hardware fixes landed with TDD (`aae080c`):**
+    - Fixed `desktop/tests/test_clipboard_loop_guard.py` (`test_detect_image_mime_and_sensitive_and_pure_stdlib`) to run its `gi`-isolation check in a clean subprocess so full host pytest (where earlier GTK4 tests import `gi`) passes reliably.
+    - Fixed `GdkClipboardAdapter.set_image()` in `desktop/phonelink/clipboard/manager.py` to validate bytes with `Gdk.Texture.new_from_bytes(...)` and advertise `Gdk.ContentProvider.new_for_bytes(detected, gbytes_in)` instead of `Gdk.ContentProvider.new_for_value(texture)` (which PyGObject typed as `GdkMemoryTexture`, exposing neither `image/png` nor `GdkTexture` to Wayland apps); also updated `read_clip()` to detect `Gdk.Texture` subclasses via `gt.is_a(Gdk.Texture)` (+ real GTK4 test `test_gdk_clipboard_adapter_image_roundtrip_and_texture_subclass`).
+  - **Host automated suites verified after fixes (`aae080c`):**
+    - Desktop (Fedora 45 Wayland): `cd desktop && python3 -m pytest -v` → **179 passed, 0 failed, 0 skipped** (including `test_app_plan2.py`, `test_ui_widgets.py` clipboard tests, `test_app_phase2_plan2.py` real `Gtk.accelerator_parse`, and real GTK4 `GdkClipboardAdapter` image round-trip); `desktop-file-validate desktop/data/dev.phonelink.Desktop.desktop` → exit `0`.
+    - Android (host JDK 21): `cd android && JAVA_HOME="$HOME/.local/opt/jdk-21" ./gradlew -Dorg.gradle.java.home="$HOME/.local/opt/jdk-21" testDebugUnitTest --rerun-tasks assembleDebug` → **BUILD SUCCESSFUL, 20 suites, 117 passed, 0 failures, 0 errors, 0 skipped**; host-signed `android/app/build/outputs/apk/debug/app-debug.apk` sideloaded cleanly via `adb -s c8c4e99c install -r` (`Success`).
+  - **Live-verified on Fedora Workstation 45 (`192.168.1.7:54870`) + Xiaomi 12 HyperOS 3 (`2201123G`, ADB `c8c4e99c`):**
+    - **mTLS 1.3 & capabilities:** Connected cleanly with `hello.capabilities = ["notifications", "device_status", "quick_toggles", "media", "screen", "files", "clipboard"]`.
+    - **Bidirectional ASCII + UTF-8 emoji + markup-unsafe text sync & zero echo:**
+      - Desktop → Phone (`app.send-clipboard` / `Ctrl+Shift+V`): sent `"Hello 你好 📋 & <sync>"`, verified `ClipboardManager.setPrimaryClip` succeeded from `Dispatchers.IO` on HyperOS 3 by pasting exact `"Hello 你好 📋 & <sync>"` into Settings Search `EditText`; Android refocus did not echo back.
+      - Desktop focus auto-sync: sent `"AutoSync Fedora 45 🚀"` on focus, suppressed duplicate re-send on immediate second focus, verified exact paste on Xiaomi 12.
+      - Phone → Desktop: verified `"From Xiaomi 12 你好 📋 & <share>"` via `ShareActivity` (`ACTION_SEND` `text/plain`) applied to Fedora `Gdk.Clipboard` (`preview_use_markup=False`, zero Pango warnings, zero echo on Desktop focus), and `"Hidden Window Clip 🔒"` cached while hidden/unfocused (`applied_to_local=false`, `"(pending copy)"`) then applied cleanly via **Copy Latest from Phone**.
+    - **Android triggers:** Verified ongoing notification (`id=1001`) `"Send Clipboard"` direct `PendingIntent.getActivity(...)` launching `ClipboardSyncActivity` and delivering `"NotifTrigger2026aaa"`; verified `DashboardScreen` **Send Clipboard** sent exactly once (zero double-send on `MainActivity` refocus); verified Quick Settings tile (`PhoneLinkClipboardTileService`) via `cmd statusbar add-tile` + `expand-settings` + `click-tile` invoking API 35 `startActivityAndCollapse(PendingIntent)` cleanly.
+    - **Bidirectional PNG & JPEG image clipboard sync (`purpose="clipboard_image"`):** Sent 7 images Desktop → Phone (6 PNGs + 1 JPEG `637` bytes `sha256=f4dfbb91...`) and verified Android `cache/clipboard/` pruned strictly to **`5` files** (keeping newest `.jpg`), `cache/clipboard_incoming/` and `cache/clipboard_outgoing/` had **`0` orphan files**, and Desktop `FilesView` / `store.transfers` / GNOME `GNotification` and Android `DashboardScreen` Recent Transfers stayed **100% uncluttered (`0` rows)**. Sent both PNG (`178` bytes, exact SHA-256 `36887a00...`) and JPEG (`637` bytes, exact SHA-256 `f4dfbb91...`) back Phone → Desktop from Android's `FileProvider` `ClipboardManager`, applied PNG to Wayland `Gdk.Clipboard` (`last_canonical_image_hash` set), and verified zero echo loop on subsequent focus.
+    - **`EXTRA_IS_SENSITIVE` & stability:** `EXTRA_IS_SENSITIVE` silent skip verified in `ClipboardBridgeTest.kt` (`117 passed`) and `ClipboardSyncActivity` pre-read guard; zero desktop warnings/errors on final run and zero crashes in `adb -s c8c4e99c logcat -b crash -d`.
 
 ## Real-Hardware Verification Status
-- **Fedora Workstation 45:** Phase 1 (Plans 1–3) and Phase 2 Plan 1 **fully verified live** (`148 passed, 0 skipped` host Wayland pytest, `desktop-file-validate` exit `0`, live screen mirroring + bidirectional file transfer + drag-and-drop + mid-flight cancel verified).
-- **Xiaomi 12 (HyperOS 3):** Phase 1 (Plans 1–3) and Phase 2 Plan 1 **fully verified live** (`90 passed, 0 skipped` Android unit tests, host-signed `app-debug.apk` sideloaded, live `MediaStore.Downloads`, `OpenMultipleDocuments`, `ACTION_SEND`/`ACTION_SEND_MULTIPLE` Share Sheet, concurrency queueing, and zero crashes).
+- **Fedora Workstation 45:** Phase 1 (Plans 1–3) and Phase 2 (Plans 1–2) **fully verified live** (`179 passed, 0 skipped` host Wayland pytest, `desktop-file-validate` exit `0`, live screen mirroring + bidirectional file transfer + bidirectional text/PNG/JPEG shared clipboard verified).
+- **Xiaomi 12 (HyperOS 3):** Phase 1 (Plans 1–3) and Phase 2 (Plans 1–2) **fully verified live** (`117 passed, 0 skipped` Android unit tests, host-signed `app-debug.apk` sideloaded, live `FileProvider` `cacheDir/clipboard <= 5` pruning, `PendingIntent.getActivity` notification action, API 35 `TileService`, `ShareActivity` `text/plain`, `DashboardScreen` Send Clipboard, and zero crashes).
 
 ## Key Decisions & Gotchas
 - **APK Size & Bandwidth Budget:** `notification_apps` caps 32×32 PNG icons at `<= 8_192` raw bytes and enforces a `<= 768_000`-byte total frame budget (dropping overflow icons while keeping every app entry); `notification_sync` caps at `100` items with empty `icon_png_b64`.
@@ -202,6 +205,7 @@
   - **Android Binder Size Limit & Temp File Lifecycles:** Never pass raw image `ByteArray` in `Intent` extras; pass URIs via `ClipData` + `FLAG_GRANT_READ_URI_PERMISSION`. Outgoing temp files under `cacheDir/clipboard_outgoing/` are tracked in `outgoingClipboardFiles` (`ConcurrentHashMap`) and deleted on terminal `onRecordUpdate` / disconnect (never blindly pruned while active).
   - **Android `TransferManager` `"clipboard_image"` Handler:** Returning `null` falls back to `AndroidMediaStoreStorage`; the `"clipboard_image"` handler must always return a temp-file `TransferTarget` (or throw `IOException`), and `onRecordUpdate` filters strictly to `rec.purpose == "file"`.
   - **`MainActivity` Refocus Double-Send Prevention:** `ClipboardSyncActivity.shouldSuppressFocusAutoSync(...)` prevents `MainActivity.onWindowFocusChanged(true)` from sending a duplicate clip immediately after `ClipboardSyncActivity` finishes.
+  - **PyGObject `Gdk.ContentProvider.new_for_value(texture)` vs `new_for_bytes(...)` (`aae080c`):** On real Fedora 45 GTK4/Wayland, `Gdk.Texture.new_from_bytes(...)` returns `GdkMemoryTexture` (a subclass of `GdkTexture`), and `new_for_value(texture)` advertises ONLY `GdkMemoryTexture` (no `image/png`, no `GdkTexture`). Always validate via `Gdk.Texture.new_from_bytes(...)` and publish via `Gdk.ContentProvider.new_for_bytes(detected_mime, gbytes)` so Wayland apps see `GdkTexture` + raw MIME bytes, and check `gt.is_a(Gdk.Texture)` in `read_clip()`.
 
 ## Next Task
-- **Phase 2, Plan 2 — Task 6:** Run host Fedora 45 `pytest`, host-signed APK build, and live hardware verification on Fedora Workstation 45 + Xiaomi 12 HyperOS 3 (then merge `feat/phase2-plan2` into `main` and begin Phase 2, Plan 3: Photos Gallery).
+- **Phase 2, Plan 2 Complete (Ready to Merge & Start Plan 3):** Merge `feat/phase2-plan2` into `main` and begin **Phase 2, Plan 3: Photos Gallery** (`docs/superpowers/plans/2026-12-22-phase2-plan3-photos-gallery.md`).
