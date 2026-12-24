@@ -503,6 +503,11 @@ class PhoneStateStore:
         self._notify(events)
         return events
 
+    def find_pending_sms_thread_id(self, request_id: str) -> str | None:
+        """Return the current thread_id of a pending optimistic outgoing SMS, or None."""
+        pending = self._pending_sms.get(request_id)
+        return pending.thread_id if pending is not None else None
+
     def apply_sms_send_result(self, result: SmsSendResult) -> StoreEvents:
         """Update an optimistic outgoing SMS status/error and migrate its `thread_id` if resolved."""
         pending = self._pending_sms.get(result.request_id)

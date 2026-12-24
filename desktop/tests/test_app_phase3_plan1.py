@@ -364,7 +364,22 @@ class _FakeMainWindow:
         *,
         has_more: bool,
     ) -> None:
+        if self.active_sms_thread_id is not None and thread_id != self.active_sms_thread_id:
+            return
+        if self.active_sms_thread_id is None:
+            self.active_sms_thread_id = thread_id
         self.sms_messages_updates.append((thread_id, list(messages), has_more))
+
+    def migrate_active_sms_thread(self, old_thread_id: str, new_thread_id: str) -> bool:
+        if (
+            not old_thread_id
+            or not new_thread_id
+            or old_thread_id == new_thread_id
+            or self.active_sms_thread_id != old_thread_id
+        ):
+            return False
+        self.active_sms_thread_id = new_thread_id
+        return True
 
     def set_contacts(
         self,
@@ -757,9 +772,24 @@ def test_select_thread_and_focus_sms_thread_action():
 
 
 def test_optimistic_send_sms_sent_delivered_and_new_conversation_migration():
-    with _make_app() as (_mod, app, win, server, _notifs, local_idle, _timers, _cancelled, _sn, _tmp):
-        # New conversation uses synthetic new:<addr> in UI, so pass thread_id="" to store.
-        win.active_sms_thread_id = "new:+1 555-123-4567"
+    with _make_app() as (_mod, app, win, server, _notifs, local_idle, local_timers, _cancelled, _sn, _tmp):
+        # Mark SMS loaded so migration into unknown thread "42" schedules a 400ms refresh.
+        asyncio.run(
+            app._on_message(
+                build_sms_threads_response(
+                    permission_granted=True,
+                    sims=[_sample_sim()],
+                    threads=[_sample_thread("12")],
+                    next_cursor="",
+                    has_more=False,
+                )
+            )
+        )
+        _drain_idle(local_idle)
+        server.sent_messages.clear()
+
+        # New conversation uses normalized synthetic new:<addr> in MessagesView, so pass thread_id="" to store.
+        win.active_sms_thread_id = "new:+15551234567"
         app._on_send_sms_from_ui("+1 555-123-4567", "Hello Alice!", 2)
 
         assert len(server.sent_messages) == 1
@@ -775,24 +805,52 @@ def test_optimistic_send_sms_sent_delivered_and_new_conversation_migration():
         assert len(pending_before) == 1
         assert pending_before[0].status == "sending"
         assert pending_before[0].msg_id == req_id
+        assert win.sms_messages_updates[-1][0] == "new:+15551234567"
+        assert win.sms_messages_updates[-1][1][0].status == "sending"
 
-        # Result "sent" migrates to real thread_id "42".
+        # Result "sent" migrates active UI thread and store bubble to real thread_id "42".
         res_sent = build_sms_send_result(req_id, "sent", error="", msg_id_sms="", thread_id="42")
         asyncio.run(app._on_message(res_sent))
         _drain_idle(local_idle)
+        assert win.active_sms_thread_id == "42"
         assert app._store.get_sms_messages("new:+15551234567") == []
         migrated = app._store.get_sms_messages("42")
         assert len(migrated) == 1
         assert migrated[0].status == "sent"
         assert migrated[0].error == ""
+        assert win.sms_messages_updates[-1][0] == "42"
+        assert len(win.sms_messages_updates[-1][1]) == 1
+        assert win.sms_messages_updates[-1][1][0].status == "sent"
+        assert any(t[1] == 400 for t in local_timers)
 
-        # Result "delivered" advances status.
+        # Result "delivered" advances status and delivers update to active UI thread "42".
         res_deliv = build_sms_send_result(req_id, "delivered", error="", msg_id_sms="", thread_id="42")
         asyncio.run(app._on_message(res_deliv))
         _drain_idle(local_idle)
         delivered = app._store.get_sms_messages("42")
         assert len(delivered) == 1
         assert delivered[0].status == "delivered"
+        assert win.sms_messages_updates[-1][0] == "42"
+        assert len(win.sms_messages_updates[-1][1]) == 1
+        assert win.sms_messages_updates[-1][1][0].status == "delivered"
+
+
+def test_optimistic_send_sms_migration_leaves_switched_active_thread_untouched():
+    with _make_app() as (_mod, app, win, server, _notifs, local_idle, _timers, _cancelled, _sn, _tmp):
+        win.active_sms_thread_id = "new:+15551234567"
+        app._on_send_sms_from_ui("+1 555-123-4567", "Hello Alice!", 2)
+        req_id = server.sent_messages[0]["payload"]["request_id"]
+        updates_before = len(win.sms_messages_updates)
+
+        # User switched to existing thread "99" before sms_send_result arrived.
+        win.active_sms_thread_id = "99"
+        res_sent = build_sms_send_result(req_id, "sent", error="", msg_id_sms="", thread_id="42")
+        asyncio.run(app._on_message(res_sent))
+        _drain_idle(local_idle)
+
+        assert win.active_sms_thread_id == "99"
+        assert len(win.sms_messages_updates) == updates_before
+        assert app._store.get_sms_messages("42")[0].status == "sent"
 
 
 def test_optimistic_send_sms_failure_when_send_control_safe_returns_false():

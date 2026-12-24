@@ -566,6 +566,10 @@ class MainWindow(Adw.ApplicationWindow):
         """Select `thread_id` on the Messages tab and focus the composer if editable."""
         self._messages_view.select_and_focus_thread(thread_id)
 
+    def migrate_active_sms_thread(self, old_thread_id: str, new_thread_id: str) -> bool:
+        """Re-key the active synthetic SMS thread to its resolved thread ID."""
+        return self._messages_view.migrate_active_thread(old_thread_id, new_thread_id)
+
     def set_transfers(self, records: list[TransferRecord]) -> None:
         """Update the Files tab transfer list."""
         self._files_view.set_transfers(records)

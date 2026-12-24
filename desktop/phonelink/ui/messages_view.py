@@ -876,6 +876,37 @@ class MessagesView(Gtk.Box):
         """Select `thread_id`, emit `on_select_thread`, and focus the composer if editable."""
         self._apply_thread_selection(thread_id, emit_callback=True, focus_composer=True)
 
+    def migrate_active_thread(self, old_thread_id: str, new_thread_id: str) -> bool:
+        """Re-key the active synthetic thread to its resolved ID, preserving drafts and header state."""
+        if (
+            not old_thread_id
+            or not new_thread_id
+            or old_thread_id == new_thread_id
+            or self._active_thread_id != old_thread_id
+        ):
+            return False
+
+        self._active_thread_id = new_thread_id
+        old_draft = self._drafts.pop(old_thread_id, None)
+        if old_draft is not None and new_thread_id not in self._drafts:
+            self._drafts[new_thread_id] = old_draft
+
+        self._composing_new = False
+        thread = self._threads_by_id.get(new_thread_id)
+        if thread is not None:
+            self._active_address = thread.address
+            self._active_display_name = thread.display_name
+            self._active_is_group = bool(thread.is_group)
+            rw = self._thread_row_widgets.get(new_thread_id)
+            if rw is not None:
+                prev_updating = self._updating
+                self._updating = True
+                try:
+                    self._threads_list.select_row(rw.row)
+                finally:
+                    self._updating = prev_updating
+        return True
+
     def start_new_message(self, address: str, display_name: str = "") -> None:
         """Open the composer targeting `address` (reusing an existing 1:1 thread if present)."""
         target = address.strip()

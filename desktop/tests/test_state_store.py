@@ -1758,3 +1758,18 @@ def test_on_disconnected_clears_sms_contacts_unread_and_pending_state():
         )
     )
     assert store.sms_threads[0].unread_hint is True
+
+
+def test_find_pending_sms_thread_id():
+    from phonelink.state.models import SmsSendResult
+
+    store = PhoneStateStore()
+    assert store.find_pending_sms_thread_id("missing") is None
+    store.add_pending_sms("req-new", "", "+1 555-123-4567", "Hello", 1, 1000)
+    assert store.find_pending_sms_thread_id("req-new") == "new:+15551234567"
+    store.apply_sms_send_result(
+        SmsSendResult(request_id="req-new", status="sent", error="", msg_id="", thread_id="42")
+    )
+    assert store.find_pending_sms_thread_id("req-new") == "42"
+    store.on_disconnected()
+    assert store.find_pending_sms_thread_id("req-new") is None

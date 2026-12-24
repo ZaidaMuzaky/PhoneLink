@@ -1549,7 +1549,18 @@ class PhoneLinkApp(Adw.Application):
         except ProtocolError as exc:
             logger.warning("Ignoring invalid sms_send_result: %s", exc)
             return False
+        old_tid = self._store.find_pending_sms_thread_id(result.request_id)
         events = self._store.apply_sms_send_result(result)
+        if (
+            self._main_window is not None
+            and old_tid is not None
+            and old_tid.startswith("new:")
+            and result.thread_id
+            and result.thread_id != old_tid
+        ):
+            self._main_window.migrate_active_sms_thread(old_tid, result.thread_id)
+            if not any(t.thread_id == result.thread_id for t in self._store.sms_threads):
+                self._schedule_sms_refresh()
         self._apply_store_events(events)
         return False
 
