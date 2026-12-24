@@ -40,6 +40,8 @@ data class OnboardingStatus(
     val notificationAccess: Boolean = false,
     val accessibilityEnabled: Boolean = false,
     val photoPermissionState: PhotoPermissionState = PhotoPermissionState.DENIED,
+    val smsPermissionGranted: Boolean = false,
+    val contactsPermissionGranted: Boolean = false,
 ) {
     /**
      * Phase 1 pairing only requires POST_NOTIFICATIONS so that the connectedDevice
@@ -86,6 +88,8 @@ object PermissionChecker {
 
         val accessibilityEnabled = isAccessibilityServiceEnabled(context)
         val photoPermissionState = checkPhotoPermission(context)
+        val smsPermissionGranted = checkSmsPermission(context)
+        val contactsPermissionGranted = checkContactsPermission(context)
 
         return OnboardingStatus(
             postNotifications = postNotifications,
@@ -95,6 +99,8 @@ object PermissionChecker {
             notificationAccess = notificationAccess,
             accessibilityEnabled = accessibilityEnabled,
             photoPermissionState = photoPermissionState,
+            smsPermissionGranted = smsPermissionGranted,
+            contactsPermissionGranted = contactsPermissionGranted,
         )
     }
 
@@ -147,6 +153,33 @@ object PermissionChecker {
     fun shouldNotifyPhotoPermissionChange(
         previous: PhotoPermissionState,
         current: PhotoPermissionState,
+    ): Boolean = previous != current
+
+    fun checkSmsPermission(context: Context): Boolean {
+        val readGranted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_SMS,
+        ) == PackageManager.PERMISSION_GRANTED
+        val receiveGranted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECEIVE_SMS,
+        ) == PackageManager.PERMISSION_GRANTED
+        val sendGranted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.SEND_SMS,
+        ) == PackageManager.PERMISSION_GRANTED
+        return readGranted && receiveGranted && sendGranted
+    }
+
+    fun checkContactsPermission(context: Context): Boolean =
+        ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_CONTACTS,
+        ) == PackageManager.PERMISSION_GRANTED
+
+    fun shouldNotifySmsPermissionChange(
+        previous: Boolean,
+        current: Boolean,
     ): Boolean = previous != current
 
     fun isAccessibilityServiceEnabled(context: Context): Boolean {
