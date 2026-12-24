@@ -210,6 +210,8 @@ class PhoneStateStore:
         self._sms_messages: dict[str, list[SmsMessage]] = {}
         self._sms_messages_meta: dict[str, tuple[str, bool]] = {}
         self._pending_sms: OrderedDict[str, SmsMessage] = OrderedDict()
+        self._reconciled_sms_ids: dict[str, set[str]] = {}
+        self._pending_sms_excluded_ids: dict[str, frozenset[str]] = {}
         self._contacts_permission_granted: bool = False
         self._contacts: list[ContactEntry] = []
         self._subscribers: list[Callable[[StoreEvents], None]] = []
@@ -339,6 +341,8 @@ class PhoneStateStore:
         self._sms_messages.clear()
         self._sms_messages_meta.clear()
         self._pending_sms.clear()
+        self._reconciled_sms_ids.clear()
+        self._pending_sms_excluded_ids.clear()
 
     def _reconcile_pending_sms(self, thread_id: str) -> None:
         """Drop optimistic outgoing SMS entries matching confirmed messages within ±120s (1-to-1)."""
@@ -352,24 +356,31 @@ class PhoneStateStore:
         ]
         if not eligible_pending:
             return
-        candidates: list[tuple[int, str, int]] = []
+        consumed = self._reconciled_sms_ids.setdefault(thread_id, set())
+        candidates: list[tuple[int, str, str]] = []
         for req_id, pending in eligible_pending:
-            for idx, msg in enumerate(confirmed):
+            excluded = self._pending_sms_excluded_ids.get(req_id, frozenset())
+            for msg in confirmed:
                 if msg.direction != "outgoing" or msg.body != pending.body:
+                    continue
+                if msg.msg_id in consumed or msg.msg_id in excluded:
                     continue
                 delta = abs(msg.timestamp_ms - pending.timestamp_ms)
                 if delta <= SMS_RECONCILE_WINDOW_MS:
-                    candidates.append((delta, req_id, idx))
+                    candidates.append((delta, req_id, msg.msg_id))
         candidates.sort(key=lambda item: (item[0], item[1], item[2]))
         matched_reqs: set[str] = set()
-        matched_confirmed: set[int] = set()
-        for _delta, req_id, idx in candidates:
-            if req_id in matched_reqs or idx in matched_confirmed:
+        matched_msg_ids: set[str] = set()
+        for _delta, req_id, msg_id in candidates:
+            if req_id in matched_reqs or msg_id in matched_msg_ids:
                 continue
             matched_reqs.add(req_id)
-            matched_confirmed.add(idx)
+            matched_msg_ids.add(msg_id)
         for req_id in matched_reqs:
             self._pending_sms.pop(req_id, None)
+            self._pending_sms_excluded_ids.pop(req_id, None)
+        if matched_msg_ids:
+            consumed.update(matched_msg_ids)
 
     def apply_sms_threads(self, resp: SmsThreadsResponse, *, append: bool = False) -> StoreEvents:
         """Apply an `SmsThreadsResponse`, preserving local unread clears and deduplicating."""
@@ -421,10 +432,12 @@ class PhoneStateStore:
         if not resp.permission_granted:
             self._sms_messages.pop(resp.thread_id, None)
             self._sms_messages_meta.pop(resp.thread_id, None)
+            self._reconciled_sms_ids.pop(resp.thread_id, None)
             for req_id in [
                 rid for rid, msg in self._pending_sms.items() if msg.thread_id == resp.thread_id
             ]:
                 del self._pending_sms[req_id]
+                self._pending_sms_excluded_ids.pop(req_id, None)
             events = StoreEvents(sms_messages_changed=resp.thread_id)
             self._notify(events)
             return events
@@ -469,6 +482,12 @@ class PhoneStateStore:
     ) -> StoreEvents:
         """Insert an optimistic outgoing SMS bubble (`status="sending"`) keyed by `request_id`."""
         target_thread_id = thread_id if thread_id else f"new:{_normalize_sms_address(address)}"
+        existing_outgoing = frozenset(
+            msg.msg_id
+            for msg in self._sms_messages.get(target_thread_id, [])
+            if msg.direction == "outgoing"
+        )
+        self._pending_sms_excluded_ids[request_id] = existing_outgoing
         self._pending_sms[request_id] = SmsMessage(
             msg_id=request_id,
             thread_id=target_thread_id,
@@ -509,12 +528,15 @@ class PhoneStateStore:
             and new_thread_id == pending.thread_id
         ):
             return StoreEvents()
+        migrated = new_thread_id != pending.thread_id
         self._pending_sms[result.request_id] = replace(
             pending,
             thread_id=new_thread_id,
             status=new_status,
             error=new_error,
         )
+        if migrated and new_status in _RECONCILABLE_SMS_STATUSES:
+            self._reconcile_pending_sms(new_thread_id)
         events = StoreEvents(sms_messages_changed=new_thread_id)
         self._notify(events)
         return events

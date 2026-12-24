@@ -1497,6 +1497,114 @@ def test_optimistic_sms_reconciliation_one_to_one_for_duplicate_body():
     assert "req-dup-1" not in msg_ids
     assert "req-dup-2" in msg_ids
 
+    # Second refresh still omitting the second "ok" must NOT falsely drop req-dup-2
+    # against already-consumed msg_id "401".
+    store.apply_sms_messages(
+        SmsMessagesResponse(
+            permission_granted=True,
+            thread_id="12",
+            messages=(
+                _sms_msg("401", "12", direction="outgoing", body="ok", timestamp_ms=10_500, status="sent"),
+            ),
+            next_cursor="",
+            has_more=False,
+        )
+    )
+    msg_ids_after_refresh = [m.msg_id for m in store.get_sms_messages("12")]
+    assert "401" in msg_ids_after_refresh
+    assert "req-dup-1" not in msg_ids_after_refresh
+    assert "req-dup-2" in msg_ids_after_refresh
+
+    # Once the second confirmed "ok" arrives, req-dup-2 reconciles cleanly.
+    store.apply_sms_messages(
+        SmsMessagesResponse(
+            permission_granted=True,
+            thread_id="12",
+            messages=(
+                _sms_msg("401", "12", direction="outgoing", body="ok", timestamp_ms=10_500, status="sent"),
+                _sms_msg("402", "12", direction="outgoing", body="ok", timestamp_ms=12_500, status="sent"),
+            ),
+            next_cursor="",
+            has_more=False,
+        )
+    )
+    assert [m.msg_id for m in store.get_sms_messages("12")] == ["401", "402"]
+
+
+def test_optimistic_sms_preexisting_confirmed_does_not_falsely_drop_new_send():
+    from phonelink.state.models import SmsMessagesResponse, SmsSendResult
+
+    store = PhoneStateStore()
+    # Confirmed outgoing "ok" already exists in thread "12".
+    store.apply_sms_messages(
+        SmsMessagesResponse(
+            permission_granted=True,
+            thread_id="12",
+            messages=(
+                _sms_msg("501", "12", direction="outgoing", body="ok", timestamp_ms=10_000, status="sent"),
+            ),
+            next_cursor="",
+            has_more=False,
+        )
+    )
+
+    # User sends another "ok" within 2 minutes; OEM omits it on refresh.
+    store.add_pending_sms("req-new-ok", "12", "+15551234567", "ok", 1, 15_000)
+    store.apply_sms_send_result(SmsSendResult("req-new-ok", "sent", "", "", "12"))
+    store.apply_sms_messages(
+        SmsMessagesResponse(
+            permission_granted=True,
+            thread_id="12",
+            messages=(
+                _sms_msg("501", "12", direction="outgoing", body="ok", timestamp_ms=10_000, status="sent"),
+            ),
+            next_cursor="",
+            has_more=False,
+        )
+    )
+    msg_ids = [m.msg_id for m in store.get_sms_messages("12")]
+    assert "501" in msg_ids
+    assert "req-new-ok" in msg_ids
+
+
+def test_optimistic_sms_migration_reconciles_against_already_loaded_thread():
+    from phonelink.state.models import SmsMessagesResponse, SmsSendResult
+
+    store = PhoneStateStore()
+    store.add_pending_sms(
+        request_id="req-race",
+        thread_id="",
+        address="+15551234567",
+        body="First message!",
+        sub_id=1,
+        timestamp_ms=20_000,
+    )
+    # apply_sms_messages for resolved thread "42" arrives BEFORE sms_send_result.
+    store.apply_sms_messages(
+        SmsMessagesResponse(
+            permission_granted=True,
+            thread_id="42",
+            messages=(
+                _sms_msg(
+                    "600",
+                    "42",
+                    direction="outgoing",
+                    body="First message!",
+                    timestamp_ms=20_500,
+                    status="sent",
+                ),
+            ),
+            next_cursor="",
+            has_more=False,
+        )
+    )
+    ev = store.apply_sms_send_result(
+        SmsSendResult(request_id="req-race", status="sent", error="", msg_id="600", thread_id="42")
+    )
+    assert ev == StoreEvents(sms_messages_changed="42")
+    assert store.get_sms_messages("new:+15551234567") == []
+    assert [m.msg_id for m in store.get_sms_messages("42")] == ["600"]
+
 
 def test_contacts_search_and_sms_changed_events():
     from phonelink.protocol.framing import ProtocolError
