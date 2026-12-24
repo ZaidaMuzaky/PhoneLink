@@ -725,7 +725,8 @@ class MessagesView(Gtk.Box):
             self._active_address = thread.address
             self._active_display_name = thread.display_name
             self._active_is_group = bool(thread.is_group)
-            self._select_sim_by_sub_id(thread.sub_id)
+            if not thread.is_group:
+                self._select_sim_by_sub_id(thread.sub_id)
             rw = self._thread_row_widgets.get(thread_id)
             if rw is not None:
                 prev_updating = self._updating
