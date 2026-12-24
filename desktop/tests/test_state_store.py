@@ -1037,3 +1037,616 @@ def test_photos_changed_message_reset_and_disconnect():
     # Second disconnect with no photos has photos_changed=False.
     ev_disc2 = store.on_disconnected()
     assert ev_disc2.photos_changed is False
+
+
+# --- Phase 3 Plan 1: SMS, Contacts, Unread & Optimistic Send State ---
+
+
+def _sim(
+    sub_id: int = 1,
+    display_name: str = "SIM 1",
+    slot_index: int = 0,
+    is_default: bool = True,
+):
+    from phonelink.state.models import SmsSimInfo
+
+    return SmsSimInfo(
+        sub_id=sub_id,
+        display_name=display_name,
+        slot_index=slot_index,
+        is_default=is_default,
+    )
+
+
+def _sms_thread(
+    thread_id: str,
+    *,
+    address: str = "+15551234567",
+    display_name: str = "Alice",
+    snippet: str = "Hello",
+    timestamp_ms: int = 1000,
+    is_mms: bool = False,
+    is_group: bool = False,
+    unread_hint: bool = False,
+    sub_id: int = 1,
+):
+    from phonelink.state.models import SmsThread
+
+    return SmsThread(
+        thread_id=thread_id,
+        address=address,
+        display_name=display_name,
+        snippet=snippet,
+        timestamp_ms=timestamp_ms,
+        is_mms=is_mms,
+        is_group=is_group,
+        unread_hint=unread_hint,
+        sub_id=sub_id,
+    )
+
+
+def _sms_msg(
+    msg_id: str,
+    thread_id: str = "12",
+    *,
+    direction: str = "incoming",
+    body: str = "Hello",
+    timestamp_ms: int = 1000,
+    is_mms: bool = False,
+    status: str = "received",
+    sub_id: int = 1,
+    error: str = "",
+):
+    from phonelink.state.models import SmsMessage
+
+    return SmsMessage(
+        msg_id=msg_id,
+        thread_id=thread_id,
+        direction=direction,
+        body=body,
+        timestamp_ms=timestamp_ms,
+        is_mms=is_mms,
+        status=status,
+        sub_id=sub_id,
+        error=error,
+    )
+
+
+def test_sms_initial_defaults():
+    store = PhoneStateStore()
+    assert store.sms_permission_granted is False
+    assert store.sms_loaded is False
+    assert store.sms_sims == []
+    assert store.sms_threads == []
+    assert store.sms_threads_next_cursor == ""
+    assert store.sms_threads_has_more is False
+    assert store.contacts_permission_granted is False
+    assert store.contacts == []
+    assert store.get_sms_messages("12") == []
+    assert store.get_sms_messages_meta("12") == ("", False)
+    defaults = StoreEvents()
+    assert defaults.sms_threads_changed is False
+    assert defaults.sms_messages_changed is None
+    assert defaults.contacts_changed is False
+    assert defaults.sms_refresh_needed is False
+    assert defaults.incoming_sms is None
+
+
+def test_apply_sms_threads_pagination_dedup_and_permission_denied():
+    from phonelink.state.models import SmsMessagesResponse, SmsThreadsResponse
+
+    store = PhoneStateStore()
+    received: list[StoreEvents] = []
+    store.subscribe(received.append)
+
+    page1 = SmsThreadsResponse(
+        permission_granted=True,
+        sims=(_sim(1, "SIM 1", 0, True), _sim(2, "SIM 2", 1, False)),
+        threads=(
+            _sms_thread("12", display_name="Alice", timestamp_ms=2000),
+            _sms_thread("11", display_name="Bob", timestamp_ms=1500),
+        ),
+        next_cursor="1500:11",
+        has_more=True,
+    )
+    e1 = store.apply_sms_threads(page1, append=False)
+    assert e1 == StoreEvents(sms_threads_changed=True)
+    assert store.sms_permission_granted is True
+    assert store.sms_loaded is True
+    assert len(store.sms_sims) == 2
+    assert [t.thread_id for t in store.sms_threads] == ["12", "11"]
+    assert store.sms_threads_next_cursor == "1500:11"
+    assert store.sms_threads_has_more is True
+
+    # Snapshot copies must not mutate internal store state.
+    threads_snap = store.sms_threads
+    threads_snap.clear()
+    sims_snap = store.sms_sims
+    sims_snap.clear()
+    assert len(store.sms_threads) == 2
+    assert len(store.sms_sims) == 2
+
+    # Pagination append deduplicates thread_id and updates existing entry in place.
+    page2 = SmsThreadsResponse(
+        permission_granted=True,
+        sims=(),
+        threads=(
+            _sms_thread("11", display_name="Bob", snippet="Updated", timestamp_ms=1500),
+            _sms_thread("10", display_name="Carol", timestamp_ms=1000),
+        ),
+        next_cursor="",
+        has_more=False,
+    )
+    e2 = store.apply_sms_threads(page2, append=True)
+    assert e2 == StoreEvents(sms_threads_changed=True)
+    assert [t.thread_id for t in store.sms_threads] == ["12", "11", "10"]
+    assert store.sms_threads[1].snippet == "Updated"
+    assert len(store.sms_sims) == 2
+    assert store.sms_threads_next_cursor == ""
+    assert store.sms_threads_has_more is False
+
+    # Populate messages and a pending SMS, then verify permission_granted=False clears all.
+    store.apply_sms_messages(
+        SmsMessagesResponse(
+            permission_granted=True,
+            thread_id="12",
+            messages=(_sms_msg("101", "12"),),
+            next_cursor="1000:101",
+            has_more=True,
+        )
+    )
+    store.add_pending_sms("req-p", "12", "+15551234567", "Hi", 1, 3000)
+
+    denied = SmsThreadsResponse(
+        permission_granted=False,
+        sims=(_sim(1),),
+        threads=(_sms_thread("99"),),
+        next_cursor="99:99",
+        has_more=True,
+    )
+    e_denied = store.apply_sms_threads(denied, append=True)
+    assert e_denied == StoreEvents(sms_threads_changed=True)
+    assert store.sms_permission_granted is False
+    assert store.sms_loaded is True
+    assert store.sms_sims == []
+    assert store.sms_threads == []
+    assert store.sms_threads_next_cursor == ""
+    assert store.sms_threads_has_more is False
+    assert store.get_sms_messages("12") == []
+    assert store.get_sms_messages_meta("12") == ("", False)
+
+
+def test_sms_local_unread_clear_and_remark_on_newer_timestamp():
+    from phonelink.state.models import SmsThreadsResponse
+
+    store = PhoneStateStore()
+    store.apply_sms_threads(
+        SmsThreadsResponse(
+            permission_granted=True,
+            sims=(_sim(),),
+            threads=(_sms_thread("12", timestamp_ms=5000, unread_hint=True),),
+            next_cursor="",
+            has_more=False,
+        )
+    )
+    assert store.sms_threads[0].unread_hint is True
+
+    received: list[StoreEvents] = []
+    store.subscribe(received.append)
+
+    ev_read = store.mark_sms_thread_read("12")
+    assert ev_read == StoreEvents(sms_threads_changed=True)
+    assert store.sms_threads[0].unread_hint is False
+    assert received == [ev_read]
+
+    # Marking already-read or unknown thread emits no redundant change.
+    assert store.mark_sms_thread_read("12") == StoreEvents()
+    assert store.mark_sms_thread_read("does-not-exist") == StoreEvents()
+
+    # Refresh with the same timestamp_ms keeps local read state cleared.
+    store.apply_sms_threads(
+        SmsThreadsResponse(
+            permission_granted=True,
+            sims=(_sim(),),
+            threads=(_sms_thread("12", timestamp_ms=5000, unread_hint=True),),
+            next_cursor="",
+            has_more=False,
+        )
+    )
+    assert store.sms_threads[0].unread_hint is False
+
+    # Refresh with an older timestamp_ms also stays cleared.
+    store.apply_sms_threads(
+        SmsThreadsResponse(
+            permission_granted=True,
+            sims=(_sim(),),
+            threads=(_sms_thread("12", timestamp_ms=4999, unread_hint=True),),
+            next_cursor="",
+            has_more=False,
+        )
+    )
+    assert store.sms_threads[0].unread_hint is False
+
+    # Refresh with a strictly newer timestamp_ms re-marks unread from server hint.
+    store.apply_sms_threads(
+        SmsThreadsResponse(
+            permission_granted=True,
+            sims=(_sim(),),
+            threads=(_sms_thread("12", timestamp_ms=5001, unread_hint=True),),
+            next_cursor="",
+            has_more=False,
+        )
+    )
+    assert store.sms_threads[0].unread_hint is True
+
+
+def test_apply_sms_messages_ordering_pagination_dedup_and_meta():
+    from phonelink.state.models import SmsMessagesResponse
+
+    store = PhoneStateStore()
+    received: list[StoreEvents] = []
+    store.subscribe(received.append)
+
+    page1 = SmsMessagesResponse(
+        permission_granted=True,
+        thread_id="12",
+        messages=(
+            _sms_msg("102", "12", body="Second", timestamp_ms=2000),
+            _sms_msg("101", "12", body="First", timestamp_ms=1000),
+        ),
+        next_cursor="1000:101",
+        has_more=True,
+    )
+    e1 = store.apply_sms_messages(page1, append=False)
+    assert e1 == StoreEvents(sms_messages_changed="12")
+    assert received == [e1]
+    assert [m.msg_id for m in store.get_sms_messages("12")] == ["101", "102"]
+    assert store.get_sms_messages_meta("12") == ("1000:101", True)
+
+    # Older page appended deduplicates msg_id "101" and orders oldest -> newest.
+    page2 = SmsMessagesResponse(
+        permission_granted=True,
+        thread_id="12",
+        messages=(
+            _sms_msg("101", "12", body="First-updated", timestamp_ms=1000),
+            _sms_msg("9", "12", body="Zero", timestamp_ms=500),
+            _sms_msg("10", "12", body="Zero-tie", timestamp_ms=500),
+        ),
+        next_cursor="",
+        has_more=False,
+    )
+    e2 = store.apply_sms_messages(page2, append=True)
+    assert e2 == StoreEvents(sms_messages_changed="12")
+    msgs = store.get_sms_messages("12")
+    assert [m.msg_id for m in msgs] == ["9", "10", "101", "102"]
+    assert msgs[2].body == "First-updated"
+    assert store.get_sms_messages_meta("12") == ("", False)
+
+
+def test_optimistic_sms_lifecycle_and_out_of_order_delivery():
+    from phonelink.state.models import SmsSendResult
+
+    store = PhoneStateStore()
+    received: list[StoreEvents] = []
+    store.subscribe(received.append)
+
+    e_add = store.add_pending_sms(
+        request_id="req-1",
+        thread_id="12",
+        address="+15551234567",
+        body="On my way",
+        sub_id=1,
+        timestamp_ms=10_000,
+    )
+    assert e_add == StoreEvents(sms_messages_changed="12")
+    pending = store.get_sms_messages("12")
+    assert len(pending) == 1
+    assert pending[0].msg_id == "req-1"
+    assert pending[0].direction == "outgoing"
+    assert pending[0].status == "sending"
+    assert pending[0].error == ""
+    assert pending[0].sub_id == 1
+
+    # sending -> sent
+    e_sent = store.apply_sms_send_result(
+        SmsSendResult(request_id="req-1", status="sent", error="", msg_id="201", thread_id="12")
+    )
+    assert e_sent == StoreEvents(sms_messages_changed="12")
+    assert store.get_sms_messages("12")[0].status == "sent"
+
+    # sent -> delivered
+    e_deliv = store.apply_sms_send_result(
+        SmsSendResult(request_id="req-1", status="delivered", error="", msg_id="201", thread_id="12")
+    )
+    assert e_deliv == StoreEvents(sms_messages_changed="12")
+    assert store.get_sms_messages("12")[0].status == "delivered"
+
+    # Out-of-order "sent" after "delivered" is ignored (no downgrade).
+    received.clear()
+    e_stale = store.apply_sms_send_result(
+        SmsSendResult(request_id="req-1", status="sent", error="", msg_id="201", thread_id="12")
+    )
+    assert e_stale == StoreEvents()
+    assert received == []
+    assert store.get_sms_messages("12")[0].status == "delivered"
+
+    # Out-of-order "failed" after "delivered" is also ignored.
+    e_stale_fail = store.apply_sms_send_result(
+        SmsSendResult(
+            request_id="req-1",
+            status="failed",
+            error="send_error",
+            msg_id="",
+            thread_id="12",
+        )
+    )
+    assert e_stale_fail == StoreEvents()
+    assert store.get_sms_messages("12")[0].status == "delivered"
+    assert store.get_sms_messages("12")[0].error == ""
+
+    # Unknown request_id is ignored safely.
+    assert (
+        store.apply_sms_send_result(
+            SmsSendResult(request_id="unknown-req", status="sent", error="", msg_id="", thread_id="12")
+        )
+        == StoreEvents()
+    )
+
+
+def test_optimistic_sms_new_thread_key_migration_on_send_result():
+    from phonelink.state.models import SmsSendResult
+
+    store = PhoneStateStore()
+    e_add = store.add_pending_sms(
+        request_id="req-new",
+        thread_id="",
+        address="+1 555-123-4567",
+        body="First message!",
+        sub_id=2,
+        timestamp_ms=20_000,
+    )
+    assert e_add == StoreEvents(sms_messages_changed="new:+15551234567")
+    assert len(store.get_sms_messages("new:+15551234567")) == 1
+    assert store.get_sms_messages("42") == []
+
+    # Resolved thread_id migrates the pending entry from synthetic key to "42".
+    e_res = store.apply_sms_send_result(
+        SmsSendResult(request_id="req-new", status="sent", error="", msg_id="500", thread_id="42")
+    )
+    assert e_res == StoreEvents(sms_messages_changed="42")
+    assert store.get_sms_messages("new:+15551234567") == []
+    migrated = store.get_sms_messages("42")
+    assert len(migrated) == 1
+    assert migrated[0].msg_id == "req-new"
+    assert migrated[0].thread_id == "42"
+    assert migrated[0].status == "sent"
+
+
+def test_optimistic_sms_reconciliation_drops_match_and_keeps_unpersisted_and_failed():
+    from phonelink.state.models import SmsMessagesResponse, SmsSendResult
+
+    store = PhoneStateStore()
+    # 1) Will match confirmed outgoing within ±120_000 ms (exact boundary +120_000).
+    store.add_pending_sms("req-match", "12", "+15551234567", "Matched", 1, 100_000)
+    store.apply_sms_send_result(SmsSendResult("req-match", "sent", "", "m1", "12"))
+
+    # 2) Unpersisted OEM-omitted sent bubble -> must stay intact.
+    store.add_pending_sms("req-oem", "12", "+15551234567", "OEM omitted", 1, 105_000)
+    store.apply_sms_send_result(SmsSendResult("req-oem", "sent", "", "", "12"))
+
+    # 3) Outside ±120_000 ms window -> must stay intact.
+    store.add_pending_sms("req-far", "12", "+15551234567", "Same text far", 1, 100_000)
+    store.apply_sms_send_result(SmsSendResult("req-far", "delivered", "", "", "12"))
+
+    # 4) Failed optimistic bubble retains error and is NOT dropped even if body matches.
+    store.add_pending_sms("req-fail", "12", "+15551234567", "Matched", 1, 100_000)
+    store.apply_sms_send_result(
+        SmsSendResult("req-fail", "failed", "no_service", "", "12")
+    )
+
+    store.apply_sms_messages(
+        SmsMessagesResponse(
+            permission_granted=True,
+            thread_id="12",
+            messages=(
+                # Matches req-match (exact +120_000 ms boundary)
+                _sms_msg("301", "12", direction="outgoing", body="Matched", timestamp_ms=220_000, status="sent"),
+                # Incoming with same body must NOT reconcile req-oem
+                _sms_msg("302", "12", direction="incoming", body="OEM omitted", timestamp_ms=105_000, status="received"),
+                # Outgoing outside window (+120_001 ms) must NOT reconcile req-far
+                _sms_msg("303", "12", direction="outgoing", body="Same text far", timestamp_ms=220_001, status="sent"),
+            ),
+            next_cursor="",
+            has_more=False,
+        )
+    )
+
+    msgs = store.get_sms_messages("12")
+    ids_and_status = [(m.msg_id, m.status, m.error) for m in msgs]
+    assert ("req-match", "sent", "") not in ids_and_status
+    assert ("301", "sent", "") in ids_and_status
+    assert ("req-oem", "sent", "") in ids_and_status
+    assert ("req-far", "delivered", "") in ids_and_status
+    assert ("req-fail", "failed", "no_service") in ids_and_status
+
+
+def test_optimistic_sms_reconciliation_one_to_one_for_duplicate_body():
+    from phonelink.state.models import SmsMessagesResponse, SmsSendResult
+
+    store = PhoneStateStore()
+    store.add_pending_sms("req-dup-1", "12", "+15551234567", "ok", 1, 10_000)
+    store.add_pending_sms("req-dup-2", "12", "+15551234567", "ok", 1, 12_000)
+    store.apply_sms_send_result(SmsSendResult("req-dup-1", "sent", "", "", "12"))
+    store.apply_sms_send_result(SmsSendResult("req-dup-2", "sent", "", "", "12"))
+
+    # Only one confirmed "ok" persisted so far -> only one pending bubble is dropped.
+    store.apply_sms_messages(
+        SmsMessagesResponse(
+            permission_granted=True,
+            thread_id="12",
+            messages=(
+                _sms_msg("401", "12", direction="outgoing", body="ok", timestamp_ms=10_500, status="sent"),
+            ),
+            next_cursor="",
+            has_more=False,
+        )
+    )
+
+    msg_ids = [m.msg_id for m in store.get_sms_messages("12")]
+    assert "401" in msg_ids
+    assert "req-dup-1" not in msg_ids
+    assert "req-dup-2" in msg_ids
+
+
+def test_contacts_search_and_sms_changed_events():
+    from phonelink.protocol.framing import ProtocolError
+    from phonelink.state.models import ContactEntry, ContactsSearchResponse
+    from phonelink.state.store import IncomingSmsAlert
+
+    store = PhoneStateStore()
+    received: list[StoreEvents] = []
+    store.subscribe(received.append)
+
+    e_contacts = store.apply_contacts_search(
+        ContactsSearchResponse(
+            permission_granted=True,
+            contacts=(
+                ContactEntry("c-1", "Alice", "+15551234567", "Mobile"),
+            ),
+        )
+    )
+    assert e_contacts == StoreEvents(contacts_changed=True)
+    assert store.contacts_permission_granted is True
+    assert len(store.contacts) == 1
+    assert store.contacts[0].display_name == "Alice"
+
+    # Snapshot copy must not mutate store.
+    snap = store.contacts
+    snap.clear()
+    assert len(store.contacts) == 1
+
+    # Permission denied clears contacts.
+    e_denied = store.apply_contacts_search(
+        ContactsSearchResponse(
+            permission_granted=False,
+            contacts=(ContactEntry("c-2", "Ignored", "+1", "Home"),),
+        )
+    )
+    assert e_denied == StoreEvents(contacts_changed=True)
+    assert store.contacts_permission_granted is False
+    assert store.contacts == []
+
+    # sms_changed(reason="sms_received") emits both sms_refresh_needed and incoming_sms.
+    received.clear()
+    e_in = store.apply_message(
+        _msg(
+            "sms_changed",
+            {
+                "reason": "sms_received",
+                "thread_id": "12",
+                "sender": "+15551234567",
+                "display_name": "Alice",
+                "body_preview": "Dinner at 7? 🍜",
+            },
+        )
+    )
+    expected_alert = IncomingSmsAlert(
+        thread_id="12",
+        sender="+15551234567",
+        display_name="Alice",
+        body_preview="Dinner at 7? 🍜",
+    )
+    assert e_in == StoreEvents(sms_refresh_needed=True, incoming_sms=expected_alert)
+    assert received == [e_in]
+
+    # sms_changed(reason="sms_store_changed") emits refresh only (no incoming alert).
+    e_store = store.apply_message(
+        _msg(
+            "sms_changed",
+            {
+                "reason": "sms_store_changed",
+                "thread_id": "12",
+                "sender": "",
+                "display_name": "",
+                "body_preview": "",
+            },
+        )
+    )
+    assert e_store == StoreEvents(sms_refresh_needed=True, incoming_sms=None)
+
+    # Invalid sms_changed payload raises ProtocolError.
+    try:
+        store.apply_message(_msg("sms_changed", {"reason": "invalid"}))
+    except ProtocolError:
+        pass
+    else:
+        raise AssertionError("Expected ProtocolError for invalid sms_changed reason")
+
+
+def test_on_disconnected_clears_sms_contacts_unread_and_pending_state():
+    from phonelink.state.models import (
+        ContactEntry,
+        ContactsSearchResponse,
+        SmsMessagesResponse,
+        SmsThreadsResponse,
+    )
+
+    store = PhoneStateStore()
+    store.apply_sms_threads(
+        SmsThreadsResponse(
+            permission_granted=True,
+            sims=(_sim(),),
+            threads=(_sms_thread("12", timestamp_ms=5000, unread_hint=True),),
+            next_cursor="5000:12",
+            has_more=True,
+        )
+    )
+    store.mark_sms_thread_read("12")
+    store.apply_sms_messages(
+        SmsMessagesResponse(
+            permission_granted=True,
+            thread_id="12",
+            messages=(_sms_msg("101", "12"),),
+            next_cursor="1000:101",
+            has_more=True,
+        )
+    )
+    store.add_pending_sms("req-1", "12", "+15551234567", "Pending", 1, 6000)
+    store.apply_contacts_search(
+        ContactsSearchResponse(
+            permission_granted=True,
+            contacts=(ContactEntry("c-1", "Alice", "+15551234567", "Mobile"),),
+        )
+    )
+
+    ev = store.on_disconnected()
+    assert ev.sms_threads_changed is True
+    assert ev.contacts_changed is True
+    assert store.sms_permission_granted is False
+    assert store.sms_loaded is False
+    assert store.sms_sims == []
+    assert store.sms_threads == []
+    assert store.sms_threads_next_cursor == ""
+    assert store.sms_threads_has_more is False
+    assert store.get_sms_messages("12") == []
+    assert store.get_sms_messages_meta("12") == ("", False)
+    assert store.contacts_permission_granted is False
+    assert store.contacts == []
+
+    # Second disconnect emits sms_threads_changed=False and contacts_changed=False.
+    ev2 = store.on_disconnected()
+    assert ev2.sms_threads_changed is False
+    assert ev2.contacts_changed is False
+
+    # Reconnecting and receiving the same thread with unread_hint=True must NOT
+    # be suppressed by pre-disconnect read state.
+    store.apply_sms_threads(
+        SmsThreadsResponse(
+            permission_granted=True,
+            sims=(_sim(),),
+            threads=(_sms_thread("12", timestamp_ms=5000, unread_hint=True),),
+            next_cursor="",
+            has_more=False,
+        )
+    )
+    assert store.sms_threads[0].unread_hint is True
