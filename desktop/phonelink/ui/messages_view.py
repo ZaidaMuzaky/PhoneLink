@@ -253,7 +253,9 @@ class MessagesView(Gtk.Box):
 
         # Contact search entry
         self._search_entry = Gtk.SearchEntry()
-        self._search_entry.set_max_length(CONTACTS_SEARCH_QUERY_MAX_CHARS)
+        search_delegate = self._search_entry.get_delegate()
+        if search_delegate is not None and hasattr(search_delegate, "set_max_length"):
+            search_delegate.set_max_length(CONTACTS_SEARCH_QUERY_MAX_CHARS)
         self._search_entry.set_placeholder_text("Search contacts or enter number…")
         self._search_entry.connect("search-changed", self._on_search_changed)
         self._search_entry.connect("activate", self._on_search_activated)

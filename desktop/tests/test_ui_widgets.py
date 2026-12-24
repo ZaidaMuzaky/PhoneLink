@@ -1573,7 +1573,9 @@ def test_messages_view_states_markup_sim_group_and_callbacks():
     assert contact_row is not None
     assert contact_row.get_use_markup() is False
     assert view._composer_entry.get_max_length() == 2_000
-    assert view._search_entry.get_max_length() == 128
+    search_delegate = view._search_entry.get_delegate()
+    assert search_delegate is not None
+    assert search_delegate.get_max_length() == 128
     view.start_new_message("+15559998888", "Alice & <Work>")
     assert view._group_readonly_label.get_visible() is False
     assert view._composer_entry.get_sensitive() is True
