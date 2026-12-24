@@ -1,6 +1,6 @@
 # PhoneLink Wire Protocol Specification (v1)
 
-**Status:** Active (Phase 2, Plan 3)  
+**Status:** Active (Phase 3, Plan 1)  
 **Single Source of Truth:** Every wire message, frame format, pairing formula, and discovery record MUST match this document and `shared/test-vectors/`.
 
 ---
@@ -530,6 +530,138 @@ Phase 2 Plan 3 extends the authenticated `control` channel with recent-photos ga
 
 ---
 
+## 3g. Phase 3 Plan 1 Control Message Payloads (SMS Messages & Contacts)
+
+Phase 3 Plan 1 extends the authenticated `control` channel with SMS thread browsing, read-only MMS/group-MMS metadata placeholders, Contacts search, dual-SIM-aware outgoing SMS sending, and live incoming/store/permission change notifications. Clients supporting SMS and Contacts advertise `"sms"` in `hello.capabilities` (e.g., `["notifications", "device_status", "quick_toggles", "media", "screen", "files", "clipboard", "photos", "sms"]`).
+
+### Shared Constants & Rules
+
+- **MMS Placeholder Body:** `"[MMS attachment — view on phone]"` (used for MMS snippets and message bodies; MMS attachments remain read-only on PhoneLink).
+- **Cursor Format:** `""` (start from newest) or `<nonneg_int>:<nonneg_int>` matching `^[0-9]+:[0-9]+\z` (strict ASCII digits `0-9`, each component a non-negative signed 64-bit integer `0..9_223_372_036_854_775_807`).
+- **Request ID Format:** `^[A-Za-z0-9_-]{1,128}\z` (strict ASCII).
+- **SIM Subscription ID (`sub_id`):** integer `>= -1` (`-1` means default SMS subscription).
+
+### 1. `sms_threads_request` (Desktop → Android)
+
+```json
+{"limit":30,"cursor":"1733068795000:12"}
+```
+
+- Key order: `limit`, `cursor`.
+- `limit`: integer `1..100`.
+- `cursor`: `""` or `<timestamp_ms>:<thread_id>` (ASCII non-negative 64-bit integers).
+
+### 2. `sms_threads_response` (Android → Desktop)
+
+```json
+{"permission_granted":true,"sims":[{"sub_id":1,"display_name":"SIM 1","slot_index":0,"is_default":true}],"threads":[{"thread_id":"12","address":"+15551234567","display_name":"Alice","snippet":"晚餐 7 点见 🍜","timestamp_ms":1733068795000,"is_mms":false,"is_group":false,"unread_hint":true,"sub_id":1},{"thread_id":"15","address":"+15551234567,+15559876543","display_name":"Alice, Bob","snippet":"[MMS attachment — view on phone]","timestamp_ms":1733068700000,"is_mms":true,"is_group":true,"unread_hint":false,"sub_id":1}],"next_cursor":"1733068700000:15","has_more":true}
+```
+
+- Outer key order: `permission_granted`, `sims`, `threads`, `next_cursor`, `has_more`.
+- `permission_granted`, `has_more`: boolean.
+- `sims`: JSON array of up to `8` items. Item key order: `sub_id`, `display_name`, `slot_index`, `is_default`.
+  - `sub_id`: integer `>= -1`.
+  - `display_name`: string.
+  - `slot_index`: integer `>= -1`.
+  - `is_default`: boolean.
+- `threads`: JSON array of up to `100` items. Item key order: `thread_id`, `address`, `display_name`, `snippet`, `timestamp_ms`, `is_mms`, `is_group`, `unread_hint`, `sub_id`.
+  - `thread_id`: non-blank string.
+  - `address`, `display_name`, `snippet`: string (UTF-8 non-ASCII allowed).
+  - `timestamp_ms`: integer `>= 0`.
+  - `is_mms`, `is_group`, `unread_hint`: boolean.
+  - `sub_id`: integer `>= -1`.
+- `next_cursor`: `""` or `<timestamp_ms>:<thread_id>` (ASCII non-negative 64-bit integers).
+
+### 3. `sms_messages_request` (Desktop → Android)
+
+```json
+{"thread_id":"12","limit":50,"cursor":"1733068795000:101"}
+```
+
+- Key order: `thread_id`, `limit`, `cursor`.
+- `thread_id`: non-blank string.
+- `limit`: integer `1..100`.
+- `cursor`: `""` or `<timestamp_ms>:<msg_id>` (ASCII non-negative 64-bit integers).
+
+### 4. `sms_messages_response` (Android → Desktop)
+
+```json
+{"permission_granted":true,"thread_id":"12","messages":[{"msg_id":"101","thread_id":"12","direction":"incoming","body":"晚餐 7 点见 🍜","timestamp_ms":1733068795000,"is_mms":false,"status":"received","sub_id":1}],"next_cursor":"","has_more":false}
+```
+
+- Outer key order: `permission_granted`, `thread_id`, `messages`, `next_cursor`, `has_more`.
+- `permission_granted`, `has_more`: boolean.
+- `thread_id`: non-blank string.
+- `messages`: JSON array of up to `100` items. Item key order: `msg_id`, `thread_id`, `direction`, `body`, `timestamp_ms`, `is_mms`, `status`, `sub_id` (strictly 8 wire keys).
+  - `msg_id`, `thread_id`: non-blank string.
+  - `direction`: `"incoming" | "outgoing"`.
+  - `body`: string (MMS items use `"[MMS attachment — view on phone]"`).
+  - `timestamp_ms`: integer `>= 0`.
+  - `is_mms`: boolean.
+  - `status`: `"received" | "sending" | "sent" | "delivered" | "failed"`.
+  - `sub_id`: integer `>= -1`.
+- `next_cursor`: `""` or `<timestamp_ms>:<msg_id>` (ASCII non-negative 64-bit integers).
+
+### 5. `sms_send_request` (Desktop → Android)
+
+```json
+{"request_id":"sms-2026-001","address":"+15551234567","body":"好的，晚餐 7 点见 🍜","sub_id":1}
+```
+
+- Key order: `request_id`, `address`, `body`, `sub_id`.
+- `request_id`: string matching `^[A-Za-z0-9_-]{1,128}\z`.
+- `address`: non-blank string.
+- `body`: non-empty string (`1..2_000` characters).
+- `sub_id`: integer `>= -1` (default `-1`).
+
+### 6. `sms_send_result` (Android → Desktop)
+
+```json
+{"request_id":"sms-2026-001","status":"sent","error":"","msg_id":"102","thread_id":"12"}
+```
+
+- Key order: `request_id`, `status`, `error`, `msg_id`, `thread_id`.
+- `request_id`: string matching `^[A-Za-z0-9_-]{1,128}\z`.
+- `status`: `"sent" | "delivered" | "failed"`.
+- `error`: `"" | "permission_denied" | "invalid_address" | "no_service" | "radio_off" | "send_error"`.
+  - Pairing rule: `error` MUST be non-empty when `status == "failed"`, and `""` otherwise (`"sent"` or `"delivered"`).
+- `msg_id`, `thread_id`: string.
+
+### 7. `contacts_search_request` (Desktop → Android)
+
+```json
+{"query":"Alice","limit":20}
+```
+
+- Key order: `query`, `limit`.
+- `query`: string (`<= 128` characters).
+- `limit`: integer `1..50`.
+
+### 8. `contacts_search_response` (Android → Desktop)
+
+```json
+{"permission_granted":true,"contacts":[{"contact_id":"c-1","display_name":"Alice · 小明","phone_number":"+15551234567","phone_label":"Mobile"}]}
+```
+
+- Outer key order: `permission_granted`, `contacts`.
+- `permission_granted`: boolean.
+- `contacts`: JSON array of up to `50` items. Item key order: `contact_id`, `display_name`, `phone_number`, `phone_label`.
+  - `contact_id`: non-blank string.
+  - `display_name`, `phone_number`, `phone_label`: string.
+
+### 9. `sms_changed` (Android → Desktop)
+
+```json
+{"reason":"sms_received","thread_id":"12","sender":"+15551234567","display_name":"Alice","body_preview":"晚餐 7 点见 🍜"}
+```
+
+- Key order: `reason`, `thread_id`, `sender`, `display_name`, `body_preview`.
+- `reason`: `"sms_received" | "sms_store_changed" | "permission_changed"`.
+- `thread_id`, `sender`, `display_name`: string.
+- `body_preview`: string (`<= 512` characters).
+
+---
+
 ## 4. QR Payload, SAS Formula & Pairing Security
 
 ### QR Code Payload JSON
@@ -648,12 +780,13 @@ After completing mTLS and sending `hello` with `"channel": "transfer"` on port `
 - **Phase 2 Plan 1 (File Transfer):** `transfer_offer`, `transfer_accept`, `transfer_cancel`, `transfer_complete`.
 - **Phase 2 Plan 2 (Shared Clipboard):** `clipboard_sync`.
 - **Phase 2 Plan 3 (Photos Gallery):** `photos_list_request`, `photos_list_response`, `photo_thumbnail_request`, `photo_thumbnail_response`, `photo_download_request`, `photos_changed`.
+- **Phase 3 Plan 1 (SMS Messages & Contacts):** `sms_threads_request`, `sms_threads_response`, `sms_messages_request`, `sms_messages_response`, `sms_send_request`, `sms_send_result`, `contacts_search_request`, `contacts_search_response`, `sms_changed`.
 
 ---
 
 ## 8. Shared Test Vectors
 
-- `shared/test-vectors/control_frames.json`: Canonical Plan 1, Plan 2, Plan 3, Phase 2 Plan 1, Phase 2 Plan 2, and Phase 2 Plan 3 control frame byte parity (40 valid vectors including non-ASCII UTF-8 strings) and invalid frame lengths (`0`, `1048577`, `2147483648`).
+- `shared/test-vectors/control_frames.json`: Canonical Plan 1, Plan 2, Plan 3, Phase 2 Plan 1, Phase 2 Plan 2, Phase 2 Plan 3, and Phase 3 Plan 1 control frame byte parity (49 valid vectors including non-ASCII UTF-8 strings) and invalid frame lengths (`0`, `1048577`, `2147483648`).
 - `shared/test-vectors/media_frames.json`: Canonical Plan 3 binary media frame vectors (`config_sps_pps`, `keyframe_idr`, `delta_slice`), invalid frame lengths (`0`, `9`, `4194305`, `2147483648`), and invalid flags (`4`, `255`).
 - `shared/test-vectors/transfer_frames.json`: Canonical Phase 2 Plan 1 binary transfer frame vectors (`data_chunk`, `eof_sha256`, `abort_stream`), invalid frame lengths (`0`, `8`, `1048577`, `2147483648`), invalid flags (`3`, `4`, `255`), and invalid per-flag payload lengths (`DATA`: `[0]`, `EOF`: `[0, 31, 33]`, `ABORT`: `[1]`).
 - `shared/test-vectors/pairing_payload.json`: Valid/invalid QR pairing payloads and canonical SAS test vectors.

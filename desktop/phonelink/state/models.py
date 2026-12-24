@@ -1697,3 +1697,797 @@ def build_photos_changed(
         msg_id=msg_id,
         ts=ts,
     )
+
+
+# --- Phase 3 Plan 1: SMS Messages & Contacts ---
+
+MMS_PLACEHOLDER_TEXT = "[MMS attachment — view on phone]"
+SMS_LIST_LIMIT_MIN = 1
+SMS_LIST_LIMIT_MAX = 100
+SMS_MAX_SIMS = 8
+SMS_SEND_BODY_MAX_CHARS = 2_000
+CONTACTS_SEARCH_QUERY_MAX_CHARS = 128
+CONTACTS_SEARCH_LIMIT_MIN = 1
+CONTACTS_SEARCH_LIMIT_MAX = 50
+SMS_BODY_PREVIEW_MAX_CHARS = 512
+
+PHASE3_PLAN1_MESSAGE_TYPES = frozenset({
+    "sms_threads_request",
+    "sms_threads_response",
+    "sms_messages_request",
+    "sms_messages_response",
+    "sms_send_request",
+    "sms_send_result",
+    "contacts_search_request",
+    "contacts_search_response",
+    "sms_changed",
+})
+
+SMS_MESSAGE_DIRECTIONS = frozenset({"incoming", "outgoing"})
+SMS_MESSAGE_STATUSES = frozenset({"received", "sending", "sent", "delivered", "failed"})
+SMS_SEND_STATUSES = frozenset({"sent", "delivered", "failed"})
+SMS_SEND_ERRORS = frozenset({
+    "",
+    "permission_denied",
+    "invalid_address",
+    "no_service",
+    "radio_off",
+    "send_error",
+})
+SMS_CHANGED_REASONS = frozenset({"sms_received", "sms_store_changed", "permission_changed"})
+
+_SMS_CURSOR_RE = re.compile(r"^[0-9]+:[0-9]+\Z", re.ASCII)
+_SMS_INT64_MAX = 9_223_372_036_854_775_807
+
+
+def is_valid_sms_cursor(cursor: str) -> bool:
+    """Return True iff `cursor` matches `<nonneg_i64>:<nonneg_i64>` (ASCII digits only)."""
+    if not isinstance(cursor, str) or _SMS_CURSOR_RE.match(cursor) is None:
+        return False
+    ts_part, id_part = cursor.split(":", 1)
+    return int(ts_part) <= _SMS_INT64_MAX and int(id_part) <= _SMS_INT64_MAX
+
+
+@dataclass(frozen=True)
+class SmsSimInfo:
+    """Active SIM subscription descriptor reported by Android."""
+
+    sub_id: int
+    display_name: str
+    slot_index: int
+    is_default: bool
+
+
+@dataclass(frozen=True)
+class SmsThread:
+    """Summary row for an SMS or MMS/group-MMS conversation thread."""
+
+    thread_id: str
+    address: str
+    display_name: str
+    snippet: str
+    timestamp_ms: int
+    is_mms: bool
+    is_group: bool
+    unread_hint: bool
+    sub_id: int
+
+
+@dataclass(frozen=True)
+class SmsThreadsRequest:
+    """Paginated SMS threads listing request sent by Desktop."""
+
+    limit: int
+    cursor: str = ""
+
+
+@dataclass(frozen=True)
+class SmsThreadsResponse:
+    """Paginated SMS threads and active SIMs reported by Android."""
+
+    permission_granted: bool
+    sims: tuple[SmsSimInfo, ...]
+    threads: tuple[SmsThread, ...]
+    next_cursor: str
+    has_more: bool
+
+
+@dataclass(frozen=True)
+class SmsMessage:
+    """Single SMS or read-only MMS message entry.
+
+    `error` is an optional non-wire local UI field for failed optimistic outgoing
+    messages; it is never parsed from or serialized to canonical wire JSON.
+    """
+
+    msg_id: str
+    thread_id: str
+    direction: str
+    body: str
+    timestamp_ms: int
+    is_mms: bool
+    status: str
+    sub_id: int
+    error: str = ""
+
+
+@dataclass(frozen=True)
+class SmsMessagesRequest:
+    """Paginated SMS messages listing request sent by Desktop."""
+
+    thread_id: str
+    limit: int
+    cursor: str = ""
+
+
+@dataclass(frozen=True)
+class SmsMessagesResponse:
+    """Paginated thread messages reported by Android."""
+
+    permission_granted: bool
+    thread_id: str
+    messages: tuple[SmsMessage, ...]
+    next_cursor: str
+    has_more: bool
+
+
+@dataclass(frozen=True)
+class SmsSendRequest:
+    """Outgoing SMS send request sent by Desktop."""
+
+    request_id: str
+    address: str
+    body: str
+    sub_id: int = -1
+
+
+@dataclass(frozen=True)
+class SmsSendResult:
+    """SENT / DELIVERED / failed outcome reported by Android."""
+
+    request_id: str
+    status: str
+    error: str
+    msg_id: str
+    thread_id: str
+
+
+@dataclass(frozen=True)
+class ContactEntry:
+    """Single phone contact search result."""
+
+    contact_id: str
+    display_name: str
+    phone_number: str
+    phone_label: str
+
+
+@dataclass(frozen=True)
+class ContactsSearchRequest:
+    """Contacts search request sent by Desktop."""
+
+    query: str
+    limit: int
+
+
+@dataclass(frozen=True)
+class ContactsSearchResponse:
+    """Contacts search results reported by Android."""
+
+    permission_granted: bool
+    contacts: tuple[ContactEntry, ...]
+
+
+@dataclass(frozen=True)
+class SmsChangedNotice:
+    """Incoming SMS, store change, or permission change notification from Android."""
+
+    reason: str
+    thread_id: str
+    sender: str
+    display_name: str
+    body_preview: str
+
+
+def _validate_sms_cursor_or_empty(cursor: object, field_name: str) -> str:
+    if not isinstance(cursor, str):
+        raise ProtocolError(f"Field '{field_name}' must be a string")
+    if cursor != "" and not is_valid_sms_cursor(cursor):
+        raise ProtocolError(f"Invalid {field_name}: {cursor!r}")
+    return cursor
+
+
+def _validate_sms_request_id(value: object) -> str:
+    if not isinstance(value, str) or not is_valid_transfer_id(value):
+        raise ProtocolError(f"Invalid request_id: {value!r}")
+    return value
+
+
+def _validate_non_blank_field(value: object, field_name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ProtocolError(f"Field '{field_name}' must be a non-blank string")
+    return value
+
+
+def _validate_sms_send_body(body: object) -> str:
+    if not isinstance(body, str) or len(body) == 0:
+        raise ProtocolError("Field 'body' must be a non-empty string")
+    if len(body) > SMS_SEND_BODY_MAX_CHARS:
+        raise ProtocolError(
+            f"Field 'body' exceeds {SMS_SEND_BODY_MAX_CHARS} chars (got {len(body)})"
+        )
+    return body
+
+
+def _validate_sms_send_status_error(status: str, error: str) -> None:
+    if status == "failed" and error == "":
+        raise ProtocolError("Field 'error' must be non-empty when status is 'failed'")
+    if status != "failed" and error != "":
+        raise ProtocolError(f"Field 'error' must be empty when status is {status!r}, got {error!r}")
+
+
+def _validate_sim_info(item: SmsSimInfo) -> dict:
+    if type(item.sub_id) is not int or item.sub_id < -1:
+        raise ProtocolError("Field 'sub_id' must be an integer >= -1")
+    if not isinstance(item.display_name, str):
+        raise ProtocolError("Field 'display_name' must be a string")
+    if type(item.slot_index) is not int or item.slot_index < -1:
+        raise ProtocolError("Field 'slot_index' must be an integer >= -1")
+    if type(item.is_default) is not bool:
+        raise ProtocolError("Field 'is_default' must be a boolean")
+    return {
+        "sub_id": item.sub_id,
+        "display_name": item.display_name,
+        "slot_index": item.slot_index,
+        "is_default": item.is_default,
+    }
+
+
+def _validate_sms_thread(item: SmsThread) -> dict:
+    _validate_non_blank_field(item.thread_id, "thread_id")
+    if not isinstance(item.address, str):
+        raise ProtocolError("Field 'address' must be a string")
+    if not isinstance(item.display_name, str):
+        raise ProtocolError("Field 'display_name' must be a string")
+    if not isinstance(item.snippet, str):
+        raise ProtocolError("Field 'snippet' must be a string")
+    if type(item.timestamp_ms) is not int or item.timestamp_ms < 0:
+        raise ProtocolError("Field 'timestamp_ms' must be an integer >= 0")
+    if type(item.is_mms) is not bool:
+        raise ProtocolError("Field 'is_mms' must be a boolean")
+    if type(item.is_group) is not bool:
+        raise ProtocolError("Field 'is_group' must be a boolean")
+    if type(item.unread_hint) is not bool:
+        raise ProtocolError("Field 'unread_hint' must be a boolean")
+    if type(item.sub_id) is not int or item.sub_id < -1:
+        raise ProtocolError("Field 'sub_id' must be an integer >= -1")
+    return {
+        "thread_id": item.thread_id,
+        "address": item.address,
+        "display_name": item.display_name,
+        "snippet": item.snippet,
+        "timestamp_ms": item.timestamp_ms,
+        "is_mms": item.is_mms,
+        "is_group": item.is_group,
+        "unread_hint": item.unread_hint,
+        "sub_id": item.sub_id,
+    }
+
+
+def _validate_sms_message_item(item: SmsMessage) -> dict:
+    """Serialize strictly the 8 canonical wire keys (excludes non-wire `error`)."""
+    _validate_non_blank_field(item.msg_id, "msg_id")
+    _validate_non_blank_field(item.thread_id, "thread_id")
+    if not isinstance(item.direction, str):
+        raise ProtocolError("Field 'direction' must be a string")
+    _require_enum(item.direction, SMS_MESSAGE_DIRECTIONS, "sms direction")
+    if not isinstance(item.body, str):
+        raise ProtocolError("Field 'body' must be a string")
+    if type(item.timestamp_ms) is not int or item.timestamp_ms < 0:
+        raise ProtocolError("Field 'timestamp_ms' must be an integer >= 0")
+    if type(item.is_mms) is not bool:
+        raise ProtocolError("Field 'is_mms' must be a boolean")
+    if not isinstance(item.status, str):
+        raise ProtocolError("Field 'status' must be a string")
+    _require_enum(item.status, SMS_MESSAGE_STATUSES, "sms status")
+    if type(item.sub_id) is not int or item.sub_id < -1:
+        raise ProtocolError("Field 'sub_id' must be an integer >= -1")
+    return {
+        "msg_id": item.msg_id,
+        "thread_id": item.thread_id,
+        "direction": item.direction,
+        "body": item.body,
+        "timestamp_ms": item.timestamp_ms,
+        "is_mms": item.is_mms,
+        "status": item.status,
+        "sub_id": item.sub_id,
+    }
+
+
+def _validate_contact_entry(item: ContactEntry) -> dict:
+    _validate_non_blank_field(item.contact_id, "contact_id")
+    if not isinstance(item.display_name, str):
+        raise ProtocolError("Field 'display_name' must be a string")
+    if not isinstance(item.phone_number, str):
+        raise ProtocolError("Field 'phone_number' must be a string")
+    if not isinstance(item.phone_label, str):
+        raise ProtocolError("Field 'phone_label' must be a string")
+    return {
+        "contact_id": item.contact_id,
+        "display_name": item.display_name,
+        "phone_number": item.phone_number,
+        "phone_label": item.phone_label,
+    }
+
+
+def parse_sms_sim_info(payload: object) -> SmsSimInfo:
+    """Parse and validate a single SIM subscription item."""
+    data = _require_dict(payload, "sim")
+    return SmsSimInfo(
+        sub_id=_require_int(data, "sub_id", min_value=-1),
+        display_name=_require_str(data, "display_name", allow_empty=True),
+        slot_index=_require_int(data, "slot_index", min_value=-1),
+        is_default=_require_bool(data, "is_default"),
+    )
+
+
+def parse_sms_thread(payload: object) -> SmsThread:
+    """Parse and validate a single SMS/MMS thread summary item."""
+    data = _require_dict(payload, "thread")
+    return SmsThread(
+        thread_id=_require_str(data, "thread_id", allow_empty=False),
+        address=_require_str(data, "address", allow_empty=True),
+        display_name=_require_str(data, "display_name", allow_empty=True),
+        snippet=_require_str(data, "snippet", allow_empty=True),
+        timestamp_ms=_require_int(data, "timestamp_ms", min_value=0),
+        is_mms=_require_bool(data, "is_mms"),
+        is_group=_require_bool(data, "is_group"),
+        unread_hint=_require_bool(data, "unread_hint"),
+        sub_id=_require_int(data, "sub_id", min_value=-1),
+    )
+
+
+def parse_sms_threads_request(payload: object) -> SmsThreadsRequest:
+    """Parse and validate an `sms_threads_request` payload."""
+    data = _require_dict(payload, "sms_threads_request")
+    limit = _require_int(data, "limit", min_value=SMS_LIST_LIMIT_MIN, max_value=SMS_LIST_LIMIT_MAX)
+    cursor = _validate_sms_cursor_or_empty(data.get("cursor"), "cursor")
+    return SmsThreadsRequest(limit=limit, cursor=cursor)
+
+
+def parse_sms_threads_response(payload: object) -> SmsThreadsResponse:
+    """Parse and validate an `sms_threads_response` payload."""
+    data = _require_dict(payload, "sms_threads_response")
+    permission_granted = _require_bool(data, "permission_granted")
+    raw_sims = data.get("sims")
+    if not isinstance(raw_sims, list):
+        raise ProtocolError("Field 'sims' must be a JSON array")
+    if len(raw_sims) > SMS_MAX_SIMS:
+        raise ProtocolError(f"Field 'sims' exceeds {SMS_MAX_SIMS} items, got {len(raw_sims)}")
+    sims = tuple(parse_sms_sim_info(entry) for entry in raw_sims)
+    raw_threads = data.get("threads")
+    if not isinstance(raw_threads, list):
+        raise ProtocolError("Field 'threads' must be a JSON array")
+    if len(raw_threads) > SMS_LIST_LIMIT_MAX:
+        raise ProtocolError(f"Field 'threads' exceeds {SMS_LIST_LIMIT_MAX} items, got {len(raw_threads)}")
+    threads = tuple(parse_sms_thread(entry) for entry in raw_threads)
+    next_cursor = _validate_sms_cursor_or_empty(data.get("next_cursor"), "next_cursor")
+    has_more = _require_bool(data, "has_more")
+    return SmsThreadsResponse(
+        permission_granted=permission_granted,
+        sims=sims,
+        threads=threads,
+        next_cursor=next_cursor,
+        has_more=has_more,
+    )
+
+
+def parse_sms_message(payload: object) -> SmsMessage:
+    """Parse and validate a single wire SMS/MMS message item (8 canonical keys only)."""
+    data = _require_dict(payload, "message")
+    return SmsMessage(
+        msg_id=_require_str(data, "msg_id", allow_empty=False),
+        thread_id=_require_str(data, "thread_id", allow_empty=False),
+        direction=_require_enum(_require_str(data, "direction"), SMS_MESSAGE_DIRECTIONS, "sms direction"),
+        body=_require_str(data, "body", allow_empty=True),
+        timestamp_ms=_require_int(data, "timestamp_ms", min_value=0),
+        is_mms=_require_bool(data, "is_mms"),
+        status=_require_enum(_require_str(data, "status"), SMS_MESSAGE_STATUSES, "sms status"),
+        sub_id=_require_int(data, "sub_id", min_value=-1),
+    )
+
+
+def parse_sms_messages_request(payload: object) -> SmsMessagesRequest:
+    """Parse and validate an `sms_messages_request` payload."""
+    data = _require_dict(payload, "sms_messages_request")
+    thread_id = _require_str(data, "thread_id", allow_empty=False)
+    limit = _require_int(data, "limit", min_value=SMS_LIST_LIMIT_MIN, max_value=SMS_LIST_LIMIT_MAX)
+    cursor = _validate_sms_cursor_or_empty(data.get("cursor"), "cursor")
+    return SmsMessagesRequest(thread_id=thread_id, limit=limit, cursor=cursor)
+
+
+def parse_sms_messages_response(payload: object) -> SmsMessagesResponse:
+    """Parse and validate an `sms_messages_response` payload."""
+    data = _require_dict(payload, "sms_messages_response")
+    permission_granted = _require_bool(data, "permission_granted")
+    thread_id = _require_str(data, "thread_id", allow_empty=False)
+    raw_messages = data.get("messages")
+    if not isinstance(raw_messages, list):
+        raise ProtocolError("Field 'messages' must be a JSON array")
+    if len(raw_messages) > SMS_LIST_LIMIT_MAX:
+        raise ProtocolError(f"Field 'messages' exceeds {SMS_LIST_LIMIT_MAX} items, got {len(raw_messages)}")
+    messages = tuple(parse_sms_message(entry) for entry in raw_messages)
+    next_cursor = _validate_sms_cursor_or_empty(data.get("next_cursor"), "next_cursor")
+    has_more = _require_bool(data, "has_more")
+    return SmsMessagesResponse(
+        permission_granted=permission_granted,
+        thread_id=thread_id,
+        messages=messages,
+        next_cursor=next_cursor,
+        has_more=has_more,
+    )
+
+
+def parse_sms_send_request(payload: object) -> SmsSendRequest:
+    """Parse and validate an `sms_send_request` payload."""
+    data = _require_dict(payload, "sms_send_request")
+    request_id = _validate_sms_request_id(data.get("request_id"))
+    address = _require_str(data, "address", allow_empty=False)
+    body = _validate_sms_send_body(data.get("body"))
+    sub_id = _require_int(data, "sub_id", min_value=-1)
+    return SmsSendRequest(request_id=request_id, address=address, body=body, sub_id=sub_id)
+
+
+def parse_sms_send_result(payload: object) -> SmsSendResult:
+    """Parse and validate an `sms_send_result` payload."""
+    data = _require_dict(payload, "sms_send_result")
+    request_id = _validate_sms_request_id(data.get("request_id"))
+    status = _require_enum(_require_str(data, "status"), SMS_SEND_STATUSES, "sms send status")
+    error = _require_enum(_require_str(data, "error", allow_empty=True), SMS_SEND_ERRORS, "sms send error")
+    _validate_sms_send_status_error(status, error)
+    msg_id = _require_str(data, "msg_id", allow_empty=True)
+    thread_id = _require_str(data, "thread_id", allow_empty=True)
+    return SmsSendResult(
+        request_id=request_id,
+        status=status,
+        error=error,
+        msg_id=msg_id,
+        thread_id=thread_id,
+    )
+
+
+def parse_contact_entry(payload: object) -> ContactEntry:
+    """Parse and validate a single contact search entry."""
+    data = _require_dict(payload, "contact")
+    return ContactEntry(
+        contact_id=_require_str(data, "contact_id", allow_empty=False),
+        display_name=_require_str(data, "display_name", allow_empty=True),
+        phone_number=_require_str(data, "phone_number", allow_empty=True),
+        phone_label=_require_str(data, "phone_label", allow_empty=True),
+    )
+
+
+def parse_contacts_search_request(payload: object) -> ContactsSearchRequest:
+    """Parse and validate a `contacts_search_request` payload."""
+    data = _require_dict(payload, "contacts_search_request")
+    query = _require_str(data, "query", allow_empty=True)
+    if len(query) > CONTACTS_SEARCH_QUERY_MAX_CHARS:
+        raise ProtocolError(
+            f"Field 'query' exceeds {CONTACTS_SEARCH_QUERY_MAX_CHARS} chars (got {len(query)})"
+        )
+    limit = _require_int(
+        data, "limit", min_value=CONTACTS_SEARCH_LIMIT_MIN, max_value=CONTACTS_SEARCH_LIMIT_MAX
+    )
+    return ContactsSearchRequest(query=query, limit=limit)
+
+
+def parse_contacts_search_response(payload: object) -> ContactsSearchResponse:
+    """Parse and validate a `contacts_search_response` payload."""
+    data = _require_dict(payload, "contacts_search_response")
+    permission_granted = _require_bool(data, "permission_granted")
+    raw_contacts = data.get("contacts")
+    if not isinstance(raw_contacts, list):
+        raise ProtocolError("Field 'contacts' must be a JSON array")
+    if len(raw_contacts) > CONTACTS_SEARCH_LIMIT_MAX:
+        raise ProtocolError(
+            f"Field 'contacts' exceeds {CONTACTS_SEARCH_LIMIT_MAX} items, got {len(raw_contacts)}"
+        )
+    contacts = tuple(parse_contact_entry(entry) for entry in raw_contacts)
+    return ContactsSearchResponse(permission_granted=permission_granted, contacts=contacts)
+
+
+def parse_sms_changed(payload: object) -> SmsChangedNotice:
+    """Parse and validate an `sms_changed` payload."""
+    data = _require_dict(payload, "sms_changed")
+    reason = _require_enum(_require_str(data, "reason"), SMS_CHANGED_REASONS, "sms_changed reason")
+    thread_id = _require_str(data, "thread_id", allow_empty=True)
+    sender = _require_str(data, "sender", allow_empty=True)
+    display_name = _require_str(data, "display_name", allow_empty=True)
+    body_preview = _require_str(data, "body_preview", allow_empty=True)
+    if len(body_preview) > SMS_BODY_PREVIEW_MAX_CHARS:
+        raise ProtocolError(
+            f"Field 'body_preview' exceeds {SMS_BODY_PREVIEW_MAX_CHARS} chars (got {len(body_preview)})"
+        )
+    return SmsChangedNotice(
+        reason=reason,
+        thread_id=thread_id,
+        sender=sender,
+        display_name=display_name,
+        body_preview=body_preview,
+    )
+
+
+def build_sms_threads_request(
+    limit: int = 30,
+    cursor: str = "",
+    *,
+    msg_id: str | None = None,
+    ts: int | None = None,
+) -> dict:
+    """Build a canonical `sms_threads_request` control message."""
+    validated_limit = _validate_int_range(limit, "limit", SMS_LIST_LIMIT_MIN, SMS_LIST_LIMIT_MAX)
+    validated_cursor = _validate_sms_cursor_or_empty(cursor, "cursor")
+    return make_message(
+        "sms_threads_request",
+        {"limit": validated_limit, "cursor": validated_cursor},
+        msg_id=msg_id,
+        ts=ts,
+    )
+
+
+def build_sms_threads_response(
+    permission_granted: bool,
+    sims: list[SmsSimInfo] | tuple[SmsSimInfo, ...],
+    threads: list[SmsThread] | tuple[SmsThread, ...],
+    next_cursor: str,
+    has_more: bool,
+    *,
+    msg_id: str | None = None,
+    ts: int | None = None,
+) -> dict:
+    """Build a canonical `sms_threads_response` control message."""
+    if type(permission_granted) is not bool:
+        raise ProtocolError("Field 'permission_granted' must be a boolean")
+    if not isinstance(sims, (list, tuple)):
+        raise ProtocolError("Field 'sims' must be a sequence")
+    if len(sims) > SMS_MAX_SIMS:
+        raise ProtocolError(f"Field 'sims' exceeds {SMS_MAX_SIMS} items, got {len(sims)}")
+    if not isinstance(threads, (list, tuple)):
+        raise ProtocolError("Field 'threads' must be a sequence")
+    if len(threads) > SMS_LIST_LIMIT_MAX:
+        raise ProtocolError(f"Field 'threads' exceeds {SMS_LIST_LIMIT_MAX} items, got {len(threads)}")
+    if type(has_more) is not bool:
+        raise ProtocolError("Field 'has_more' must be a boolean")
+    serialized_sims = [_validate_sim_info(item) for item in sims]
+    serialized_threads = [_validate_sms_thread(item) for item in threads]
+    validated_next = _validate_sms_cursor_or_empty(next_cursor, "next_cursor")
+    return make_message(
+        "sms_threads_response",
+        {
+            "permission_granted": permission_granted,
+            "sims": serialized_sims,
+            "threads": serialized_threads,
+            "next_cursor": validated_next,
+            "has_more": has_more,
+        },
+        msg_id=msg_id,
+        ts=ts,
+    )
+
+
+def build_sms_messages_request(
+    thread_id: str,
+    limit: int = 50,
+    cursor: str = "",
+    *,
+    msg_id: str | None = None,
+    ts: int | None = None,
+) -> dict:
+    """Build a canonical `sms_messages_request` control message."""
+    validated_thread_id = _validate_non_blank_field(thread_id, "thread_id")
+    validated_limit = _validate_int_range(limit, "limit", SMS_LIST_LIMIT_MIN, SMS_LIST_LIMIT_MAX)
+    validated_cursor = _validate_sms_cursor_or_empty(cursor, "cursor")
+    return make_message(
+        "sms_messages_request",
+        {
+            "thread_id": validated_thread_id,
+            "limit": validated_limit,
+            "cursor": validated_cursor,
+        },
+        msg_id=msg_id,
+        ts=ts,
+    )
+
+
+def build_sms_messages_response(
+    permission_granted: bool,
+    thread_id: str,
+    messages: list[SmsMessage] | tuple[SmsMessage, ...],
+    next_cursor: str,
+    has_more: bool,
+    *,
+    msg_id: str | None = None,
+    ts: int | None = None,
+) -> dict:
+    """Build a canonical `sms_messages_response` control message (8 wire keys per item)."""
+    if type(permission_granted) is not bool:
+        raise ProtocolError("Field 'permission_granted' must be a boolean")
+    validated_thread_id = _validate_non_blank_field(thread_id, "thread_id")
+    if not isinstance(messages, (list, tuple)):
+        raise ProtocolError("Field 'messages' must be a sequence")
+    if len(messages) > SMS_LIST_LIMIT_MAX:
+        raise ProtocolError(f"Field 'messages' exceeds {SMS_LIST_LIMIT_MAX} items, got {len(messages)}")
+    if type(has_more) is not bool:
+        raise ProtocolError("Field 'has_more' must be a boolean")
+    serialized_messages = [_validate_sms_message_item(item) for item in messages]
+    validated_next = _validate_sms_cursor_or_empty(next_cursor, "next_cursor")
+    return make_message(
+        "sms_messages_response",
+        {
+            "permission_granted": permission_granted,
+            "thread_id": validated_thread_id,
+            "messages": serialized_messages,
+            "next_cursor": validated_next,
+            "has_more": has_more,
+        },
+        msg_id=msg_id,
+        ts=ts,
+    )
+
+
+def build_sms_send_request(
+    request_id: str,
+    address: str,
+    body: str,
+    sub_id: int = -1,
+    *,
+    msg_id: str | None = None,
+    ts: int | None = None,
+) -> dict:
+    """Build a canonical `sms_send_request` control message."""
+    validated_request_id = _validate_sms_request_id(request_id)
+    validated_address = _validate_non_blank_field(address, "address")
+    validated_body = _validate_sms_send_body(body)
+    if type(sub_id) is not int or sub_id < -1:
+        raise ProtocolError("Field 'sub_id' must be an integer >= -1")
+    return make_message(
+        "sms_send_request",
+        {
+            "request_id": validated_request_id,
+            "address": validated_address,
+            "body": validated_body,
+            "sub_id": sub_id,
+        },
+        msg_id=msg_id,
+        ts=ts,
+    )
+
+
+def build_sms_send_result(
+    request_id: str,
+    status: str,
+    error: str = "",
+    msg_id_sms: str = "",
+    thread_id: str = "",
+    *,
+    msg_id: str | None = None,
+    ts: int | None = None,
+) -> dict:
+    """Build a canonical `sms_send_result` control message."""
+    validated_request_id = _validate_sms_request_id(request_id)
+    if not isinstance(status, str):
+        raise ProtocolError("Field 'status' must be a string")
+    validated_status = _require_enum(status, SMS_SEND_STATUSES, "sms send status")
+    if not isinstance(error, str):
+        raise ProtocolError("Field 'error' must be a string")
+    validated_error = _require_enum(error, SMS_SEND_ERRORS, "sms send error")
+    _validate_sms_send_status_error(validated_status, validated_error)
+    if not isinstance(msg_id_sms, str):
+        raise ProtocolError("Field 'msg_id' must be a string")
+    if not isinstance(thread_id, str):
+        raise ProtocolError("Field 'thread_id' must be a string")
+    return make_message(
+        "sms_send_result",
+        {
+            "request_id": validated_request_id,
+            "status": validated_status,
+            "error": validated_error,
+            "msg_id": msg_id_sms,
+            "thread_id": thread_id,
+        },
+        msg_id=msg_id,
+        ts=ts,
+    )
+
+
+def build_contacts_search_request(
+    query: str,
+    limit: int = 20,
+    *,
+    msg_id: str | None = None,
+    ts: int | None = None,
+) -> dict:
+    """Build a canonical `contacts_search_request` control message."""
+    if not isinstance(query, str):
+        raise ProtocolError("Field 'query' must be a string")
+    if len(query) > CONTACTS_SEARCH_QUERY_MAX_CHARS:
+        raise ProtocolError(
+            f"Field 'query' exceeds {CONTACTS_SEARCH_QUERY_MAX_CHARS} chars (got {len(query)})"
+        )
+    validated_limit = _validate_int_range(
+        limit, "limit", CONTACTS_SEARCH_LIMIT_MIN, CONTACTS_SEARCH_LIMIT_MAX
+    )
+    return make_message(
+        "contacts_search_request",
+        {"query": query, "limit": validated_limit},
+        msg_id=msg_id,
+        ts=ts,
+    )
+
+
+def build_contacts_search_response(
+    permission_granted: bool,
+    contacts: list[ContactEntry] | tuple[ContactEntry, ...],
+    *,
+    msg_id: str | None = None,
+    ts: int | None = None,
+) -> dict:
+    """Build a canonical `contacts_search_response` control message."""
+    if type(permission_granted) is not bool:
+        raise ProtocolError("Field 'permission_granted' must be a boolean")
+    if not isinstance(contacts, (list, tuple)):
+        raise ProtocolError("Field 'contacts' must be a sequence")
+    if len(contacts) > CONTACTS_SEARCH_LIMIT_MAX:
+        raise ProtocolError(
+            f"Field 'contacts' exceeds {CONTACTS_SEARCH_LIMIT_MAX} items, got {len(contacts)}"
+        )
+    serialized_contacts = [_validate_contact_entry(item) for item in contacts]
+    return make_message(
+        "contacts_search_response",
+        {
+            "permission_granted": permission_granted,
+            "contacts": serialized_contacts,
+        },
+        msg_id=msg_id,
+        ts=ts,
+    )
+
+
+def build_sms_changed(
+    reason: str,
+    thread_id: str = "",
+    sender: str = "",
+    display_name: str = "",
+    body_preview: str = "",
+    *,
+    msg_id: str | None = None,
+    ts: int | None = None,
+) -> dict:
+    """Build a canonical `sms_changed` control message."""
+    if not isinstance(reason, str):
+        raise ProtocolError("Field 'reason' must be a string")
+    validated_reason = _require_enum(reason, SMS_CHANGED_REASONS, "sms_changed reason")
+    if not isinstance(thread_id, str):
+        raise ProtocolError("Field 'thread_id' must be a string")
+    if not isinstance(sender, str):
+        raise ProtocolError("Field 'sender' must be a string")
+    if not isinstance(display_name, str):
+        raise ProtocolError("Field 'display_name' must be a string")
+    if not isinstance(body_preview, str):
+        raise ProtocolError("Field 'body_preview' must be a string")
+    if len(body_preview) > SMS_BODY_PREVIEW_MAX_CHARS:
+        raise ProtocolError(
+            f"Field 'body_preview' exceeds {SMS_BODY_PREVIEW_MAX_CHARS} chars (got {len(body_preview)})"
+        )
+    return make_message(
+        "sms_changed",
+        {
+            "reason": validated_reason,
+            "thread_id": thread_id,
+            "sender": sender,
+            "display_name": display_name,
+            "body_preview": body_preview,
+        },
+        msg_id=msg_id,
+        ts=ts,
+    )

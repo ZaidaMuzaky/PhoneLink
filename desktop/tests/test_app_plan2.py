@@ -199,6 +199,7 @@ def test_control_server_default_capabilities_include_plan2():
         "files",
         "clipboard",
         "photos",
+        "sms",
     ]
 
 
