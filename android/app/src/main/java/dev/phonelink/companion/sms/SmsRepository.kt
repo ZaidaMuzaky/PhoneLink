@@ -3,6 +3,7 @@ package dev.phonelink.companion.sms
 import android.content.Context
 import android.database.ContentObserver
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.ContactsContract
@@ -125,14 +126,28 @@ fun resolveGroupMmsRecipients(
         seen.values.toList()
     }
 
+    val isGroup = filtered.size > 1
     val displayNames = filtered.mapNotNull { addr ->
-        displayNameLookup(addr).trim().takeIf { it.isNotEmpty() }
+        val resolved = displayNameLookup(addr).trim()
+        when {
+            resolved.isNotEmpty() -> resolved
+            isGroup -> addr
+            else -> null
+        }
     }
     return GroupMmsInfo(
-        isGroup = filtered.size > 1,
+        isGroup = isGroup,
         addressJoined = filtered.joinToString(","),
         displayNameJoined = displayNames.joinToString(", "),
     )
+}
+
+fun extractObservedThreadId(pathSegments: List<String>?): String {
+    if (pathSegments == null || pathSegments.size < 2) return ""
+    val parent = pathSegments[pathSegments.size - 2]
+    val leaf = pathSegments.last()
+    if (parent != "conversations") return ""
+    return if (leaf.isNotEmpty() && leaf.all { it in '0'..'9' }) leaf else ""
 }
 
 data class RawContactRow(
@@ -299,12 +314,14 @@ class SmsRepository(
         val memoLookup: (String) -> String = { address ->
             lookupCache.getOrPut(address) { lookupDisplayName(address) }
         }
+        val ownNumbers = collectOwnPhoneNumbers()
 
         val threads = pageCandidates.map { candidate ->
             if (candidate.isMms) {
                 val mmsRecipients = queryMmsAddresses(candidate.messageRowId, candidate.msgBox)
                 val groupInfo = resolveGroupMmsRecipients(
                     rawAddresses = mmsRecipients,
+                    ownNumbers = ownNumbers,
                     displayNameLookup = memoLookup,
                 )
                 SmsThreadPayload(
@@ -521,9 +538,9 @@ class SmsRepository(
                 override fun onChange(selfChange: Boolean, uri: Uri?) {
                     synchronized(observerLock) {
                         if (contentObserver !== this) return
-                        val segment = uri?.lastPathSegment
-                        if (segment != null && segment.isNotEmpty() && segment.all { it in '0'..'9' }) {
-                            lastObservedThreadId.set(segment)
+                        val threadId = extractObservedThreadId(uri?.pathSegments)
+                        if (threadId.isNotEmpty()) {
+                            lastObservedThreadId.set(threadId)
                         }
                         mainHandler.removeCallbacks(runnable)
                         mainHandler.postDelayed(runnable, OBSERVER_DEBOUNCE_MS)
@@ -705,6 +722,33 @@ class SmsRepository(
             if (recipientsList.size > 1) fromList + recipientsList else fromList.ifEmpty { recipientsList }
         } else {
             recipientsList.ifEmpty { fromList }
+        }
+    }
+
+    private fun collectOwnPhoneNumbers(): Set<String> {
+        return try {
+            val manager = context.getSystemService(SubscriptionManager::class.java)
+                ?: return emptySet()
+            val activeList = manager.activeSubscriptionInfoList ?: return emptySet()
+            val result = LinkedHashSet<String>()
+            for (info in activeList) {
+                val raw = runCatching {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        manager.getPhoneNumber(info.subscriptionId)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        info.number
+                    }
+                }.getOrNull()?.trim()
+                if (!raw.isNullOrEmpty()) {
+                    result.add(raw)
+                }
+            }
+            result
+        } catch (_: SecurityException) {
+            emptySet()
+        } catch (_: Exception) {
+            emptySet()
         }
     }
 

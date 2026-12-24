@@ -5,6 +5,8 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.os.Handler
+import android.os.Looper
 import android.telephony.SmsManager
 import androidx.core.content.ContextCompat
 import dev.phonelink.companion.protocol.SmsSendRequestPayload
@@ -104,16 +106,61 @@ class MultipartSendTracker(
     }
 }
 
+/**
+ * Manages a cancellable one-shot cleanup timeout so a delivery receiver is
+ * released even when a carrier never sends a DELIVERY report.
+ */
+internal class DeliveryCleanupScheduler(
+    private val timeoutMs: Long,
+    private val schedule: (delayMs: Long, action: () -> Unit) -> () -> Unit,
+) {
+    private val lock = Any()
+    private var cancelHandle: (() -> Unit)? = null
+    private var fired = false
+    private var cancelled = false
+
+    fun start(onTimeout: () -> Unit) {
+        synchronized(lock) {
+            if (cancelHandle != null || fired || cancelled) return
+            cancelHandle = schedule(timeoutMs) {
+                val shouldRun = synchronized(lock) {
+                    if (cancelled || fired) {
+                        false
+                    } else {
+                        fired = true
+                        cancelHandle = null
+                        true
+                    }
+                }
+                if (shouldRun) onTimeout()
+            }
+        }
+    }
+
+    fun cancel() {
+        val handle = synchronized(lock) {
+            cancelled = true
+            val h = cancelHandle
+            cancelHandle = null
+            h
+        }
+        handle?.invoke()
+    }
+}
+
 class SmsSender(
     private val context: Context,
     private val permissionChecker: () -> Boolean = {
         PermissionChecker.checkSmsPermission(context)
     },
+    private val deliveredTimeoutMs: Long = DEFAULT_DELIVERED_TIMEOUT_MS,
+    private val scheduleDelayed: (delayMs: Long, action: () -> Unit) -> () -> Unit = defaultMainHandlerScheduler(),
 ) {
     private data class PendingSend(
         val key: String,
         val sentReceiver: BroadcastReceiver,
         val deliveredReceiver: BroadcastReceiver,
+        val deliveryCleanup: DeliveryCleanupScheduler,
         var sentRegistered: Boolean = false,
         var deliveredRegistered: Boolean = false,
     )
@@ -181,12 +228,20 @@ class SmsSender(
         val tracker = MultipartSendTracker(partCount = parts.size)
 
         lateinit var pending: PendingSend
+        val deliveryCleanup = DeliveryCleanupScheduler(
+            timeoutMs = deliveredTimeoutMs,
+            schedule = scheduleDelayed,
+        )
         val sentReceiver = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context?, intent: Intent?) {
                 val event = tracker.recordSentPart(resultCode) ?: return
                 unregisterSent(pending)
                 if (event.status == "failed") {
                     cleanupPending(pending)
+                } else {
+                    pending.deliveryCleanup.start {
+                        cleanupPending(pending)
+                    }
                 }
                 onResult(
                     SmsSendResultPayload(
@@ -218,6 +273,7 @@ class SmsSender(
             key = sendKey,
             sentReceiver = sentReceiver,
             deliveredReceiver = deliveredReceiver,
+            deliveryCleanup = deliveryCleanup,
         )
         pendingSends[sendKey] = pending
 
@@ -275,12 +331,14 @@ class SmsSender(
         val entries = ArrayList(pendingSends.values)
         pendingSends.clear()
         for (pending in entries) {
+            pending.deliveryCleanup.cancel()
             unregisterSent(pending)
             unregisterDelivered(pending)
         }
     }
 
     private fun cleanupPending(pending: PendingSend) {
+        pending.deliveryCleanup.cancel()
         pendingSends.remove(pending.key)
         unregisterSent(pending)
         unregisterDelivered(pending)
@@ -310,5 +368,19 @@ class SmsSender(
                 error = error,
             ),
         )
+    }
+
+    companion object {
+        const val DEFAULT_DELIVERED_TIMEOUT_MS = 5L * 60_000L
+
+        private fun defaultMainHandlerScheduler(): (Long, () -> Unit) -> () -> Unit {
+            val handler by lazy { Handler(Looper.getMainLooper()) }
+            return { delayMs, action ->
+                val runnable = Runnable { action() }
+                handler.postDelayed(runnable, delayMs)
+                val cancel: () -> Unit = { handler.removeCallbacks(runnable) }
+                cancel
+            }
+        }
     }
 }

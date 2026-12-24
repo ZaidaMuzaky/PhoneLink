@@ -2,6 +2,7 @@ package dev.phonelink.companion
 
 import dev.phonelink.companion.protocol.Phase3Plan1Limits
 import dev.phonelink.companion.protocol.SmsMessagePayload
+import dev.phonelink.companion.sms.DeliveryCleanupScheduler
 import dev.phonelink.companion.sms.KeyedRow
 import dev.phonelink.companion.sms.MultipartEvent
 import dev.phonelink.companion.sms.MultipartSendTracker
@@ -11,6 +12,7 @@ import dev.phonelink.companion.sms.SmsCursor
 import dev.phonelink.companion.sms.SmsErrorCodes
 import dev.phonelink.companion.sms.decodeMessageTieBreaker
 import dev.phonelink.companion.sms.encodeMessageTieBreaker
+import dev.phonelink.companion.sms.extractObservedThreadId
 import dev.phonelink.companion.sms.filterAndDeduplicateContacts
 import dev.phonelink.companion.sms.formatMessageId
 import dev.phonelink.companion.sms.isValidSmsAddress
@@ -148,6 +150,76 @@ class SmsRepositoryTest {
         assertTrue(group.isGroup)
         assertEquals("+15551234567,+15559876543", group.addressJoined)
         assertEquals("Alice, Bob", group.displayNameJoined)
+
+        val mixedGroup = resolveGroupMmsRecipients(
+            rawAddresses = listOf("insert-address-token", "+15551234567", "+15559998888"),
+            ownNumbers = emptySet(),
+            displayNameLookup = { addr -> if (addr.contains("5551234567")) "Alice" else "" },
+        )
+        assertTrue(mixedGroup.isGroup)
+        assertEquals("+15551234567,+15559998888", mixedGroup.addressJoined)
+        assertEquals("Alice, +15559998888", mixedGroup.displayNameJoined)
+
+        val singleUnknown = resolveGroupMmsRecipients(
+            rawAddresses = listOf("+15559998888"),
+            ownNumbers = emptySet(),
+            displayNameLookup = { "" },
+        )
+        assertFalse(singleUnknown.isGroup)
+        assertEquals("+15559998888", singleUnknown.addressJoined)
+        assertEquals("", singleUnknown.displayNameJoined)
+    }
+
+    @Test
+    fun extractObservedThreadIdOnlyAcceptsConversationsSegment() {
+        assertEquals("42", extractObservedThreadId(listOf("conversations", "42")))
+        assertEquals("7", extractObservedThreadId(listOf("mms-sms", "conversations", "7")))
+        assertEquals("", extractObservedThreadId(listOf("45")))
+        assertEquals("", extractObservedThreadId(listOf("sms", "45")))
+        assertEquals("", extractObservedThreadId(listOf("mms", "99")))
+        assertEquals("", extractObservedThreadId(listOf("conversations", "abc")))
+        assertEquals("", extractObservedThreadId(listOf("conversations")))
+        assertEquals("", extractObservedThreadId(emptyList()))
+        assertEquals("", extractObservedThreadId(null))
+    }
+
+    @Test
+    fun deliveryCleanupSchedulerFiresOnceAndHonorsCancel() {
+        var scheduledAction: (() -> Unit)? = null
+        var scheduledDelay = -1L
+        var cancelledCount = 0
+        var timeoutFiredCount = 0
+
+        val scheduler = DeliveryCleanupScheduler(
+            timeoutMs = 300_000L,
+            schedule = { delayMs, action ->
+                scheduledDelay = delayMs
+                scheduledAction = action
+                { cancelledCount++ }
+            },
+        )
+        scheduler.start { timeoutFiredCount++ }
+        assertEquals(300_000L, scheduledDelay)
+        assertEquals(0, timeoutFiredCount)
+
+        scheduledAction!!.invoke()
+        scheduledAction!!.invoke()
+        assertEquals(1, timeoutFiredCount)
+
+        var cancelledAction: (() -> Unit)? = null
+        var cancelledTimeoutFired = 0
+        val cancelledScheduler = DeliveryCleanupScheduler(
+            timeoutMs = 300_000L,
+            schedule = { _, action ->
+                cancelledAction = action
+                { cancelledCount++ }
+            },
+        )
+        cancelledScheduler.start { cancelledTimeoutFired++ }
+        cancelledScheduler.cancel()
+        assertEquals(1, cancelledCount)
+        cancelledAction!!.invoke()
+        assertEquals(0, cancelledTimeoutFired)
     }
 
     @Test
