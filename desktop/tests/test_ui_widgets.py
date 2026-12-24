@@ -861,7 +861,7 @@ def test_main_window_files_tab_and_callbacks():
 
     pages = win._view_stack.get_pages()
     page_names = [pages.get_item(i).get_name() for i in range(pages.get_n_items())]
-    assert page_names == ["screen", "photos", "files", "device"]
+    assert page_names == ["screen", "photos", "messages", "files", "device"]
 
     files_page = win._view_stack.get_page(win._files_view)
     assert files_page.get_name() == "files"
@@ -1337,7 +1337,7 @@ def test_main_window_photos_tab_order_and_on_tab_changed(tmp_path):
 
     pages = win._view_stack.get_pages()
     page_names = [pages.get_item(i).get_name() for i in range(pages.get_n_items())]
-    assert page_names == ["screen", "photos", "files", "device"]
+    assert page_names == ["screen", "photos", "messages", "files", "device"]
 
     photos_page = win._view_stack.get_page(win._photos_view)
     assert photos_page.get_name() == "photos"
@@ -1373,3 +1373,289 @@ def test_main_window_photos_tab_order_and_on_tab_changed(tmp_path):
     dlg.close()
 
     win.destroy()
+
+
+@pytest.mark.skipif(not _gtk_available(), reason="GTK4 display unavailable")
+def test_messages_view_states_markup_sim_group_and_callbacks():
+    from phonelink.state.models import (
+        MMS_PLACEHOLDER_TEXT,
+        ContactEntry,
+        SmsMessage,
+        SmsSimInfo,
+        SmsThread,
+    )
+    from phonelink.ui.messages_view import (
+        GROUP_MMS_READONLY_TEXT,
+        MessagesView,
+        format_sms_sim_label,
+        format_sms_status_label,
+    )
+
+    sim1 = SmsSimInfo(sub_id=1, display_name="Work SIM", slot_index=0, is_default=True)
+    sim2 = SmsSimInfo(sub_id=2, display_name="Personal SIM", slot_index=1, is_default=False)
+    assert format_sms_sim_label(sim1) == "Work SIM"
+    assert format_sms_sim_label(SmsSimInfo(sub_id=3, display_name="", slot_index=1, is_default=False)) == "SIM 2"
+
+    assert format_sms_status_label(
+        SmsMessage("m1", "1", "incoming", "hi", 1000, False, "received", 1)
+    ) == ""
+    assert format_sms_status_label(
+        SmsMessage("m2", "1", "outgoing", "hi", 1000, False, "sending", 1)
+    ) == "Sending…"
+    assert format_sms_status_label(
+        SmsMessage("m3", "1", "outgoing", "hi", 1000, False, "sent", 1)
+    ) == "Sent"
+    assert format_sms_status_label(
+        SmsMessage("m4", "1", "outgoing", "hi", 1000, False, "delivered", 1)
+    ) == "Delivered"
+    assert format_sms_status_label(
+        SmsMessage("m5", "1", "outgoing", "hi", 1000, False, "failed", 1, error="no_service")
+    ) == "Failed: no_service"
+
+    refreshed: list[bool] = []
+    loaded_more_threads: list[bool] = []
+    selected_threads: list[str] = []
+    loaded_more_messages: list[str] = []
+    sent_sms: list[tuple[str, str, int]] = []
+    searched_contacts: list[str] = []
+
+    view = MessagesView(
+        on_refresh=lambda: refreshed.append(True),
+        on_load_more_threads=lambda: loaded_more_threads.append(True),
+        on_select_thread=selected_threads.append,
+        on_load_more_messages=loaded_more_messages.append,
+        on_send_sms=lambda addr, body, sub_id: sent_sms.append((addr, body, sub_id)),
+        on_search_contacts=searched_contacts.append,
+    )
+
+    # Initial disconnected state.
+    assert view._stack.get_visible_child_name() == "disconnected"
+    assert view.active_thread_id is None
+
+    # Connected without SMS permission shows HyperOS 3 / Restricted Settings / Send SMS page.
+    view.set_connection_status(True, "Xiaomi 12")
+    view.set_threads([], sims=[], permission_granted=False, has_more=False)
+    assert view._stack.get_visible_child_name() == "permission"
+    perm_desc = view._permission_page.get_description()
+    assert "HyperOS 3" in perm_desc
+    assert "Restricted settings" in perm_desc
+    assert "Send SMS" in perm_desc
+
+    # Connected with permission and no threads shows empty state.
+    view.set_threads([], sims=[], permission_granted=True, has_more=False)
+    assert view._stack.get_visible_child_name() == "empty"
+    assert view._load_more_threads_button.get_visible() is False
+
+    # Load threads (0 SIMs -> SIM selector hidden).
+    t1 = SmsThread(
+        thread_id="10",
+        address="+15551234567",
+        display_name="Alice & <Bob>",
+        snippet="Hello & <world>",
+        timestamp_ms=int(time.time() * 1000) - 60_000,
+        is_mms=False,
+        is_group=False,
+        unread_hint=True,
+        sub_id=1,
+    )
+    t_group = SmsThread(
+        thread_id="20",
+        address="+15551112222,+15553334444",
+        display_name="Team & <Ops>",
+        snippet="",
+        timestamp_ms=int(time.time() * 1000) - 120_000,
+        is_mms=True,
+        is_group=True,
+        unread_hint=False,
+        sub_id=1,
+    )
+    view.set_threads([t1, t_group], sims=[], permission_granted=True, has_more=True)
+    assert view._stack.get_visible_child_name() == "messages"
+    assert view._sim_dropdown.get_visible() is False
+    assert view._load_more_threads_button.get_visible() is True
+
+    # Markup safety, unread dot, and MMS indicator on thread rows.
+    rw1 = view._thread_row_widgets["10"]
+    assert rw1.name_label.get_use_markup() is False
+    assert rw1.name_label.get_label() == "Alice & <Bob>"
+    assert rw1.snippet_label.get_use_markup() is False
+    assert rw1.snippet_label.get_label() == "Hello & <world>"
+    assert rw1.unread_dot.get_visible() is True
+    assert rw1.mms_badge.get_visible() is False
+
+    rw_grp = view._thread_row_widgets["20"]
+    assert rw_grp.unread_dot.get_visible() is False
+    assert rw_grp.mms_badge.get_visible() is True
+    assert rw_grp.snippet_label.get_label() == MMS_PLACEHOLDER_TEXT
+
+    # Load More threads callback.
+    view._load_more_threads_button.emit("clicked")
+    assert loaded_more_threads == [True]
+
+    # 1 SIM -> SIM dropdown still hidden, sends that SIM's sub_id.
+    view.set_threads([t1, t_group], sims=[sim1], permission_granted=True, has_more=False)
+    assert view._sim_dropdown.get_visible() is False
+    assert view._load_more_threads_button.get_visible() is False
+
+    view.select_and_focus_thread("10")
+    assert view.active_thread_id == "10"
+    assert "10" in selected_threads
+    assert view._header_title_label.get_use_markup() is False
+    assert view._header_title_label.get_label() == "Alice & <Bob>"
+    assert view._group_readonly_label.get_visible() is False
+    assert view._composer_entry.get_sensitive() is True
+    assert view._send_button.get_sensitive() is True
+
+    # Populate messages with markup-sensitive text and statuses + Load More.
+    msgs = [
+        SmsMessage("1", "10", "incoming", "R&D <test> 🍜", 1_733_068_700_000, False, "received", 1),
+        SmsMessage("2", "10", "outgoing", "On it", 1_733_068_710_000, False, "sending", 1),
+        SmsMessage("3", "10", "outgoing", "Sent ok", 1_733_068_720_000, False, "sent", 1),
+        SmsMessage("4", "10", "outgoing", "Done", 1_733_068_730_000, False, "delivered", 1),
+        SmsMessage("5", "10", "outgoing", "Oops", 1_733_068_740_000, False, "failed", 1, error="no_service"),
+        SmsMessage("6", "10", "incoming", "", 1_733_068_750_000, True, "received", 1),
+    ]
+    view.set_messages("10", msgs, has_more=True)
+    assert view._load_more_messages_button.get_visible() is True
+    assert len(view._message_bubbles) == 6
+    assert view._message_bubbles[0].body_label.get_use_markup() is False
+    assert view._message_bubbles[0].body_label.get_label() == "R&D <test> 🍜"
+    assert "Sending…" in view._message_bubbles[1].meta_label.get_label()
+    assert "Sent" in view._message_bubbles[2].meta_label.get_label()
+    assert "Delivered" in view._message_bubbles[3].meta_label.get_label()
+    assert "Failed: no_service" in view._message_bubbles[4].meta_label.get_label()
+    assert view._message_bubbles[5].body_label.get_label() == MMS_PLACEHOLDER_TEXT
+
+    view._load_more_messages_button.emit("clicked")
+    assert loaded_more_messages == ["10"]
+
+    # Send SMS with 1 SIM -> sub_id=1.
+    view._composer_entry.set_text("Reply 1")
+    view._send_button.emit("clicked")
+    assert sent_sms == [("+15551234567", "Reply 1", 1)]
+    assert view._composer_entry.get_text() == ""
+
+    # 2 SIMs -> SIM dropdown visible and selected sub_id is passed to on_send_sms.
+    view.set_threads([t1, t_group], sims=[sim1, sim2], permission_granted=True, has_more=False)
+    assert view._sim_dropdown.get_visible() is True
+    view._sim_dropdown.set_selected(1)
+    view._composer_entry.set_text("Reply via SIM 2")
+    view._send_button.emit("clicked")
+    assert sent_sms[-1] == ("+15551234567", "Reply via SIM 2", 2)
+
+    # Selecting group MMS thread disables composer & Send and shows exact read-only label.
+    view.select_and_focus_thread("20")
+    assert view.active_thread_id == "20"
+    assert view._composer_entry.get_sensitive() is False
+    assert view._send_button.get_sensitive() is False
+    assert view._group_readonly_label.get_visible() is True
+    assert view._group_readonly_label.get_use_markup() is False
+    assert view._group_readonly_label.get_label() == GROUP_MMS_READONLY_TEXT
+    assert GROUP_MMS_READONLY_TEXT == "Group MMS is read-only — reply on phone"
+
+    # Defensive send while group thread is active does not invoke callback.
+    sent_count = len(sent_sms)
+    view._composer_entry.set_text("Should not send")
+    view._send_button.emit("clicked")
+    assert len(sent_sms) == sent_count
+
+    # Contact search & new message flow.
+    view._search_entry.set_text("Alice")
+    view._search_entry.emit("search-changed")
+    _drain_events()
+    assert "Alice" in searched_contacts
+    view.set_contacts(
+        [ContactEntry("c-1", "Alice & <Work>", "+15559998888", "Mobile")],
+        permission_granted=True,
+    )
+    assert view._contacts_box.get_visible() is True
+    view.start_new_message("+15559998888", "Alice & <Work>")
+    assert view._group_readonly_label.get_visible() is False
+    assert view._composer_entry.get_sensitive() is True
+    assert view._send_button.get_sensitive() is True
+    assert view._header_title_label.get_label() == "Alice & <Work>"
+    assert view.active_thread_id == "new:+15559998888"
+
+    view._composer_entry.set_text("Hi Alice!")
+    view._send_button.emit("clicked")
+    assert sent_sms[-1] == ("+15559998888", "Hi Alice!", 2)
+
+    # Refresh button callback.
+    view._refresh_button.emit("clicked")
+    assert refreshed == [True]
+
+    # Disconnecting switches back to disconnected page.
+    view.set_connection_status(False, "Xiaomi 12")
+    assert view._stack.get_visible_child_name() == "disconnected"
+
+
+@pytest.mark.skipif(not _gtk_available(), reason="GTK4 display unavailable")
+def test_main_window_messages_tab_order_and_forwarding():
+    from phonelink.state.models import ContactEntry, SmsMessage, SmsSimInfo, SmsThread
+    from phonelink.ui.main_window import MainWindow
+
+    app = Adw.Application(application_id="dev.phonelink.TestUiMessages")
+    selected: list[str] = []
+    sent: list[tuple[str, str, int]] = []
+    searched: list[str] = []
+
+    win = MainWindow(
+        application=app,
+        on_quick_toggle=lambda _t, _v: None,
+        on_media_action=lambda _a, _p: None,
+        on_dismiss_notification=lambda _k: None,
+        on_reply_notification=lambda _k, _t: None,
+        on_clear_all_notifications=lambda: None,
+        on_open_filter=lambda: None,
+        on_open_pairing=lambda: None,
+        on_sms_select_thread=selected.append,
+        on_send_sms=lambda a, b, s: sent.append((a, b, s)),
+        on_search_contacts=searched.append,
+    )
+
+    pages = win._view_stack.get_pages()
+    page_names = [pages.get_item(i).get_name() for i in range(pages.get_n_items())]
+    assert page_names == ["screen", "photos", "messages", "files", "device"]
+
+    messages_page = win._view_stack.get_page(win._messages_view)
+    assert messages_page.get_name() == "messages"
+    assert messages_page.get_title() == "Messages"
+    assert messages_page.get_icon_name() == "mail-unread-symbolic"
+    assert win._view_switcher.get_policy() == Adw.ViewSwitcherPolicy.NARROW
+
+    win.set_connection_status(True, "Xiaomi 12")
+    thread = SmsThread(
+        thread_id="42",
+        address="+15550001111",
+        display_name="Bob",
+        snippet="Hey",
+        timestamp_ms=1_733_068_795_000,
+        is_mms=False,
+        is_group=False,
+        unread_hint=True,
+        sub_id=1,
+    )
+    sim = SmsSimInfo(sub_id=1, display_name="SIM 1", slot_index=0, is_default=True)
+    win.set_sms_threads([thread], sims=[sim], permission_granted=True, has_more=False)
+    win.select_and_focus_sms_thread("42")
+    assert win.active_sms_thread_id == "42"
+    assert "42" in selected
+
+    msg = SmsMessage("1", "42", "incoming", "Hey!", 1_733_068_795_000, False, "received", 1)
+    win.set_sms_messages("42", [msg], has_more=False)
+    assert len(win._messages_view._message_bubbles) == 1
+
+    win.set_contacts(
+        [ContactEntry("c1", "Carol", "+15552223333", "Home")],
+        permission_granted=True,
+    )
+
+    win._messages_view._composer_entry.set_text("Hello Bob")
+    win._messages_view._send_button.emit("clicked")
+    assert sent == [("+15550001111", "Hello Bob", 1)]
+
+    win.set_connection_status(False, "Xiaomi 12", has_paired_devices=True)
+    assert win._messages_view._stack.get_visible_child_name() == "disconnected"
+
+    win.destroy()
+

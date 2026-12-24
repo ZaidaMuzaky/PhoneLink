@@ -10,8 +10,10 @@ from phonelink.desktop_integration.autostart import AutostartManager
 from phonelink.desktop_integration.notifications import (
     GnomeNotificationBridge,
     notification_dbus_id,
+    sms_notification_dbus_id,
 )
 from phonelink.state.models import NotificationItem
+from phonelink.state.store import IncomingSmsAlert
 
 
 class FakeGioApp:
@@ -116,3 +118,75 @@ def test_autostart_manager_enable_disable_and_desktop_file_validate(tmp_path: Pa
 
     # Disabling again when already absent stays clean.
     assert mgr.set_enabled(False) is False
+
+
+def test_sms_notification_dbus_id_is_deterministic_and_safe():
+    id_a1 = sms_notification_dbus_id("12")
+    id_a2 = sms_notification_dbus_id("12")
+    id_b = sms_notification_dbus_id("15")
+    id_sender = sms_notification_dbus_id("+15551234567")
+
+    assert id_a1 == id_a2
+    assert id_a1 != id_b
+    assert id_a1 != id_sender
+    assert re.fullmatch(r"phonelink-sms-[0-9a-f]{16}", id_a1)
+
+
+def test_gnome_notification_bridge_send_sms_and_withdraw():
+    fake_app = FakeGioApp()
+    bridge = GnomeNotificationBridge(fake_app)  # type: ignore[arg-type]
+
+    alert = IncomingSmsAlert(
+        thread_id="12",
+        sender="+15551234567",
+        display_name="Alice & <Bob>",
+        body_preview="Dinner at 7? 🍜",
+    )
+    notif_id = bridge.send_sms(alert)
+    assert notif_id == sms_notification_dbus_id("12")
+    assert len(fake_app.sent) == 1
+    sent_id, sent_notif = fake_app.sent[0]
+    assert sent_id == notif_id
+
+    data = sent_notif.serialize().unpack()
+    assert data["title"] == "Alice & <Bob>"
+    assert data["body"] == "Dinner at 7? 🍜"
+    assert data["default-action"] == "app.focus-sms-thread"
+    assert data["default-action-target"] == "12"
+    buttons = data.get("buttons", [])
+    assert len(buttons) == 1
+    assert buttons[0]["label"] == "Reply"
+    assert buttons[0]["action"] == "app.focus-sms-thread"
+    assert buttons[0]["target"] == "12"
+
+    # Empty thread_id falls back to sender for notification ID, action target stays alert.thread_id.
+    alert_no_tid = IncomingSmsAlert(
+        thread_id="",
+        sender="+15559876543",
+        display_name="",
+        body_preview="",
+    )
+    notif_id_sender = bridge.send_sms(alert_no_tid)
+    assert notif_id_sender == sms_notification_dbus_id("+15559876543")
+    data_sender = fake_app.sent[1][1].serialize().unpack()
+    assert data_sender["title"] == "+15559876543"
+    assert data_sender["body"] != ""
+    assert data_sender["default-action"] == "app.focus-sms-thread"
+    assert data_sender["default-action-target"] == ""
+
+    # Empty sender, display_name, and body_preview fall back to non-empty strings.
+    alert_empty = IncomingSmsAlert(
+        thread_id="99",
+        sender="",
+        display_name="",
+        body_preview="",
+    )
+    bridge.send_sms(alert_empty)
+    data_empty = fake_app.sent[2][1].serialize().unpack()
+    assert data_empty["title"] != ""
+    assert data_empty["body"] != ""
+    assert data_empty["default-action-target"] == "99"
+
+    bridge.withdraw_sms("12")
+    assert fake_app.withdrawn == [notif_id]
+

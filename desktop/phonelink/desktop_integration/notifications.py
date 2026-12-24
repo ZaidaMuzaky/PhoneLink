@@ -12,12 +12,19 @@ gi.require_version("Gio", "2.0")
 from gi.repository import Gio, GLib
 
 from phonelink.state.models import NotificationItem
+from phonelink.state.store import IncomingSmsAlert
 
 
 def notification_dbus_id(key: str) -> str:
     """Compute a deterministic, D-Bus-safe notification identifier from a phone key."""
     digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
     return f"phonelink-notif-{digest}"
+
+
+def sms_notification_dbus_id(key: str) -> str:
+    """Compute a deterministic, D-Bus-safe notification ID for an SMS thread/sender key."""
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+    return f"phonelink-sms-{digest}"
 
 
 def _format_notification_text(item: NotificationItem) -> tuple[str, str]:
@@ -28,6 +35,12 @@ def _format_notification_text(item: NotificationItem) -> tuple[str, str]:
         body = item.body or item.app_name
     else:
         body = item.body
+    return title, body
+
+
+def _format_sms_notification_text(alert: IncomingSmsAlert) -> tuple[str, str]:
+    title = alert.display_name or alert.sender or "New SMS Message"
+    body = alert.body_preview or "Open PhoneLink to view message"
     return title, body
 
 
@@ -74,3 +87,24 @@ class GnomeNotificationBridge:
         """Withdraw multiple notifications by their phone keys."""
         for key in keys:
             self.withdraw(key)
+
+    def send_sms(self, alert: IncomingSmsAlert) -> str:
+        """Send or update a GNOME notification for an incoming SMS alert and return its ID."""
+        key = alert.thread_id or alert.sender
+        notif_id = sms_notification_dbus_id(key)
+        title, body = _format_sms_notification_text(alert)
+        notif = Gio.Notification.new(title)
+        if body:
+            notif.set_body(body)
+        notif.set_icon(Gio.ThemedIcon.new("mail-unread-symbolic"))
+
+        target = GLib.Variant.new_string(alert.thread_id)
+        notif.set_default_action_and_target("app.focus-sms-thread", target)
+        notif.add_button_with_target("Reply", "app.focus-sms-thread", target)
+
+        self._app.send_notification(notif_id, notif)
+        return notif_id
+
+    def withdraw_sms(self, thread_id: str) -> None:
+        """Withdraw a previously published SMS notification by its thread ID."""
+        self._app.withdraw_notification(sms_notification_dbus_id(thread_id))
