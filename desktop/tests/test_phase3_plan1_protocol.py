@@ -535,3 +535,13 @@ def test_phase3_plan1_validation_bounds_and_rejections():
         }),
         "body_preview > 512",
     )
+
+    # >4,300-digit cursors must return False without raising ValueError from int().
+    assert is_valid_sms_cursor("9" * 5000 + ":0") is False
+    assert is_valid_sms_cursor("0:" + "9" * 5000) is False
+    assert is_valid_sms_cursor("0" * 5000 + "1:2") is True
+    assert is_valid_sms_cursor("1:" + "0" * 5000 + "2") is True
+    _expect_protocol_error(
+        lambda: parse_sms_threads_request({"limit": 10, "cursor": "9" * 5000 + ":1"}),
+        "5000-digit cursor",
+    )

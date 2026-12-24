@@ -248,9 +248,9 @@ class SmsRepository(
                         ?: info.carrierName?.toString()?.takeIf { it.isNotBlank() }
                         ?: "SIM ${info.simSlotIndex + 1}"
                     SmsSimInfoPayload(
-                        subId = info.subscriptionId,
+                        subId = info.subscriptionId.coerceAtLeast(-1),
                         displayName = display,
-                        slotIndex = info.simSlotIndex,
+                        slotIndex = info.simSlotIndex.coerceAtLeast(-1),
                         isDefault = info.subscriptionId == defaultSubId,
                     )
                 }
@@ -614,7 +614,7 @@ class SmsRepository(
                 val address = if (addrIdx >= 0 && !c.isNull(addrIdx)) c.getString(addrIdx).orEmpty() else ""
                 val body = if (bodyIdx >= 0 && !c.isNull(bodyIdx)) c.getString(bodyIdx).orEmpty() else ""
                 val read = if (readIdx >= 0 && !c.isNull(readIdx)) c.getInt(readIdx) else 1
-                val subId = if (subIdx >= 0 && !c.isNull(subIdx)) c.getInt(subIdx) else -1
+                val subId = if (subIdx >= 0 && !c.isNull(subIdx)) c.getInt(subIdx).coerceAtLeast(-1) else -1
 
                 latestByThread[threadId] = ThreadCandidate(
                     threadId = threadId,
@@ -671,7 +671,7 @@ class SmsRepository(
 
                 val read = if (readIdx >= 0 && !c.isNull(readIdx)) c.getInt(readIdx) else 1
                 val msgBox = if (boxIdx >= 0 && !c.isNull(boxIdx)) c.getInt(boxIdx) else Telephony.Mms.MESSAGE_BOX_INBOX
-                val subId = if (subIdx >= 0 && !c.isNull(subIdx)) c.getInt(subIdx) else -1
+                val subId = if (subIdx >= 0 && !c.isNull(subIdx)) c.getInt(subIdx).coerceAtLeast(-1) else -1
 
                 latestByThread[threadId] = ThreadCandidate(
                     threadId = threadId,
@@ -807,7 +807,7 @@ class SmsRepository(
                 val type = if (typeIdx >= 0 && !c.isNull(typeIdx)) c.getInt(typeIdx) else Telephony.Sms.MESSAGE_TYPE_INBOX
                 val body = if (bodyIdx >= 0 && !c.isNull(bodyIdx)) c.getString(bodyIdx).orEmpty() else ""
                 val rawStatus = if (statusIdx >= 0 && !c.isNull(statusIdx)) c.getInt(statusIdx) else Telephony.Sms.STATUS_NONE
-                val subId = if (subIdx >= 0 && !c.isNull(subIdx)) c.getInt(subIdx) else -1
+                val subId = if (subIdx >= 0 && !c.isNull(subIdx)) c.getInt(subIdx).coerceAtLeast(-1) else -1
 
                 val direction = if (type == Telephony.Sms.MESSAGE_TYPE_INBOX) "incoming" else "outgoing"
                 val status = when {
@@ -895,7 +895,7 @@ class SmsRepository(
                 } else {
                     Telephony.Mms.MESSAGE_BOX_INBOX
                 }
-                val subId = if (subIdx >= 0 && !c.isNull(subIdx)) c.getInt(subIdx) else -1
+                val subId = if (subIdx >= 0 && !c.isNull(subIdx)) c.getInt(subIdx).coerceAtLeast(-1) else -1
                 val direction = if (msgBox == Telephony.Mms.MESSAGE_BOX_INBOX) "incoming" else "outgoing"
                 val status = if (direction == "incoming") "received" else "sent"
 

@@ -1569,6 +1569,11 @@ def test_messages_view_states_markup_sim_group_and_callbacks():
         permission_granted=True,
     )
     assert view._contacts_box.get_visible() is True
+    contact_row = view._contacts_list.get_first_child()
+    assert contact_row is not None
+    assert contact_row.get_use_markup() is False
+    assert view._composer_entry.get_max_length() == 2_000
+    assert view._search_entry.get_max_length() == 128
     view.start_new_message("+15559998888", "Alice & <Work>")
     assert view._group_readonly_label.get_visible() is False
     assert view._composer_entry.get_sensitive() is True
@@ -1584,9 +1589,23 @@ def test_messages_view_states_markup_sim_group_and_callbacks():
     view._refresh_button.emit("clicked")
     assert refreshed == [True]
 
-    # Disconnecting switches back to disconnected page.
+    # Disconnecting switches back to disconnected page and clears stale bubbles/contacts/active thread.
     view.set_connection_status(False, "Xiaomi 12")
     assert view._stack.get_visible_child_name() == "disconnected"
+    assert view.active_thread_id is None
+    assert view._message_bubbles == []
+    assert view._contacts_permission_label.get_visible() is False
+    assert view._contacts_box.get_visible() is False
+
+    # Stale contacts permission hint must stay hidden when disconnected or search query is empty.
+    view.set_contacts([], permission_granted=False)
+    assert view._contacts_permission_label.get_visible() is False
+    assert view._contacts_box.get_visible() is False
+    view.set_connection_status(True, "Xiaomi 12")
+    view._search_entry.set_text("")
+    view.set_contacts([], permission_granted=False)
+    assert view._contacts_permission_label.get_visible() is False
+    assert view._contacts_box.get_visible() is False
 
 
 @pytest.mark.skipif(not _gtk_available(), reason="GTK4 display unavailable")

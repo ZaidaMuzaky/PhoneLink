@@ -66,7 +66,17 @@ def _normalize_sms_address(address: str) -> str:
 def _sms_message_sort_key(msg: SmsMessage, *, is_pending: bool = False) -> tuple[int, int, int, str]:
     """Order messages oldest -> newest with confirmed before pending and numeric ID tie-break."""
     msg_id = msg.msg_id
-    numeric_id = int(msg_id) if (msg_id.isascii() and msg_id.isdigit()) else -1
+    numeric_id = -1
+    if msg_id.startswith("sms:") or msg_id.startswith("mms:"):
+        prefix, raw_digits = msg_id.split(":", 1)
+        if raw_digits and raw_digits.isascii() and raw_digits.isdigit():
+            norm = raw_digits.lstrip("0") or "0"
+            if len(norm) <= 19:
+                numeric_id = int(norm) * 2 + (1 if prefix == "mms" else 0)
+    elif msg_id and msg_id.isascii() and msg_id.isdigit():
+        norm = msg_id.lstrip("0") or "0"
+        if len(norm) <= 19:
+            numeric_id = int(norm)
     return (msg.timestamp_ms, 1 if is_pending else 0, numeric_id, msg_id)
 
 
@@ -533,13 +543,18 @@ class PhoneStateStore:
             and new_thread_id == pending.thread_id
         ):
             return StoreEvents()
-        migrated = new_thread_id != pending.thread_id
+        old_thread_id = pending.thread_id
+        migrated = new_thread_id != old_thread_id
         self._pending_sms[result.request_id] = replace(
             pending,
             thread_id=new_thread_id,
             status=new_status,
             error=new_error,
         )
+        if migrated and old_thread_id.startswith("new:"):
+            for req_id, msg in list(self._pending_sms.items()):
+                if req_id != result.request_id and msg.thread_id == old_thread_id:
+                    self._pending_sms[req_id] = replace(msg, thread_id=new_thread_id)
         if migrated and new_status in _RECONCILABLE_SMS_STATUSES:
             self._reconcile_pending_sms(new_thread_id)
         events = StoreEvents(sms_messages_changed=new_thread_id)

@@ -13,6 +13,7 @@ import dev.phonelink.companion.protocol.SmsSendRequestPayload
 import dev.phonelink.companion.protocol.SmsSendResultPayload
 import dev.phonelink.companion.ui.PermissionChecker
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 object SmsErrorCodes {
@@ -161,8 +162,8 @@ class SmsSender(
         val sentReceiver: BroadcastReceiver,
         val deliveredReceiver: BroadcastReceiver,
         val deliveryCleanup: DeliveryCleanupScheduler,
-        var sentRegistered: Boolean = false,
-        var deliveredRegistered: Boolean = false,
+        val sentRegistered: AtomicBoolean = AtomicBoolean(false),
+        val deliveredRegistered: AtomicBoolean = AtomicBoolean(false),
     )
 
     private val pendingSends = ConcurrentHashMap<String, PendingSend>()
@@ -284,7 +285,7 @@ class SmsSender(
                 IntentFilter(sentAction),
                 ContextCompat.RECEIVER_NOT_EXPORTED,
             )
-            pending.sentRegistered = true
+            pending.sentRegistered.set(true)
 
             ContextCompat.registerReceiver(
                 context,
@@ -292,7 +293,7 @@ class SmsSender(
                 IntentFilter(deliveredAction),
                 ContextCompat.RECEIVER_NOT_EXPORTED,
             )
-            pending.deliveredRegistered = true
+            pending.deliveredRegistered.set(true)
 
             val sentIntents = ArrayList<PendingIntent>(parts.size)
             val deliveredIntents = ArrayList<PendingIntent>(parts.size)
@@ -345,14 +346,12 @@ class SmsSender(
     }
 
     private fun unregisterSent(pending: PendingSend) {
-        if (!pending.sentRegistered) return
-        pending.sentRegistered = false
+        if (!pending.sentRegistered.compareAndSet(true, false)) return
         runCatching { context.unregisterReceiver(pending.sentReceiver) }
     }
 
     private fun unregisterDelivered(pending: PendingSend) {
-        if (!pending.deliveredRegistered) return
-        pending.deliveredRegistered = false
+        if (!pending.deliveredRegistered.compareAndSet(true, false)) return
         runCatching { context.unregisterReceiver(pending.deliveredReceiver) }
     }
 

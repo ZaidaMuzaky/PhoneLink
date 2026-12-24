@@ -1773,3 +1773,54 @@ def test_find_pending_sms_thread_id():
     assert store.find_pending_sms_thread_id("req-new") == "42"
     store.on_disconnected()
     assert store.find_pending_sms_thread_id("req-new") is None
+
+
+def test_sms_message_sort_key_bijective_tie_break_for_sms_and_mms():
+    from phonelink.state.models import SmsMessagesResponse
+
+    store = PhoneStateStore()
+    store.apply_sms_messages(
+        SmsMessagesResponse(
+            permission_granted=True,
+            thread_id="12",
+            messages=(
+                _sms_msg("mms:10", "12", timestamp_ms=5000),
+                _sms_msg("sms:10", "12", timestamp_ms=5000),
+                _sms_msg("sms:9", "12", timestamp_ms=5000),
+            ),
+            next_cursor="",
+            has_more=False,
+        )
+    )
+    assert [m.msg_id for m in store.get_sms_messages("12")] == ["sms:9", "sms:10", "mms:10"]
+
+
+def test_optimistic_sms_migration_moves_sibling_new_thread_entries():
+    from phonelink.state.models import SmsSendResult
+
+    store = PhoneStateStore()
+    store.add_pending_sms("req-1", "", "+1 555-123-4567", "First", 1, 10_000)
+    store.add_pending_sms("req-2", "", "+1 555-123-4567", "Second", 1, 11_000)
+
+    ev1 = store.apply_sms_send_result(
+        SmsSendResult(request_id="req-1", status="sent", error="", msg_id="700", thread_id="42")
+    )
+    assert ev1 == StoreEvents(sms_messages_changed="42")
+    assert store.get_sms_messages("new:+15551234567") == []
+
+    ev2 = store.apply_sms_send_result(
+        SmsSendResult(
+            request_id="req-2",
+            status="failed",
+            error="no_service",
+            msg_id="",
+            thread_id="",
+        )
+    )
+    assert ev2 == StoreEvents(sms_messages_changed="42")
+    assert store.get_sms_messages("new:+15551234567") == []
+    msgs = store.get_sms_messages("42")
+    assert [(m.msg_id, m.status, m.error) for m in msgs] == [
+        ("req-1", "sent", ""),
+        ("req-2", "failed", "no_service"),
+    ]

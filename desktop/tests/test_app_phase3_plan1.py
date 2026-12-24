@@ -1036,3 +1036,37 @@ def test_do_startup_registers_focus_sms_thread_action():
             app_mod.AvahiPublisher = orig_avahi
             app_mod.SleepMonitor = orig_sleep
             app.hold = orig_hold
+
+
+def test_send_sms_over_max_length_shows_toast_without_pending_bubble():
+    from phonelink.state.models import SMS_SEND_BODY_MAX_CHARS
+
+    with _make_app() as (_mod, app, win, server, _notifs, _idle, _timers, _cancelled, _sn, _tmp):
+        win.active_sms_thread_id = "12"
+        app._on_send_sms_from_ui("+15551234567", "x" * (SMS_SEND_BODY_MAX_CHARS + 1), 1)
+        assert server.sent_messages == []
+        assert app._store.get_sms_messages("12") == []
+        assert len(win.toasts) == 1
+
+
+def test_search_contacts_over_max_length_clamps_cleanly():
+    from phonelink.state.models import CONTACTS_SEARCH_QUERY_MAX_CHARS
+
+    with _make_app() as (_mod, app, _win, server, _notifs, _idle, local_timers, _cancelled, _sn, _tmp):
+        app._on_search_contacts_from_ui("a" * (CONTACTS_SEARCH_QUERY_MAX_CHARS + 50))
+        search_timers = [t for t in local_timers if t[1] == 250]
+        assert len(search_timers) == 1
+        _tid, _iv, sfn, sargs = search_timers[0]
+        local_timers.remove(search_timers[0])
+        assert sfn(*sargs) is False
+        assert len(server.sent_messages) == 1
+        sent_query = server.sent_messages[0]["payload"]["query"]
+        assert len(sent_query) == CONTACTS_SEARCH_QUERY_MAX_CHARS
+        assert sent_query == "a" * CONTACTS_SEARCH_QUERY_MAX_CHARS
+
+
+def test_tab_changed_messages_ignores_duplicate_inflight_request():
+    with _make_app() as (_mod, app, _win, server, _notifs, _idle, _timers, _cancelled, _sn, _tmp):
+        app._on_tab_changed("messages")
+        app._on_tab_changed("messages")
+        assert len([m for m in server.sent_messages if m["type"] == "sms_threads_request"]) == 1

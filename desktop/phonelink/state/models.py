@@ -1745,7 +1745,11 @@ def is_valid_sms_cursor(cursor: str) -> bool:
     if not isinstance(cursor, str) or _SMS_CURSOR_RE.match(cursor) is None:
         return False
     ts_part, id_part = cursor.split(":", 1)
-    return int(ts_part) <= _SMS_INT64_MAX and int(id_part) <= _SMS_INT64_MAX
+    ts_norm = ts_part.lstrip("0") or "0"
+    id_norm = id_part.lstrip("0") or "0"
+    if len(ts_norm) > 19 or len(id_norm) > 19:
+        return False
+    return int(ts_norm) <= _SMS_INT64_MAX and int(id_norm) <= _SMS_INT64_MAX
 
 
 @dataclass(frozen=True)

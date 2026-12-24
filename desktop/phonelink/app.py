@@ -38,6 +38,7 @@ from phonelink.security.identity import DeviceIdentity, TrustStore, load_or_crea
 from phonelink.security.pairing import PairingSession, list_candidate_lan_ips
 from phonelink.state.models import (
     CLIPBOARD_IMAGE_MIME_TYPES,
+    CONTACTS_SEARCH_QUERY_MAX_CHARS,
     MAX_CLIPBOARD_IMAGE_BYTES,
     PHASE2_PLAN1_MESSAGE_TYPES,
     PHASE2_PLAN2_MESSAGE_TYPES,
@@ -1121,7 +1122,12 @@ class PhoneLinkApp(Adw.Application):
     def _on_tab_changed(self, name: str) -> None:
         if name == "photos" and self._connected and not self._store.photos_loaded:
             self._request_photos_page(cursor="", append=False)
-        elif name == "messages" and self._connected and not self._store.sms_loaded:
+        elif (
+            name == "messages"
+            and self._connected
+            and not self._store.sms_loaded
+            and not self._sms_threads_fetching
+        ):
             self._request_sms_threads_page(cursor="", append=False)
 
     def _request_photos_page(self, cursor: str = "", *, append: bool = False) -> None:
@@ -1467,7 +1473,7 @@ class PhoneLinkApp(Adw.Application):
 
     def _on_search_contacts_from_ui(self, query: str) -> None:
         self._cancel_contacts_search_timer()
-        cleaned = query.strip()
+        cleaned = query.strip()[:CONTACTS_SEARCH_QUERY_MAX_CHARS]
         self._pending_contacts_query = cleaned
         if not cleaned or not self._connected:
             return
@@ -1482,6 +1488,20 @@ class PhoneLinkApp(Adw.Application):
         if not cleaned_address or not body:
             return
         request_id = f"sms-{uuid.uuid4().hex[:16]}"
+        try:
+            req_msg = build_sms_send_request(
+                request_id=request_id,
+                address=cleaned_address,
+                body=body,
+                sub_id=sub_id,
+            )
+        except ProtocolError as exc:
+            logger.warning("Rejecting invalid outgoing SMS request: %s", exc)
+            if self._main_window is not None:
+                self._main_window.show_toast(
+                    "Message could not be sent (must be 1–2,000 characters)"
+                )
+            return
         active_tid = (
             self._main_window.active_sms_thread_id if self._main_window is not None else None
         )
@@ -1498,14 +1518,7 @@ class PhoneLinkApp(Adw.Application):
         )
         self._apply_store_events(pending_events)
 
-        sent = self.send_control_safe(
-            build_sms_send_request(
-                request_id=request_id,
-                address=cleaned_address,
-                body=body,
-                sub_id=sub_id,
-            )
-        )
+        sent = self.send_control_safe(req_msg)
         if not sent:
             fail_events = self._store.apply_sms_send_result(
                 SmsSendResult(

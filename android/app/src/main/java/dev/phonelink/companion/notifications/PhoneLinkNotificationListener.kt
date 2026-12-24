@@ -42,6 +42,24 @@ internal fun shouldRequestNotificationRebind(
     hasNotificationAccess: Boolean,
 ): Boolean = !listenerConnected && hasNotificationAccess
 
+internal fun shouldSuppressPostedSmsNotification(
+    raw: RawNotificationData,
+    policy: NotificationFilterPolicy,
+    smsSyncActive: Boolean,
+    hasSmsPermission: Boolean,
+    defaultSmsPackage: String?,
+    smsDeduper: SmsNotificationDeduper,
+): Boolean {
+    if (!NotificationMapper.shouldInclude(raw, policy)) return false
+    if (!smsSyncActive || !hasSmsPermission) return false
+    return smsDeduper.shouldSuppressNotification(
+        raw.packageName,
+        defaultSmsPackage,
+        raw.title,
+        raw.body,
+    )
+}
+
 object NotificationBridge {
 
     private val _isConnected = MutableStateFlow(false)
@@ -113,16 +131,6 @@ object NotificationBridge {
         val raw = extracted.raw
         val policy = filterStore.policy.value
 
-        if (context != null &&
-            smsSyncActive.get() &&
-            PermissionChecker.checkSmsPermission(context)
-        ) {
-            val defaultSmsPkg = runCatching { Telephony.Sms.getDefaultSmsPackage(context) }.getOrNull()
-            if (smsDeduper.shouldSuppressNotification(raw.packageName, defaultSmsPkg, raw.title, raw.body)) {
-                return
-            }
-        }
-
         if (!NotificationMapper.shouldInclude(raw, policy)) {
             if (raw.key.isNotBlank() && forwardedKeys.remove(raw.key)) {
                 lastSentByKey.remove(raw.key)
@@ -130,6 +138,24 @@ object NotificationBridge {
                 _events.tryEmit(NotificationBridgeEvent.Removed(raw.key))
             }
             return
+        }
+
+        if (context != null &&
+            smsSyncActive.get() &&
+            PermissionChecker.checkSmsPermission(context)
+        ) {
+            val defaultSmsPkg = runCatching { Telephony.Sms.getDefaultSmsPackage(context) }.getOrNull()
+            if (shouldSuppressPostedSmsNotification(
+                    raw = raw,
+                    policy = policy,
+                    smsSyncActive = true,
+                    hasSmsPermission = true,
+                    defaultSmsPackage = defaultSmsPkg,
+                    smsDeduper = smsDeduper,
+                )
+            ) {
+                return
+            }
         }
 
         if (extracted.replyAction != null) {

@@ -13,7 +13,9 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gtk, Pango
 
 from phonelink.state.models import (
+    CONTACTS_SEARCH_QUERY_MAX_CHARS,
     MMS_PLACEHOLDER_TEXT,
+    SMS_SEND_BODY_MAX_CHARS,
     ContactEntry,
     SmsMessage,
     SmsSimInfo,
@@ -251,6 +253,7 @@ class MessagesView(Gtk.Box):
 
         # Contact search entry
         self._search_entry = Gtk.SearchEntry()
+        self._search_entry.set_max_length(CONTACTS_SEARCH_QUERY_MAX_CHARS)
         self._search_entry.set_placeholder_text("Search contacts or enter number…")
         self._search_entry.connect("search-changed", self._on_search_changed)
         self._search_entry.connect("activate", self._on_search_activated)
@@ -391,6 +394,7 @@ class MessagesView(Gtk.Box):
         composer_box.append(self._sim_dropdown)
 
         self._composer_entry = Gtk.Entry()
+        self._composer_entry.set_max_length(SMS_SEND_BODY_MAX_CHARS)
         self._composer_entry.set_hexpand(True)
         self._composer_entry.set_placeholder_text("Type a message…")
         self._composer_entry.connect("activate", lambda _e: self._submit_send())
@@ -767,10 +771,24 @@ class MessagesView(Gtk.Box):
         if self._active_thread_id is not None:
             self._drafts.pop(self._active_thread_id, None)
 
+    def _reset_active_conversation_and_contacts(self) -> None:
+        self._active_thread_id = None
+        self._active_address = ""
+        self._active_display_name = ""
+        self._active_is_group = False
+        self._composing_new = False
+        self._messages_has_more = False
+        self._clear_message_bubbles()
+        self._clear_contacts_rows()
+        self._contacts_permission_label.set_visible(False)
+        self._contacts_box.set_visible(False)
+
     def set_connection_status(self, connected: bool, device_label: str | None = None) -> None:
         """Update phone connection state and switch to disconnected page when offline."""
         self._connected = bool(connected)
         self._device_label = device_label
+        if not self._connected:
+            self._reset_active_conversation_and_contacts()
         self._refresh_state()
 
     def set_threads(
@@ -785,6 +803,8 @@ class MessagesView(Gtk.Box):
         self._permission_granted = bool(permission_granted)
         self._threads_has_more = bool(has_more)
         self._rebuild_sim_dropdown(sims)
+        if not self._permission_granted:
+            self._reset_active_conversation_and_contacts()
 
         self._threads = list(threads)
         self._threads_by_id = {t.thread_id: t for t in self._threads}
@@ -847,6 +867,12 @@ class MessagesView(Gtk.Box):
         self._contacts = list(contacts)
         self._contacts_permission_granted = bool(permission_granted)
         self._clear_contacts_rows()
+
+        show_contacts_area = self._connected and bool(self._search_entry.get_text().strip())
+        if not show_contacts_area:
+            self._contacts_permission_label.set_visible(False)
+            self._contacts_box.set_visible(False)
+            return
 
         if not self._contacts_permission_granted:
             self._contacts_permission_label.set_visible(True)
