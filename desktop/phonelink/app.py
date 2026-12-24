@@ -10,6 +10,7 @@ import shutil
 import socket
 import sys
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -41,11 +42,14 @@ from phonelink.state.models import (
     PHASE2_PLAN1_MESSAGE_TYPES,
     PHASE2_PLAN2_MESSAGE_TYPES,
     PHASE2_PLAN3_MESSAGE_TYPES,
+    PHASE3_PLAN1_MESSAGE_TYPES,
     PHOTO_THUMB_MAX_IDS,
     PLAN2_MESSAGE_TYPES,
     PLAN3_MESSAGE_TYPES,
     PhotoItem,
+    SmsSendResult,
     TransferOffer,
+    build_contacts_search_request,
     build_media_action,
     build_notification_dismiss,
     build_notification_filter_update,
@@ -57,8 +61,15 @@ from phonelink.state.models import (
     build_request_keyframe,
     build_screen_start,
     build_screen_stop,
+    build_sms_messages_request,
+    build_sms_send_request,
+    build_sms_threads_request,
+    parse_contacts_search_response,
     parse_photo_thumbnail_response,
     parse_photos_list_response,
+    parse_sms_messages_response,
+    parse_sms_send_result,
+    parse_sms_threads_response,
 )
 from phonelink.state.store import PhoneStateStore, StoreEvents
 from phonelink.transfer.manager import TransferManager, TransferRecord
@@ -163,6 +174,12 @@ class PhoneLinkApp(Adw.Application):
         self._failed_thumb_ids: set[str] = set()
         self._photos_append_next: bool = False
         self._photos_refresh_timer_id: int | None = None
+        self._sms_threads_append_next: bool = False
+        self._sms_threads_fetching: bool = False
+        self._sms_messages_append_next: set[str] = set()
+        self._sms_refresh_timer_id: int | None = None
+        self._contacts_search_timer_id: int | None = None
+        self._pending_contacts_query: str = ""
         self._port = int(port)
         self._bound_port = self._port
         self._hostname = socket.gethostname()
@@ -256,6 +273,10 @@ class PhoneLinkApp(Adw.Application):
         focus_action = Gio.SimpleAction.new("focus-notification", str_type)
         focus_action.connect("activate", self._on_focus_notification_action)
         self.add_action(focus_action)
+
+        focus_sms_action = Gio.SimpleAction.new("focus-sms-thread", str_type)
+        focus_sms_action.connect("activate", self._on_focus_sms_thread_action)
+        self.add_action(focus_sms_action)
 
     def do_startup(self) -> None:
         Adw.Application.do_startup(self)
@@ -382,6 +403,12 @@ class PhoneLinkApp(Adw.Application):
                 on_save_photo=self._on_save_photo,
                 on_drag_unready_photo=self._on_drag_unready_photo,
                 cached_photo_path_lookup=self._photo_cache.get,
+                on_sms_refresh=lambda: self._request_sms_threads_page(cursor="", append=False),
+                on_sms_load_more_threads=self._on_sms_load_more_threads,
+                on_sms_select_thread=self._on_sms_select_thread,
+                on_sms_load_more_messages=self._on_sms_load_more_messages,
+                on_send_sms=self._on_send_sms_from_ui,
+                on_search_contacts=self._on_search_contacts_from_ui,
             )
             self._sync_main_window_all()
         return self._main_window
@@ -456,6 +483,27 @@ class PhoneLinkApp(Adw.Application):
     ) -> None:
         main_window = self._ensure_main_window()
         main_window.present()
+
+    def _on_focus_sms_thread_action(
+        self,
+        _action: Gio.SimpleAction | None,
+        param: GLib.Variant | None,
+    ) -> None:
+        main_window = self._ensure_main_window()
+        main_window.present()
+        if hasattr(main_window, "set_visible_tab"):
+            main_window.set_visible_tab("messages")
+        elif hasattr(main_window, "_view_stack"):
+            main_window._view_stack.set_visible_child_name("messages")
+        if self._connected and not self._store.sms_loaded and not self._sms_threads_fetching:
+            self._request_sms_threads_page(cursor="", append=False)
+        thread_id = param.get_string() if param is not None else ""
+        if not thread_id:
+            return
+        mark_events = self._store.mark_sms_thread_read(thread_id)
+        self._apply_store_events(mark_events)
+        self._notifications.withdraw_sms(thread_id)
+        main_window.select_and_focus_sms_thread(thread_id)
 
     async def _refresh_pairing_on_loop(self) -> None:
         """Mutate `PairingSession` on the asyncio thread and marshal UI updates back to GLib."""
@@ -554,6 +602,7 @@ class PhoneLinkApp(Adw.Application):
             auto_sync=self._store.auto_clipboard_sync,
         )
         self._sync_main_window_photos()
+        self._sync_main_window_sms_threads()
         if self._video_pipeline is not None and self._video_pipeline.is_running:
             self._main_window.set_screen_paintable(self._video_pipeline.paintable)
 
@@ -572,6 +621,9 @@ class PhoneLinkApp(Adw.Application):
         if events.popup_notification is not None:
             icon_png = self._store.get_icon_png(events.popup_notification.package_name)
             self._notifications.send(events.popup_notification, icon_png)
+        if events.incoming_sms is not None:
+            if not self._is_viewing_sms_thread(events.incoming_sms.thread_id):
+                self._notifications.send_sms(events.incoming_sms)
 
         if self._main_window is None:
             return
@@ -611,6 +663,23 @@ class PhoneLinkApp(Adw.Application):
             self._main_window.update_photo_thumbnail(pid, self._store.get_photo_thumbnail(pid))
         if events.photos_refresh_needed:
             self._schedule_photos_refresh()
+        if events.sms_threads_changed:
+            self._sync_main_window_sms_threads()
+        if events.sms_messages_changed is not None:
+            tid = events.sms_messages_changed
+            _next_cursor, has_more = self._store.get_sms_messages_meta(tid)
+            self._main_window.set_sms_messages(
+                tid,
+                self._store.get_sms_messages(tid),
+                has_more=has_more,
+            )
+        if events.contacts_changed:
+            self._main_window.set_contacts(
+                self._store.contacts,
+                permission_granted=self._store.contacts_permission_granted,
+            )
+        if events.sms_refresh_needed:
+            self._schedule_sms_refresh()
         if events.toggle_error is not None:
             self._main_window.show_banner_error(events.toggle_error)
 
@@ -629,6 +698,7 @@ class PhoneLinkApp(Adw.Application):
             self._media_connected = False
             self._stop_video_pipeline()
             self._reset_photos_state()
+            self._reset_sms_state()
             events = self._store.on_disconnected()
             self._apply_store_events(events)
         if self._main_window is not None:
@@ -671,6 +741,18 @@ class PhoneLinkApp(Adw.Application):
             elif msg_type == "photo_thumbnail_response":
                 GLib.idle_add(self._handle_photo_thumbnail_response_on_main, message)
             elif msg_type == "photos_changed":
+                GLib.idle_add(self._handle_plan2_message_on_main, message)
+            return
+        if msg_type in PHASE3_PLAN1_MESSAGE_TYPES:
+            if msg_type == "sms_threads_response":
+                GLib.idle_add(self._handle_sms_threads_response_on_main, message)
+            elif msg_type == "sms_messages_response":
+                GLib.idle_add(self._handle_sms_messages_response_on_main, message)
+            elif msg_type == "sms_send_result":
+                GLib.idle_add(self._handle_sms_send_result_on_main, message)
+            elif msg_type == "contacts_search_response":
+                GLib.idle_add(self._handle_contacts_search_response_on_main, message)
+            elif msg_type == "sms_changed":
                 GLib.idle_add(self._handle_plan2_message_on_main, message)
             return
         if msg_type in PLAN2_MESSAGE_TYPES or msg_type in PLAN3_MESSAGE_TYPES:
@@ -1039,6 +1121,8 @@ class PhoneLinkApp(Adw.Application):
     def _on_tab_changed(self, name: str) -> None:
         if name == "photos" and self._connected and not self._store.photos_loaded:
             self._request_photos_page(cursor="", append=False)
+        elif name == "messages" and self._connected and not self._store.sms_loaded:
+            self._request_sms_threads_page(cursor="", append=False)
 
     def _request_photos_page(self, cursor: str = "", *, append: bool = False) -> None:
         if not self._connected:
@@ -1259,6 +1343,225 @@ class PhoneLinkApp(Adw.Application):
     def _on_drag_unready_photo(self, photo: PhotoItem) -> None:
         if self._start_photo_download(photo.photo_id) and self._main_window is not None:
             self._main_window.show_toast("Downloading photo… drag again when ready")
+
+    # --- Phase 3 Plan 1: SMS Messages & Contacts ---
+
+    def _is_viewing_sms_thread(self, thread_id: str) -> bool:
+        if not thread_id or self._main_window is None:
+            return False
+        is_active = self._is_main_window_active()
+        is_visible_fn = getattr(self._main_window, "is_visible", None)
+        is_visible = bool(is_visible_fn()) if callable(is_visible_fn) else True
+        tab_name = getattr(self._main_window, "visible_tab_name", None)
+        active_tid = getattr(self._main_window, "active_sms_thread_id", None)
+        return is_active and is_visible and tab_name == "messages" and active_tid == thread_id
+
+    def _sync_main_window_sms_threads(self) -> None:
+        if self._main_window is None:
+            return
+        self._main_window.set_sms_threads(
+            self._store.sms_threads,
+            sims=self._store.sms_sims,
+            permission_granted=self._store.sms_permission_granted,
+            has_more=self._store.sms_threads_has_more,
+        )
+
+    def _cancel_sms_refresh_timer(self) -> None:
+        timer_id = self._sms_refresh_timer_id
+        self._sms_refresh_timer_id = None
+        if timer_id is not None:
+            source_remove = getattr(GLib, "source_remove", None)
+            if callable(source_remove):
+                with contextlib.suppress(Exception):
+                    source_remove(timer_id)
+
+    def _cancel_contacts_search_timer(self) -> None:
+        timer_id = self._contacts_search_timer_id
+        self._contacts_search_timer_id = None
+        if timer_id is not None:
+            source_remove = getattr(GLib, "source_remove", None)
+            if callable(source_remove):
+                with contextlib.suppress(Exception):
+                    source_remove(timer_id)
+
+    def _on_sms_refresh_timer(self) -> bool:
+        self._sms_refresh_timer_id = None
+        if self._connected and self._store.sms_loaded:
+            self._request_sms_threads_page(cursor="", append=False)
+            active_tid = (
+                self._main_window.active_sms_thread_id if self._main_window is not None else None
+            )
+            if active_tid and not active_tid.startswith("new:"):
+                self._sms_messages_append_next.discard(active_tid)
+                self.send_control_safe(
+                    build_sms_messages_request(thread_id=active_tid, limit=50, cursor="")
+                )
+        return False
+
+    def _schedule_sms_refresh(self) -> None:
+        if not self._connected or not self._store.sms_loaded:
+            return
+        self._cancel_sms_refresh_timer()
+        timeout_add = getattr(GLib, "timeout_add", None)
+        if callable(timeout_add):
+            self._sms_refresh_timer_id = timeout_add(400, self._on_sms_refresh_timer)
+        else:
+            self._on_sms_refresh_timer()
+
+    def _on_contacts_search_timer(self) -> bool:
+        self._contacts_search_timer_id = None
+        query = self._pending_contacts_query
+        if self._connected and query:
+            self.send_control_safe(build_contacts_search_request(query=query, limit=20))
+        return False
+
+    def _reset_sms_state(self) -> None:
+        self._cancel_sms_refresh_timer()
+        self._cancel_contacts_search_timer()
+        self._pending_contacts_query = ""
+        self._sms_threads_append_next = False
+        self._sms_threads_fetching = False
+        self._sms_messages_append_next.clear()
+
+    def _request_sms_threads_page(self, cursor: str = "", *, append: bool = False) -> None:
+        if not self._connected:
+            return
+        self._sms_threads_append_next = bool(append)
+        if self.send_control_safe(build_sms_threads_request(limit=30, cursor=cursor)):
+            self._sms_threads_fetching = True
+        else:
+            self._sms_threads_fetching = False
+
+    def _on_sms_load_more_threads(self) -> None:
+        if (
+            self._connected
+            and self._store.sms_threads_has_more
+            and self._store.sms_threads_next_cursor
+        ):
+            self._request_sms_threads_page(
+                cursor=self._store.sms_threads_next_cursor,
+                append=True,
+            )
+
+    def _on_sms_select_thread(self, thread_id: str) -> None:
+        if not thread_id or thread_id.startswith("new:"):
+            return
+        mark_events = self._store.mark_sms_thread_read(thread_id)
+        self._apply_store_events(mark_events)
+        self._notifications.withdraw_sms(thread_id)
+        if self._connected:
+            self._sms_messages_append_next.discard(thread_id)
+            self.send_control_safe(
+                build_sms_messages_request(thread_id=thread_id, limit=50, cursor="")
+            )
+
+    def _on_sms_load_more_messages(self, thread_id: str) -> None:
+        if not thread_id or thread_id.startswith("new:") or not self._connected:
+            return
+        next_cursor, has_more = self._store.get_sms_messages_meta(thread_id)
+        if has_more and next_cursor:
+            self._sms_messages_append_next.add(thread_id)
+            self.send_control_safe(
+                build_sms_messages_request(thread_id=thread_id, limit=50, cursor=next_cursor)
+            )
+
+    def _on_search_contacts_from_ui(self, query: str) -> None:
+        self._cancel_contacts_search_timer()
+        cleaned = query.strip()
+        self._pending_contacts_query = cleaned
+        if not cleaned or not self._connected:
+            return
+        timeout_add = getattr(GLib, "timeout_add", None)
+        if callable(timeout_add):
+            self._contacts_search_timer_id = timeout_add(250, self._on_contacts_search_timer)
+        else:
+            self._on_contacts_search_timer()
+
+    def _on_send_sms_from_ui(self, address: str, body: str, sub_id: int) -> None:
+        cleaned_address = address.strip()
+        if not cleaned_address or not body:
+            return
+        request_id = f"sms-{uuid.uuid4().hex[:16]}"
+        active_tid = (
+            self._main_window.active_sms_thread_id if self._main_window is not None else None
+        )
+        # Ruling 4: New-conversation optimistic sends pass thread_id="" so the store keys by new:<normalized_address>.
+        target_tid = active_tid if (active_tid and not active_tid.startswith("new:")) else ""
+        ts_ms = int(time.time() * 1000)
+        pending_events = self._store.add_pending_sms(
+            request_id=request_id,
+            thread_id=target_tid,
+            address=cleaned_address,
+            body=body,
+            sub_id=sub_id,
+            timestamp_ms=ts_ms,
+        )
+        self._apply_store_events(pending_events)
+
+        sent = self.send_control_safe(
+            build_sms_send_request(
+                request_id=request_id,
+                address=cleaned_address,
+                body=body,
+                sub_id=sub_id,
+            )
+        )
+        if not sent:
+            fail_events = self._store.apply_sms_send_result(
+                SmsSendResult(
+                    request_id=request_id,
+                    status="failed",
+                    error="send_error",
+                    msg_id="",
+                    thread_id="",
+                )
+            )
+            self._apply_store_events(fail_events)
+
+    def _handle_sms_threads_response_on_main(self, message: dict) -> bool:
+        self._sms_threads_fetching = False
+        try:
+            resp = parse_sms_threads_response(message.get("payload"))
+        except ProtocolError as exc:
+            logger.warning("Ignoring invalid sms_threads_response: %s", exc)
+            return False
+        append = self._sms_threads_append_next
+        self._sms_threads_append_next = False
+        events = self._store.apply_sms_threads(resp, append=append)
+        self._apply_store_events(events)
+        return False
+
+    def _handle_sms_messages_response_on_main(self, message: dict) -> bool:
+        try:
+            resp = parse_sms_messages_response(message.get("payload"))
+        except ProtocolError as exc:
+            logger.warning("Ignoring invalid sms_messages_response: %s", exc)
+            return False
+        append = resp.thread_id in self._sms_messages_append_next
+        self._sms_messages_append_next.discard(resp.thread_id)
+        events = self._store.apply_sms_messages(resp, append=append)
+        self._apply_store_events(events)
+        return False
+
+    def _handle_sms_send_result_on_main(self, message: dict) -> bool:
+        try:
+            result = parse_sms_send_result(message.get("payload"))
+        except ProtocolError as exc:
+            logger.warning("Ignoring invalid sms_send_result: %s", exc)
+            return False
+        events = self._store.apply_sms_send_result(result)
+        self._apply_store_events(events)
+        return False
+
+    def _handle_contacts_search_response_on_main(self, message: dict) -> bool:
+        try:
+            resp = parse_contacts_search_response(message.get("payload"))
+        except ProtocolError as exc:
+            logger.warning("Ignoring invalid contacts_search_response: %s", exc)
+            return False
+        events = self._store.apply_contacts_search(resp)
+        self._apply_store_events(events)
+        return False
 
     async def _on_connection_change(self, connected: bool, device_id: str | None) -> None:
         self._connected = connected
@@ -1556,6 +1859,7 @@ class PhoneLinkApp(Adw.Application):
 
         self._clipboard_manager.cleanup()
         self._reset_photos_state()
+        self._reset_sms_state()
         Adw.Application.do_shutdown(self)
 
 

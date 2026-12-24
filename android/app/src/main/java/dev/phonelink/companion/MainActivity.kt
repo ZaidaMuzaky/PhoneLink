@@ -91,7 +91,7 @@ class MainActivity : ComponentActivity() {
     internal fun syncSmsPermissionState(
         forceNotify: Boolean = false,
         onChanged: () -> Unit = {
-            // Task 5 will wire ConnectionForegroundService.notifySmsPermissionChanged(applicationContext) here.
+            ConnectionForegroundService.notifySmsPermissionChanged(applicationContext)
         },
     ) {
         val current = PermissionChecker.checkSmsPermission(applicationContext)
