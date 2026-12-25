@@ -248,12 +248,8 @@ class MainWindow(Adw.ApplicationWindow):
         self._view_stack.set_hexpand(True)
         self._view_stack.set_vexpand(True)
 
-        # 1. Notifications page (NowPlayingBar above NotificationList in Adw.Clamp)
-        notif_scrolled = Gtk.ScrolledWindow()
-        notif_scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        notif_scrolled.set_hexpand(True)
-        notif_scrolled.set_vexpand(True)
-
+        # 1. Notifications page (NowPlayingBar above NotificationList in Adw.Clamp;
+        # NotificationList already owns an internal Gtk.ScrolledWindow).
         notif_clamp = Adw.Clamp(maximum_size=760)
         notif_clamp.set_hexpand(True)
         notif_clamp.set_vexpand(True)
@@ -277,9 +273,8 @@ class MainWindow(Adw.ApplicationWindow):
         self._notification_list.set_vexpand(True)
         notif_box.append(self._notification_list)
         notif_clamp.set_child(notif_box)
-        notif_scrolled.set_child(notif_clamp)
 
-        notif_page = self._view_stack.add_titled(notif_scrolled, "notifications", "Notifications")
+        notif_page = self._view_stack.add_titled(notif_clamp, "notifications", "Notifications")
         notif_page.set_icon_name("notifications-symbolic")
 
         # 2. Screen tab
@@ -383,6 +378,7 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _build_header_bar(self) -> Adw.HeaderBar:
         header = Adw.HeaderBar()
+        header.set_title_widget(Gtk.Box())
 
         self._page_title_label = Gtk.Label(label="Notifications")
         self._page_title_label.set_use_markup(False)

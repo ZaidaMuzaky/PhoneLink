@@ -40,7 +40,7 @@ APP_CSS = """
 
 .phonelink-nav-row:selected {
     background-color: alpha(@accent_bg_color, 0.16);
-    color: @accent_bg_color;
+    color: @accent_color;
 }
 
 .phonelink-rail-btn {
