@@ -299,4 +299,105 @@ class PermissionCheckerTest {
         assertFalse(status.phoneStatePermissionGranted)
         assertTrue(status.missingSteps().isEmpty())
     }
+
+    @Test
+    fun isXiaomiManufacturerMatchesXiaomiRedmiPocoNullSafeAndTrimmed() {
+        assertTrue(PermissionChecker.isXiaomiManufacturer("Xiaomi", "Xiaomi"))
+        assertTrue(PermissionChecker.isXiaomiManufacturer("Redmi", null))
+        assertTrue(PermissionChecker.isXiaomiManufacturer(null, "POCO"))
+        assertTrue(PermissionChecker.isXiaomiManufacturer("  xIaOmI  ", "other"))
+        assertTrue(PermissionChecker.isXiaomiManufacturer("unknown", "  ReDmI\t"))
+        assertTrue(PermissionChecker.isXiaomiManufacturer("OnePlus", "poco"))
+
+        assertFalse(PermissionChecker.isXiaomiManufacturer("Google", "google"))
+        assertFalse(PermissionChecker.isXiaomiManufacturer("Samsung", "samsung"))
+        assertFalse(PermissionChecker.isXiaomiManufacturer(null, null))
+        assertFalse(PermissionChecker.isXiaomiManufacturer("   ", ""))
+        assertFalse(PermissionChecker.isXiaomiManufacturer("Xiaomi Corp", "other"))
+    }
+
+    @Test
+    fun hasAnyRestrictedPermissionDetectsEachOfTheFourRestrictedFlags() {
+        val base = OnboardingStatus(
+            postNotifications = false,
+            dndAccess = false,
+            batteryUnrestricted = false,
+            paired = false,
+            notificationAccess = false,
+            accessibilityEnabled = false,
+            photoPermissionState = PhotoPermissionState.DENIED,
+            smsPermissionGranted = false,
+            contactsPermissionGranted = false,
+            callsPermissionGranted = false,
+            phoneStatePermissionGranted = false,
+        )
+        assertFalse(PermissionChecker.hasAnyRestrictedPermission(base))
+
+        // Non-restricted flags alone must not trigger true
+        val nonRestrictedOnly = base.copy(
+            postNotifications = true,
+            dndAccess = true,
+            batteryUnrestricted = true,
+            paired = true,
+            photoPermissionState = PhotoPermissionState.GRANTED_ALL,
+            contactsPermissionGranted = true,
+            phoneStatePermissionGranted = true,
+        )
+        assertFalse(PermissionChecker.hasAnyRestrictedPermission(nonRestrictedOnly))
+
+        assertTrue(PermissionChecker.hasAnyRestrictedPermission(base.copy(notificationAccess = true)))
+        assertTrue(PermissionChecker.hasAnyRestrictedPermission(base.copy(accessibilityEnabled = true)))
+        assertTrue(PermissionChecker.hasAnyRestrictedPermission(base.copy(smsPermissionGranted = true)))
+        assertTrue(PermissionChecker.hasAnyRestrictedPermission(base.copy(callsPermissionGranted = true)))
+    }
+
+    @Test
+    fun activeFeatureCountCountsZeroPartialAndSix() {
+        val empty = OnboardingStatus(
+            postNotifications = false,
+            dndAccess = false,
+            batteryUnrestricted = false,
+            paired = false,
+            notificationAccess = false,
+            accessibilityEnabled = false,
+            photoPermissionState = PhotoPermissionState.DENIED,
+            smsPermissionGranted = false,
+            callsPermissionGranted = false,
+        )
+        assertEquals(0, PermissionChecker.activeFeatureCount(empty))
+
+        // Non-counted flags do not affect activeFeatureCount
+        assertEquals(
+            0,
+            PermissionChecker.activeFeatureCount(
+                empty.copy(
+                    postNotifications = true,
+                    batteryUnrestricted = true,
+                    paired = true,
+                    contactsPermissionGranted = true,
+                    phoneStatePermissionGranted = true,
+                ),
+            ),
+        )
+
+        val partialSelected = empty.copy(
+            notificationAccess = true,
+            photoPermissionState = PhotoPermissionState.GRANTED_SELECTED,
+            smsPermissionGranted = true,
+        )
+        assertEquals(3, PermissionChecker.activeFeatureCount(partialSelected))
+
+        val allSix = OnboardingStatus(
+            postNotifications = false,
+            dndAccess = true,
+            batteryUnrestricted = false,
+            paired = false,
+            notificationAccess = true,
+            accessibilityEnabled = true,
+            photoPermissionState = PhotoPermissionState.GRANTED_ALL,
+            smsPermissionGranted = true,
+            callsPermissionGranted = true,
+        )
+        assertEquals(6, PermissionChecker.activeFeatureCount(allSix))
+    }
 }

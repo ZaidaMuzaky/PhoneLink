@@ -86,15 +86,24 @@ echo "Installed launcher wrapper at $EXEC_PATH"
 
 DESKTOP_SRC="$REPO_ROOT/desktop/data/dev.phonelink.Desktop.desktop"
 SERVICE_SRC="$REPO_ROOT/desktop/data/dev.phonelink.Desktop.service"
+ICON_SRC="$REPO_ROOT/desktop/data/icons/hicolor/scalable/apps/dev.phonelink.Desktop.svg"
 APP_DIR="$HOME/.local/share/applications"
 DBUS_DIR="$HOME/.local/share/dbus-1/services"
+ICON_DIR="$HOME/.local/share/icons/hicolor/scalable/apps"
 
 if [[ -f "$DESKTOP_SRC" && -f "$SERVICE_SRC" ]]; then
     mkdir -p "$APP_DIR" "$DBUS_DIR"
     sed "s|@EXEC_PATH@|$EXEC_PATH|g" "$DESKTOP_SRC" > "$APP_DIR/dev.phonelink.Desktop.desktop"
     sed "s|@EXEC_PATH@|$EXEC_PATH|g" "$SERVICE_SRC" > "$DBUS_DIR/dev.phonelink.Desktop.service"
+    if [[ -f "$ICON_SRC" ]]; then
+        mkdir -p "$ICON_DIR"
+        cp "$ICON_SRC" "$ICON_DIR/dev.phonelink.Desktop.svg"
+        if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+            gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" >/dev/null 2>&1 || true
+        fi
+    fi
     update-desktop-database "$APP_DIR"
-    echo "Installed desktop entry and D-Bus service."
+    echo "Installed desktop entry, icon, and D-Bus service."
 else
     echo "Skipping desktop launcher & D-Bus service installation (desktop/data/ templates not present yet)."
 fi

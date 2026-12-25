@@ -282,7 +282,7 @@ class ConnectionForegroundService : Service() {
                 stopConnectionLoop()
                 _connectionState.value = ConnectionState.Disconnected
                 stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                stopSelf(startId)
                 return START_NOT_STICKY
             }
 
@@ -291,7 +291,7 @@ class ConnectionForegroundService : Service() {
                 identityStore.clearPairing()
                 _connectionState.value = ConnectionState.Disconnected
                 stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                stopSelf(startId)
                 return START_NOT_STICKY
             }
 
@@ -395,11 +395,13 @@ class ConnectionForegroundService : Service() {
                 if (!identityStore.isPaired()) {
                     _connectionState.value = ConnectionState.Disconnected
                     stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
+                    stopSelf(startId)
                     return START_NOT_STICKY
                 }
-                if (intent?.action == ACTION_START && _connectionState.value !is ConnectionState.Connected) {
+                val forceReconnect = intent?.getBooleanExtra(EXTRA_FORCE_RECONNECT, false) == true
+                if (shouldRestartConnectionLoop(intent?.action, forceReconnect, _connectionState.value)) {
                     stopConnectionLoop()
+                    _connectionState.value = ConnectionState.Disconnected
                 }
                 ensureConnectionLoopRunning()
                 return START_STICKY
@@ -1877,6 +1879,7 @@ class ConnectionForegroundService : Service() {
         const val EXTRA_TRANSFER_ID = "transfer_id"
         const val EXTRA_CLIPBOARD_TEXT = "clipboard_text"
         const val EXTRA_CLIPBOARD_FORCE = "clipboard_force"
+        const val EXTRA_FORCE_RECONNECT = "force_reconnect"
 
         const val CHANNEL_ID = "phonelink_connection"
         const val CAPTURE_PROMPT_CHANNEL_ID = "phonelink_capture_prompt"
@@ -1893,9 +1896,18 @@ class ConnectionForegroundService : Service() {
             MutableStateFlow<ConnectionState>(ConnectionState.Disconnected)
         val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
 
-        fun start(context: Context) {
+        internal fun shouldRestartConnectionLoop(
+            action: String?,
+            forceReconnect: Boolean,
+            currentState: ConnectionState,
+        ): Boolean = action == ACTION_START && (forceReconnect || currentState !is ConnectionState.Connected)
+
+        fun start(context: Context, forceReconnect: Boolean = false) {
             val intent = Intent(context, ConnectionForegroundService::class.java).apply {
                 action = ACTION_START
+                if (forceReconnect) {
+                    putExtra(EXTRA_FORCE_RECONNECT, true)
+                }
             }
             ContextCompat.startForegroundService(context, intent)
         }

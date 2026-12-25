@@ -13,6 +13,7 @@ import qrcode
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
 from phonelink.security.pairing import PairingBundle
+from phonelink.ui.theme import create_logo_widget
 
 
 def qr_matrix_to_rgb_bytes(
@@ -133,9 +134,14 @@ class PairingWindow(Adw.ApplicationWindow):
         qr_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         qr_box.set_halign(Gtk.Align.CENTER)
 
+        qr_heading_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        qr_heading_row.set_halign(Gtk.Align.CENTER)
+        qr_heading_row.append(create_logo_widget(24))
+
         qr_heading = Gtk.Label(label="Scan with PhoneLink on Android")
         qr_heading.add_css_class("title-3")
-        qr_box.append(qr_heading)
+        qr_heading_row.append(qr_heading)
+        qr_box.append(qr_heading_row)
 
         qr_frame = Gtk.Frame()
         self._qr_picture = Gtk.Picture()

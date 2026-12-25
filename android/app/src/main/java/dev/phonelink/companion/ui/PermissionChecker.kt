@@ -16,6 +16,7 @@ import androidx.core.content.ContextCompat
 import dev.phonelink.companion.input.AccessibilityInputBridge
 import dev.phonelink.companion.input.PhoneLinkAccessibilityService
 import dev.phonelink.companion.security.IdentityStore
+import java.util.Locale
 
 enum class OnboardingStep {
     POST_NOTIFICATIONS,
@@ -63,6 +64,41 @@ data class OnboardingStatus(
 }
 
 object PermissionChecker {
+
+    private val XIAOMI_BRANDS = setOf("xiaomi", "redmi", "poco")
+
+    fun isXiaomiManufacturer(manufacturer: String?, brand: String?): Boolean {
+        val m = manufacturer?.trim()?.lowercase(Locale.ROOT)
+        val b = brand?.trim()?.lowercase(Locale.ROOT)
+        return (m != null && m in XIAOMI_BRANDS) || (b != null && b in XIAOMI_BRANDS)
+    }
+
+    fun isXiaomiDevice(): Boolean = isXiaomiManufacturer(Build.MANUFACTURER, Build.BRAND)
+
+    fun hasAnyRestrictedPermission(status: OnboardingStatus): Boolean =
+        status.notificationAccess ||
+            status.accessibilityEnabled ||
+            status.smsPermissionGranted ||
+            status.callsPermissionGranted
+
+    fun activeFeatureCount(status: OnboardingStatus): Int {
+        var count = 0
+        if (status.notificationAccess) count++
+        if (status.dndAccess) count++
+        if (status.accessibilityEnabled) count++
+        if (status.photoPermissionState != PhotoPermissionState.DENIED) count++
+        if (status.smsPermissionGranted) count++
+        if (status.callsPermissionGranted) count++
+        return count
+    }
+
+    fun shouldShowRestrictedBanner(
+        status: OnboardingStatus,
+        dismissed: Boolean,
+    ): Boolean = !dismissed && !hasAnyRestrictedPermission(status)
+
+    fun shouldShowPostNotificationsBanner(status: OnboardingStatus): Boolean =
+        !status.postNotifications
 
     fun check(
         context: Context,

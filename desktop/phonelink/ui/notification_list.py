@@ -52,7 +52,7 @@ class NotificationList(Gtk.Box):
         header.append(heading)
 
         self._filter_button = Gtk.Button(
-            icon_name="funnel-symbolic",
+            icon_name="preferences-other-symbolic",
             tooltip_text="Notification Filter",
         )
         self._filter_button.add_css_class("flat")
@@ -76,7 +76,7 @@ class NotificationList(Gtk.Box):
         self._stack.set_hexpand(True)
 
         self._empty_page = Adw.StatusPage(
-            icon_name="notifications-symbolic",
+            icon_name="preferences-system-notifications-symbolic",
             title="No Notifications",
             description="Notifications from your phone will appear here.",
         )
@@ -130,7 +130,11 @@ class NotificationList(Gtk.Box):
         # Top row: app icon + app name + time + dismiss button
         top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
 
-        app_img = make_app_image(icon_bytes, pixel_size=20, fallback_icon="notifications-symbolic")
+        app_img = make_app_image(
+            icon_bytes,
+            pixel_size=20,
+            fallback_icon="preferences-system-notifications-symbolic",
+        )
         app_img.set_valign(Gtk.Align.CENTER)
         top_row.append(app_img)
 

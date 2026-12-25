@@ -358,7 +358,7 @@ class CallsView(Gtk.Box):
         self._permission_page.set_icon_name("dialog-warning-symbolic")
         self._permission_page.set_title("Call Log Permission Required")
         self._permission_page.set_description(
-            "On Xiaomi HyperOS 3, open App info → Restricted settings → Allow restricted settings, "
+            "On sideloaded installs, open App info → ⋮ → Allow restricted settings, "
             "then grant Phone and Call Log permissions in the PhoneLink Android app."
         )
         perm_refresh = Gtk.Button(label="Refresh")

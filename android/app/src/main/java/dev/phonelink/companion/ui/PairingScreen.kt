@@ -2,6 +2,7 @@ package dev.phonelink.companion.ui
 
 import android.Manifest
 import android.content.pm.PackageManager
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
@@ -70,7 +71,7 @@ import kotlinx.coroutines.withContext
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
-private enum class PairingMode {
+enum class PairingMode {
     QR,
     MANUAL,
 }
@@ -86,11 +87,13 @@ fun PairingScreen(
     onPaired: () -> Unit,
     onBackToOnboarding: () -> Unit,
     modifier: Modifier = Modifier,
+    initialMode: PairingMode = PairingMode.QR,
+    backLabel: String = "Back",
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var mode by rememberSaveable { mutableStateOf(PairingMode.QR) }
+    var mode by rememberSaveable { mutableStateOf(initialMode) }
     var isPairing by remember { mutableStateOf(false) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
@@ -111,6 +114,8 @@ fun PairingScreen(
     }
 
     val isProcessingQr = remember { AtomicBoolean(false) }
+
+    BackHandler(enabled = !isPairing) { onBackToOnboarding() }
 
     // Manual pairing state
     var ipInput by rememberSaveable { mutableStateOf("") }
@@ -196,7 +201,7 @@ fun PairingScreen(
                 fontWeight = FontWeight.SemiBold,
             )
             TextButton(onClick = onBackToOnboarding, enabled = !isPairing) {
-                Text("Setup")
+                Text(backLabel)
             }
         }
 
