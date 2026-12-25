@@ -4,6 +4,7 @@ import dev.phonelink.companion.calls.CallCursor
 import dev.phonelink.companion.calls.CallLogRow
 import dev.phonelink.companion.calls.CallStateTracker
 import dev.phonelink.companion.calls.ParsedCallCursor
+import dev.phonelink.companion.calls.checkCallActionPrecondition
 import dev.phonelink.companion.calls.mapAndroidCallType
 import dev.phonelink.companion.calls.paginateCallLogRows
 import dev.phonelink.companion.protocol.CallLogEntryPayload
@@ -280,5 +281,60 @@ class CallStateTrackerAndLogTest {
         val reset = tracker.reset()
         assertEquals(CallStatePayload.IDLE, reset)
         assertFalse(tracker.isRingingOrActive())
+    }
+
+    @Test
+    fun callActionPreconditionChecksAnswerCallsPermissionBeforeState() {
+        for (action in listOf("answer", "decline", "hangup")) {
+            val deniedIdle = checkCallActionPrecondition(
+                action = action,
+                hasAnswerCallsPermission = false,
+                currentCallState = "idle",
+            )
+            assertEquals(false, deniedIdle?.accepted)
+            assertEquals("permission_denied", deniedIdle?.reason)
+            assertEquals(action, deniedIdle?.action)
+        }
+
+        val answerWhenActive = checkCallActionPrecondition(
+            action = "answer",
+            hasAnswerCallsPermission = true,
+            currentCallState = "active",
+        )
+        assertEquals(false, answerWhenActive?.accepted)
+        assertEquals("no_active_call", answerWhenActive?.reason)
+
+        assertNull(
+            checkCallActionPrecondition(
+                action = "answer",
+                hasAnswerCallsPermission = true,
+                currentCallState = "ringing",
+            ),
+        )
+
+        for (action in listOf("decline", "hangup")) {
+            val idle = checkCallActionPrecondition(
+                action = action,
+                hasAnswerCallsPermission = true,
+                currentCallState = "idle",
+            )
+            assertEquals(false, idle?.accepted)
+            assertEquals("no_active_call", idle?.reason)
+
+            assertNull(
+                checkCallActionPrecondition(
+                    action = action,
+                    hasAnswerCallsPermission = true,
+                    currentCallState = "active",
+                ),
+            )
+            assertNull(
+                checkCallActionPrecondition(
+                    action = action,
+                    hasAnswerCallsPermission = true,
+                    currentCallState = "ringing",
+                ),
+            )
+        }
     }
 }

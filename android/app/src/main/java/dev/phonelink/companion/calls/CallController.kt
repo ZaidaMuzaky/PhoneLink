@@ -25,6 +25,24 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
+internal fun checkCallActionPrecondition(
+    action: String,
+    hasAnswerCallsPermission: Boolean,
+    currentCallState: String,
+): CallActionResultPayload? = when (action) {
+    "answer" -> when {
+        !hasAnswerCallsPermission -> CallActionResultPayload("answer", false, "permission_denied")
+        currentCallState != "ringing" -> CallActionResultPayload("answer", false, "no_active_call")
+        else -> null
+    }
+    "decline", "hangup" -> when {
+        !hasAnswerCallsPermission -> CallActionResultPayload(action, false, "permission_denied")
+        currentCallState == "idle" -> CallActionResultPayload(action, false, "no_active_call")
+        else -> null
+    }
+    else -> null
+}
+
 /**
  * Coordinates Android call state observation and non-default-dialer call actions
  * (`answer`, `decline`, `hangup`, `mute`, `unmute`, `dial`).
@@ -45,6 +63,7 @@ class CallController(
     val callState: StateFlow<CallStatePayload> = _callState.asStateFlow()
 
     private val registrationLock = Any()
+    private val emitLock = Any()
     private var telephonyCallbackRegistered = false
     private var phoneStateReceiverRegistered = false
     private var telephonyCallback: TelephonyCallback? = null
@@ -87,7 +106,8 @@ class CallController(
             phoneStateReceiver = null
             phoneStateReceiverRegistered = false
         }
-        emitState(tracker.reset())
+        tracker.reset()
+        emitLatest()
     }
 
     fun refreshAudioFlags() {
@@ -96,7 +116,8 @@ class CallController(
             runCatching { it.isMicrophoneMute }.getOrDefault(false)
         } ?: false
         val btHfpActive = audioManager?.let(::detectBtHfpActive) ?: false
-        emitState(tracker.updateMuteAndBt(muted = muted, btHfpActive = btHfpActive))
+        tracker.updateMuteAndBt(muted = muted, btHfpActive = btHfpActive)
+        emitLatest()
     }
 
     fun handleAction(req: CallActionPayload): CallActionResultPayload {
@@ -120,13 +141,11 @@ class CallController(
     }
 
     private fun handleAnswer(): CallActionResultPayload {
-        if (tracker.currentState().state != "ringing") {
-            return CallActionResultPayload(
-                action = "answer",
-                accepted = false,
-                reason = "no_active_call",
-            )
-        }
+        checkCallActionPrecondition(
+            action = "answer",
+            hasAnswerCallsPermission = hasAnswerPhoneCallsPermission(),
+            currentCallState = tracker.currentState().state,
+        )?.let { return it }
         val telecom = appContext.getSystemService(TelecomManager::class.java)
             ?: return CallActionResultPayload("answer", false, "error")
         return try {
@@ -141,13 +160,11 @@ class CallController(
     }
 
     private fun handleEndCall(action: String): CallActionResultPayload {
-        if (!tracker.isRingingOrActive()) {
-            return CallActionResultPayload(
-                action = action,
-                accepted = false,
-                reason = "no_active_call",
-            )
-        }
+        checkCallActionPrecondition(
+            action = action,
+            hasAnswerCallsPermission = hasAnswerPhoneCallsPermission(),
+            currentCallState = tracker.currentState().state,
+        )?.let { return it }
         val telecom = appContext.getSystemService(TelecomManager::class.java)
             ?: return CallActionResultPayload(action, false, "error")
         return try {
@@ -164,6 +181,12 @@ class CallController(
             CallActionResultPayload(action, false, "error")
         }
     }
+
+    private fun hasAnswerPhoneCallsPermission(): Boolean =
+        ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.ANSWER_PHONE_CALLS,
+        ) == PackageManager.PERMISSION_GRANTED
 
     private fun handleMute(action: String): CallActionResultPayload {
         val audioManager = appContext.getSystemService(AudioManager::class.java)
@@ -202,16 +225,18 @@ class CallController(
         val displayName = runCatching { displayNameLookup(req.number).trim() }.getOrDefault("")
         val previous = tracker.currentState()
         val dialing = tracker.recordDesktopDial(req.number, displayName)
-        emitState(dialing)
+        emitLatest()
 
         return try {
             telecom.placeCall(uri, extras)
             CallActionResultPayload("dial", true, "ok")
         } catch (_: SecurityException) {
-            emitState(tracker.rollbackDesktopDial(dialing.callId, previous))
+            tracker.rollbackDesktopDial(dialing.callId, previous)
+            emitLatest()
             CallActionResultPayload("dial", false, "permission_denied")
         } catch (_: Exception) {
-            emitState(tracker.rollbackDesktopDial(dialing.callId, previous))
+            tracker.rollbackDesktopDial(dialing.callId, previous)
+            emitLatest()
             CallActionResultPayload("dial", false, "error")
         }
     }
@@ -229,12 +254,12 @@ class CallController(
                 }
                 @Suppress("DEPRECATION")
                 val incomingNumber = intent.getStringExtra(TelephonyManager.EXTRA_INCOMING_NUMBER)
-                val next = tracker.onTelephonyStateChanged(
+                tracker.onTelephonyStateChanged(
                     telephonyState = mappedState,
                     incomingNumber = incomingNumber,
                     displayNameLookup = displayNameLookup,
                 )
-                emitState(next)
+                emitLatest()
                 refreshAudioFlags()
             }
         }
@@ -268,12 +293,12 @@ class CallController(
                     TelephonyManager.CALL_STATE_OFFHOOK -> CallStateTracker.STATE_OFFHOOK
                     else -> return
                 }
-                val next = tracker.onTelephonyStateChanged(
+                tracker.onTelephonyStateChanged(
                     telephonyState = mappedState,
                     incomingNumber = null,
                     displayNameLookup = displayNameLookup,
                 )
-                emitState(next)
+                emitLatest()
                 refreshAudioFlags()
             }
         }
@@ -332,8 +357,11 @@ class CallController(
         }
     }.getOrDefault(false)
 
-    private fun emitState(next: CallStatePayload) {
-        _callState.value = next
-        NotificationBridge.setCallRingingOrActive(tracker.isRingingOrActive())
+    private fun emitLatest() {
+        synchronized(emitLock) {
+            val latest = tracker.currentState()
+            _callState.value = latest
+            NotificationBridge.setCallRingingOrActive(latest.state != "idle")
+        }
     }
 }
