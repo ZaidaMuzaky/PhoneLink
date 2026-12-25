@@ -6,6 +6,7 @@ import dev.phonelink.companion.notifications.RawNotificationData
 import dev.phonelink.companion.notifications.SELF_PACKAGE
 import dev.phonelink.companion.notifications.buildBoundedNotificationAppsPayload
 import dev.phonelink.companion.notifications.shouldRequestNotificationRebind
+import dev.phonelink.companion.notifications.shouldSuppressCallNotification
 import dev.phonelink.companion.notifications.shouldSuppressPostedSmsNotification
 import dev.phonelink.companion.sms.SmsNotificationDeduper
 import dev.phonelink.companion.protocol.AppFilterEntryPayload
@@ -32,6 +33,7 @@ class NotificationFilterAndMapperTest {
         isGroupSummary: Boolean = false,
         canReply: Boolean = true,
         replyLabel: String = "Reply",
+        category: String = "",
     ): RawNotificationData = RawNotificationData(
         key = key,
         packageName = packageName,
@@ -44,6 +46,7 @@ class NotificationFilterAndMapperTest {
         isGroupSummary = isGroupSummary,
         canReply = canReply,
         replyLabel = replyLabel,
+        category = category,
     )
 
     private fun syntheticPngBase64(rawSizeBytes: Int): String {
@@ -296,6 +299,89 @@ class NotificationFilterAndMapperTest {
                 hasSmsPermission = true,
                 defaultSmsPackage = smsPkg,
                 smsDeduper = deduper,
+            ),
+        )
+    }
+
+    @Test
+    fun callNotificationDedupSuppressesOnlyActiveCallCategoryAndNeverMissedCalls() {
+        val policy = NotificationFilterPolicy(defaultAllow = true)
+        val dialerPkg = "com.android.dialer"
+
+        val ongoingCall = sampleRaw(
+            key = "0|$dialerPkg|10|call|1001",
+            packageName = dialerPkg,
+            title = "Alice",
+            body = "Incoming call",
+            ongoing = true,
+            clearable = true,
+            category = "call",
+        )
+        assertTrue(
+            shouldSuppressCallNotification(
+                raw = ongoingCall,
+                policy = policy,
+                callsSyncActive = true,
+                hasPhonePermission = true,
+                isCallRingingOrActive = true,
+            ),
+        )
+        assertFalse(
+            shouldSuppressCallNotification(
+                raw = ongoingCall,
+                policy = policy,
+                callsSyncActive = true,
+                hasPhonePermission = true,
+                isCallRingingOrActive = false,
+            ),
+        )
+        assertFalse(
+            shouldSuppressCallNotification(
+                raw = ongoingCall,
+                policy = policy,
+                callsSyncActive = true,
+                hasPhonePermission = false,
+                isCallRingingOrActive = true,
+            ),
+        )
+        assertFalse(
+            shouldSuppressCallNotification(
+                raw = ongoingCall,
+                policy = policy,
+                callsSyncActive = false,
+                hasPhonePermission = true,
+                isCallRingingOrActive = true,
+            ),
+        )
+
+        val missedCall = sampleRaw(
+            key = "0|$dialerPkg|11|missed|1001",
+            packageName = dialerPkg,
+            title = "Missed call",
+            body = "Alice",
+            ongoing = false,
+            clearable = true,
+            category = "missed_call",
+        )
+        assertFalse(
+            shouldSuppressCallNotification(
+                raw = missedCall,
+                policy = policy,
+                callsSyncActive = true,
+                hasPhonePermission = true,
+                isCallRingingOrActive = true,
+            ),
+        )
+
+        val groupSummaryCall = ongoingCall.copy(isGroupSummary = true)
+        assertFalse(NotificationMapper.shouldInclude(groupSummaryCall, policy))
+        assertFalse(
+            shouldSuppressCallNotification(
+                raw = groupSummaryCall,
+                policy = policy,
+                callsSyncActive = true,
+                hasPhonePermission = true,
+                isCallRingingOrActive = true,
             ),
         )
     }

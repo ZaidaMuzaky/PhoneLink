@@ -42,6 +42,8 @@ data class OnboardingStatus(
     val photoPermissionState: PhotoPermissionState = PhotoPermissionState.DENIED,
     val smsPermissionGranted: Boolean = false,
     val contactsPermissionGranted: Boolean = false,
+    val callsPermissionGranted: Boolean = false,
+    val phoneStatePermissionGranted: Boolean = false,
 ) {
     /**
      * Phase 1 pairing only requires POST_NOTIFICATIONS so that the connectedDevice
@@ -90,6 +92,8 @@ object PermissionChecker {
         val photoPermissionState = checkPhotoPermission(context)
         val smsPermissionGranted = checkSmsPermission(context)
         val contactsPermissionGranted = checkContactsPermission(context)
+        val phoneStatePermissionGranted = checkPhoneStatePermission(context)
+        val callsPermissionGranted = checkCallsPermission(context)
 
         return OnboardingStatus(
             postNotifications = postNotifications,
@@ -101,6 +105,8 @@ object PermissionChecker {
             photoPermissionState = photoPermissionState,
             smsPermissionGranted = smsPermissionGranted,
             contactsPermissionGranted = contactsPermissionGranted,
+            callsPermissionGranted = callsPermissionGranted,
+            phoneStatePermissionGranted = phoneStatePermissionGranted,
         )
     }
 
@@ -178,6 +184,37 @@ object PermissionChecker {
         ) == PackageManager.PERMISSION_GRANTED
 
     fun shouldNotifySmsPermissionChange(
+        previous: Boolean,
+        current: Boolean,
+    ): Boolean = previous != current
+
+    fun checkPhoneStatePermission(context: Context): Boolean =
+        ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_PHONE_STATE,
+        ) == PackageManager.PERMISSION_GRANTED
+
+    fun checkCallLogPermission(context: Context): Boolean =
+        ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_CALL_LOG,
+        ) == PackageManager.PERMISSION_GRANTED
+
+    fun checkCallsPermission(context: Context): Boolean {
+        val phoneStateGranted = checkPhoneStatePermission(context)
+        val callLogGranted = checkCallLogPermission(context)
+        val callPhoneGranted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CALL_PHONE,
+        ) == PackageManager.PERMISSION_GRANTED
+        val answerCallsGranted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.ANSWER_PHONE_CALLS,
+        ) == PackageManager.PERMISSION_GRANTED
+        return phoneStateGranted && callLogGranted && callPhoneGranted && answerCallsGranted
+    }
+
+    fun shouldNotifyCallsPermissionChange(
         previous: Boolean,
         current: Boolean,
     ): Boolean = previous != current

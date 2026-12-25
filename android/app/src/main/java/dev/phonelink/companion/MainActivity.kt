@@ -76,6 +76,8 @@ private enum class AppScreen {
 class MainActivity : ComponentActivity() {
     private var lastPhotoPermissionState: PhotoPermissionState? = null
     private var lastSmsPermissionGranted: Boolean? = null
+    private var lastCallsPermissionGranted: Boolean? = null
+    private var lastPhoneStatePermissionGranted: Boolean? = null
 
     internal fun syncPhotoPermissionState(forceNotify: Boolean = false) {
         val current = PermissionChecker.checkPhotoPermission(applicationContext)
@@ -104,10 +106,40 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    internal fun syncCallsPermissionState(
+        forceNotify: Boolean = false,
+        // Task 5 wires ConnectionForegroundService.notifyCallsPermissionChanged(applicationContext).
+        onCallsChanged: () -> Unit = {},
+        onSmsChanged: () -> Unit = {
+            ConnectionForegroundService.notifySmsPermissionChanged(applicationContext)
+        },
+    ) {
+        val currentCalls = PermissionChecker.checkCallsPermission(applicationContext)
+        val currentPhoneState = PermissionChecker.checkPhoneStatePermission(applicationContext)
+        val previousCalls = lastCallsPermissionGranted
+        val previousPhoneState = lastPhoneStatePermissionGranted
+        lastCallsPermissionGranted = currentCalls
+        lastPhoneStatePermissionGranted = currentPhoneState
+
+        val callsFlipped = previousCalls != null &&
+            PermissionChecker.shouldNotifyCallsPermissionChange(previousCalls, currentCalls)
+        val phoneStateFlipped = previousPhoneState != null &&
+            PermissionChecker.shouldNotifyCallsPermissionChange(previousPhoneState, currentPhoneState)
+
+        if (forceNotify || callsFlipped || phoneStateFlipped) {
+            onCallsChanged()
+        }
+        if (phoneStateFlipped) {
+            onSmsChanged()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         lastPhotoPermissionState = PermissionChecker.checkPhotoPermission(applicationContext)
         lastSmsPermissionGranted = PermissionChecker.checkSmsPermission(applicationContext)
+        lastCallsPermissionGranted = PermissionChecker.checkCallsPermission(applicationContext)
+        lastPhoneStatePermissionGranted = PermissionChecker.checkPhoneStatePermission(applicationContext)
         val identityStore = IdentityStore(applicationContext)
         runCatching { identityStore.getOrCreateClientIdentity() }
         val controlClient = ControlClient(identityStore)
@@ -120,6 +152,7 @@ class MainActivity : ComponentActivity() {
                         controlClient = controlClient,
                         onPhotoPermissionDialogResult = { syncPhotoPermissionState(forceNotify = true) },
                         onSmsPermissionDialogResult = { syncSmsPermissionState(forceNotify = true) },
+                        onCallsPermissionDialogResult = { syncCallsPermissionState(forceNotify = true) },
                     )
                 }
             }
@@ -131,6 +164,7 @@ class MainActivity : ComponentActivity() {
         NotificationBridge.requestRebindIfNeeded(applicationContext)
         syncPhotoPermissionState(forceNotify = false)
         syncSmsPermissionState(forceNotify = false)
+        syncCallsPermissionState(forceNotify = false)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -172,6 +206,7 @@ private fun PhoneLinkApp(
     controlClient: ControlClient,
     onPhotoPermissionDialogResult: () -> Unit,
     onSmsPermissionDialogResult: () -> Unit,
+    onCallsPermissionDialogResult: () -> Unit = {},
 ) {
     val context = LocalContext.current
     var onboardingStatus by remember {
@@ -218,6 +253,13 @@ private fun PhoneLinkApp(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
     ) { _ ->
         refreshAll()
+    }
+
+    val callsPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions(),
+    ) { _ ->
+        refreshAll()
+        onCallsPermissionDialogResult()
     }
 
     LaunchedEffect(Unit) {
@@ -278,6 +320,16 @@ private fun PhoneLinkApp(
                     onRequestContactsPermission = {
                         contactsPermissionLauncher.launch(
                             arrayOf(Manifest.permission.READ_CONTACTS),
+                        )
+                    },
+                    onRequestCallsPermission = {
+                        callsPermissionLauncher.launch(
+                            arrayOf(
+                                Manifest.permission.READ_PHONE_STATE,
+                                Manifest.permission.READ_CALL_LOG,
+                                Manifest.permission.CALL_PHONE,
+                                Manifest.permission.ANSWER_PHONE_CALLS,
+                            ),
                         )
                     },
                     onBackToDashboard = if (onboardingStatus.paired) {

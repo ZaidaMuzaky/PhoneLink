@@ -15,6 +15,7 @@ data class RawNotificationData(
     val isGroupSummary: Boolean,
     val canReply: Boolean,
     val replyLabel: String,
+    val category: String = "",
 )
 
 object NotificationMapper {

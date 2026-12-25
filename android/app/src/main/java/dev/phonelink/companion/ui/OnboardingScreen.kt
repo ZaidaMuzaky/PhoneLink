@@ -44,6 +44,7 @@ fun OnboardingScreen(
     onRequestPhotoPermission: () -> Unit = {},
     onRequestSmsPermission: () -> Unit = {},
     onRequestContactsPermission: () -> Unit = {},
+    onRequestCallsPermission: () -> Unit = {},
     onBackToDashboard: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
@@ -153,6 +154,15 @@ fun OnboardingScreen(
             isPositive = status.contactsPermissionGranted,
             actionLabel = if (status.contactsPermissionGranted) null else "Grant",
             onAction = onRequestContactsPermission,
+        )
+
+        PermissionStatusCard(
+            title = "Phone & Call Log Access",
+            description = "Enables live call alerts, call log browsing, and call control from your Fedora desktop. Granting Phone access also enables dual-SIM SMS selection. On HyperOS 3 / sideloaded APKs, complete 'Allow Restricted Settings' in App Info first.",
+            badgeText = if (status.callsPermissionGranted) "Granted" else "Not granted",
+            isPositive = status.callsPermissionGranted,
+            actionLabel = if (status.callsPermissionGranted) null else "Grant",
+            onAction = onRequestCallsPermission,
         )
 
         PermissionStatusCard(
