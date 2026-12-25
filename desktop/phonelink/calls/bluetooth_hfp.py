@@ -19,6 +19,9 @@ PIPEWIRE_TELEPHONY_OBJECT_MANAGER_PATH = "/org/pipewire/Telephony"
 PIPEWIRE_AG_IFACE = "org.pipewire.Telephony.AudioGateway1"
 PIPEWIRE_AG_TRANSPORT_IFACE = "org.pipewire.Telephony.AudioGatewayTransport1"
 
+_DBUS_BUS_NAME = "org.freedesktop.DBus"
+_DBUS_OBJECT_PATH = "/org/freedesktop/DBus"
+_DBUS_IFACE = "org.freedesktop.DBus"
 _OBJECT_MANAGER_IFACE = "org.freedesktop.DBus.ObjectManager"
 _PROPERTIES_IFACE = "org.freedesktop.DBus.Properties"
 _ACTIVE_TRANSPORT_STATES = frozenset({"active", "streaming"})
@@ -431,18 +434,40 @@ class BluetoothHfpMonitor:
                 return
             self._handle_properties_changed(kind, object_path, parameters)
 
-        for iface_name, member, obj_path, handler in (
-            (_OBJECT_MANAGER_IFACE, "InterfacesAdded", manager_path, _on_added),
-            (_OBJECT_MANAGER_IFACE, "InterfacesRemoved", manager_path, _on_removed),
-            (_PROPERTIES_IFACE, "PropertiesChanged", None, _on_props_changed),
+        def _on_name_owner_changed(
+            _conn: Any,
+            _sender: str | None,
+            _path: str,
+            _iface: str,
+            _member: str,
+            parameters: Any,
+        ) -> None:
+            if not self._started or gen != self._generation:
+                return
+            unpacked = _unpack_value(parameters)
+            if not isinstance(unpacked, (tuple, list)) or len(unpacked) < 3:
+                return
+            name, _old_owner, new_owner = unpacked[0], unpacked[1], unpacked[2]
+            if str(name) != bus_name:
+                return
+            self._target_objects(kind).clear()
+            self._recompute_and_notify()
+            if str(new_owner or ""):
+                self._fetch_managed_objects(kind, bus, gen, bus_name, manager_path, call_flags)
+
+        for sender_name, iface_name, member, obj_path, arg0, handler in (
+            (bus_name, _OBJECT_MANAGER_IFACE, "InterfacesAdded", manager_path, None, _on_added),
+            (bus_name, _OBJECT_MANAGER_IFACE, "InterfacesRemoved", manager_path, None, _on_removed),
+            (bus_name, _PROPERTIES_IFACE, "PropertiesChanged", None, None, _on_props_changed),
+            (_DBUS_BUS_NAME, _DBUS_IFACE, "NameOwnerChanged", _DBUS_OBJECT_PATH, bus_name, _on_name_owner_changed),
         ):
             try:
                 sub_id = bus.signal_subscribe(
-                    bus_name,
+                    sender_name,
                     iface_name,
                     member,
                     obj_path,
-                    None,
+                    arg0,
                     signal_flags,
                     handler,
                 )
@@ -450,10 +475,24 @@ class BluetoothHfpMonitor:
             except Exception as exc:
                 _LOGGER.debug("Failed subscribing to %s.%s on %s: %s", iface_name, member, kind, exc)
 
+        self._fetch_managed_objects(kind, bus, gen, bus_name, manager_path, call_flags)
+
+    def _fetch_managed_objects(
+        self,
+        kind: str,
+        bus: Any,
+        gen: int,
+        bus_name: str,
+        manager_path: str,
+        call_flags: Any,
+    ) -> None:
+        if not self._started or gen != self._generation or bus is None:
+            return
+
         def _on_managed_objects(conn: Any, result: Any) -> None:
             if not self._started or gen != self._generation:
                 return
-            target = self._telephony_objects if kind == "session" else self._bluez_objects
+            target = self._target_objects(kind)
             try:
                 reply = conn.call_finish(result)
                 unpacked = _unpack_value(reply)
@@ -489,7 +528,7 @@ class BluetoothHfpMonitor:
             )
         except Exception as exc:
             _LOGGER.debug("Failed invoking %s GetManagedObjects: %s", bus_name, exc)
-            target = self._telephony_objects if kind == "session" else self._bluez_objects
+            target = self._target_objects(kind)
             target.clear()
             self._recompute_and_notify()
 

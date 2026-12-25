@@ -89,6 +89,9 @@ class _FakeDBusConnection:
                 continue
             if sub["object_path"] is not None and sub["object_path"] != object_path:
                 continue
+            if sub["arg0"] is not None:
+                if not isinstance(parameters, (tuple, list)) or not parameters or parameters[0] != sub["arg0"]:
+                    continue
             sub["callback"](self, sender, object_path, interface_name, member, _FakeVariant(parameters))
 
     def call(
@@ -557,4 +560,123 @@ def test_monitor_ignores_stray_properties_changed_on_unknown_or_removed_gateway(
     assert mon.status == HfpAudioStatus()
     assert mon.status.dtmf_supported is False
     assert updates == []
+
+
+def test_monitor_name_owner_changed_clears_stale_state_and_reloads_on_restart():
+    updates: list[HfpAudioStatus] = []
+    session_bus = _FakeDBusConnection(
+        managed_objects={
+            "/org/pipewire/Telephony/ag1": _pipewire_ag("FC:D9:08:74:6D:8C", transport_state="active", codec=2),
+        }
+    )
+    system_bus = _FakeDBusConnection(
+        managed_objects={
+            "/org/bluez/hci0/dev_FC_D9": _bluez_device("FC:D9:08:74:6D:8C", "Xiaomi 12"),
+        }
+    )
+    mon = BluetoothHfpMonitor(
+        on_status_changed=updates.append,
+        session_bus=session_bus,
+        system_bus=system_bus,
+    )
+    mon.start()
+    assert mon.status.dtmf_supported is True
+    assert mon.status.hfp_available is True
+    assert mon.status.sco_active is True
+
+    # Verify NameOwnerChanged subscriptions match org.freedesktop.DBus contract.
+    session_noc = [
+        sub for sub in session_bus.subscriptions.values()
+        if sub["member"] == "NameOwnerChanged"
+    ]
+    assert len(session_noc) == 1
+    assert session_noc[0]["sender"] == "org.freedesktop.DBus"
+    assert session_noc[0]["interface_name"] == "org.freedesktop.DBus"
+    assert session_noc[0]["object_path"] == "/org/freedesktop/DBus"
+    assert session_noc[0]["arg0"] == PIPEWIRE_TELEPHONY_BUS_NAME
+
+    system_noc = [
+        sub for sub in system_bus.subscriptions.values()
+        if sub["member"] == "NameOwnerChanged"
+    ]
+    assert len(system_noc) == 1
+    assert system_noc[0]["sender"] == "org.freedesktop.DBus"
+    assert system_noc[0]["interface_name"] == "org.freedesktop.DBus"
+    assert system_noc[0]["object_path"] == "/org/freedesktop/DBus"
+    assert system_noc[0]["arg0"] == BLUEZ_BUS_NAME
+
+    # Unrelated bus name owner change must be ignored.
+    session_bus.emit_signal(
+        "org.freedesktop.DBus",
+        "org.freedesktop.DBus",
+        "NameOwnerChanged",
+        "/org/freedesktop/DBus",
+        ("org.example.Unrelated", ":1.10", ""),
+    )
+    assert mon.status.dtmf_supported is True
+
+    # wireplumber exits: clears stale AudioGateway1 immediately, falls back to BlueZ-only.
+    session_bus.managed_objects = {}
+    session_bus.emit_signal(
+        "org.freedesktop.DBus",
+        "org.freedesktop.DBus",
+        "NameOwnerChanged",
+        "/org/freedesktop/DBus",
+        (PIPEWIRE_TELEPHONY_BUS_NAME, ":1.42", ""),
+    )
+    assert mon.status.dtmf_supported is False
+    assert mon.status.hfp_available is False
+    assert mon.status.sco_active is False
+    assert mon.status.bt_connected is True
+    assert mon.status.status_label == "BT Audio Connected"
+
+    # wireplumber restarts with a fresh owner and new AudioGateway1 object path.
+    session_bus.managed_objects = {
+        "/org/pipewire/Telephony/ag2": _pipewire_ag("FC:D9:08:74:6D:8C", transport_state="idle", codec=0),
+    }
+    session_bus.emit_signal(
+        "org.freedesktop.DBus",
+        "org.freedesktop.DBus",
+        "NameOwnerChanged",
+        "/org/freedesktop/DBus",
+        (PIPEWIRE_TELEPHONY_BUS_NAME, "", ":1.99"),
+    )
+    assert mon.status.hfp_available is True
+    assert mon.status.dtmf_supported is True
+    assert mon.status.sco_active is False
+    assert mon.status.gateway_path == "/org/pipewire/Telephony/ag2"
+
+    # bluez restarts: clears stale BlueZ state and reloads cleanly with fresh device alias.
+    system_bus.managed_objects = {}
+    system_bus.emit_signal(
+        "org.freedesktop.DBus",
+        "org.freedesktop.DBus",
+        "NameOwnerChanged",
+        "/org/freedesktop/DBus",
+        (BLUEZ_BUS_NAME, ":1.5", ""),
+    )
+    assert mon.status.device_name == "FC:D9:08:74:6D:8C"
+    assert mon.status.hfp_available is True
+
+    system_bus.managed_objects = {
+        "/org/bluez/hci0/dev_FC_D9": _bluez_device(
+            "FC:D9:08:74:6D:8C",
+            "Xiaomi 12",
+            alias="Xiaomi 12 Pro",
+        ),
+    }
+    system_bus.emit_signal(
+        "org.freedesktop.DBus",
+        "org.freedesktop.DBus",
+        "NameOwnerChanged",
+        "/org/freedesktop/DBus",
+        (BLUEZ_BUS_NAME, "", ":1.77"),
+    )
+    assert mon.status.device_name == "Xiaomi 12 Pro"
+    assert mon.status.hfp_available is True
+
+    # Direct stop unsubscribes NameOwnerChanged too.
+    mon.stop()
+    assert session_bus.subscriptions == {}
+    assert system_bus.subscriptions == {}
 

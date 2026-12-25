@@ -1810,14 +1810,12 @@ class PhoneLinkApp(Adw.Application):
             if self._main_window is not None:
                 self._main_window.show_toast("Invalid call action")
             return
-        if action == "dial":
-            dial_events = self._store.set_transient_dialing(number)
-            self._apply_store_events(dial_events)
         sent = self.send_control_safe(msg)
-        if not sent:
-            if action == "dial" and self._store.call_state.call_id == "pending-dial":
-                revert_events = self._store.clear_transient_dialing()
-                self._apply_store_events(revert_events)
+        if sent:
+            if action == "dial":
+                dial_events = self._store.set_transient_dialing(number)
+                self._apply_store_events(dial_events)
+        else:
             if self._main_window is not None:
                 self._main_window.show_toast("Connect to phone first")
 
@@ -2157,6 +2155,10 @@ class PhoneLinkApp(Adw.Application):
         self._reset_photos_state()
         self._reset_sms_state()
         self._reset_calls_state()
+        try:
+            self._notifications.withdraw_incoming_call()
+        except Exception:
+            logger.debug("Failed to withdraw incoming call notification during shutdown")
         try:
             self._bt_hfp.stop()
         except Exception:

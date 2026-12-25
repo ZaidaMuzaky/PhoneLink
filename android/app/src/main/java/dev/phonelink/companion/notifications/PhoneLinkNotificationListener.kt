@@ -148,6 +148,14 @@ object NotificationBridge {
         }
     }
 
+    private fun removeForwarded(key: String) {
+        if (key.isNotBlank() && forwardedKeys.remove(key)) {
+            lastSentByKey.remove(key)
+            replyActions.remove(key)
+            _events.tryEmit(NotificationBridgeEvent.Removed(key))
+        }
+    }
+
     internal fun handleNotificationPosted(
         sbn: StatusBarNotification?,
         filterStore: NotificationFilterStore,
@@ -160,11 +168,7 @@ object NotificationBridge {
         val policy = filterStore.policy.value
 
         if (!NotificationMapper.shouldInclude(raw, policy)) {
-            if (raw.key.isNotBlank() && forwardedKeys.remove(raw.key)) {
-                lastSentByKey.remove(raw.key)
-                replyActions.remove(raw.key)
-                _events.tryEmit(NotificationBridgeEvent.Removed(raw.key))
-            }
+            removeForwarded(raw.key)
             return
         }
 
@@ -180,6 +184,7 @@ object NotificationBridge {
                 isCallRingingOrActive = true,
             )
         ) {
+            removeForwarded(raw.key)
             return
         }
 

@@ -951,16 +951,59 @@ def test_dial_transient_state_and_rejection_revert():
         assert app._store.call_state.call_id == "real-call-9"
         assert len(win.toasts) == 1
 
-        # 4. send_control_safe=False reverts pending-dial immediately and shows toast.
+        # 4. send_control_safe=False does not flash dialing and shows toast.
         asyncio.run(app._on_message(build_call_state(state="idle")))
         _drain_idle(local_idle)
         win.toasts.clear()
+        win.call_state_updates.clear()
         server.sent_messages.clear()
         app._connected = False
         app._on_call_action_from_ui("dial", "+15559998888", "", -1)
         assert server.sent_messages == []
         assert app._store.call_state == CallState.idle()
+        assert win.call_state_updates == []
         assert len(win.toasts) == 1
+
+
+def test_do_shutdown_withdraws_active_incoming_call_notification():
+    with _make_app() as (app_mod, app, _win, _server, spy_notifs, local_idle, _timers, _cancelled):
+        orig_adw = app_mod.Adw
+        orig_hold = app.hold
+        orig_bt_cls = app_mod.BluetoothHfpMonitor
+        app_mod.Adw = types.SimpleNamespace(  # type: ignore[assignment]
+            Application=types.SimpleNamespace(
+                do_startup=lambda _self: None,
+                do_shutdown=lambda _self: None,
+            )
+        )
+        app.hold = lambda: None  # type: ignore[method-assign]
+        app_mod.BluetoothHfpMonitor = _FakeBtHfpMonitor  # type: ignore[attr-defined]
+
+        try:
+            asyncio.run(
+                app._on_message(
+                    build_call_state(
+                        state="ringing",
+                        call_id="call-shutdown",
+                        number="+15551234567",
+                        display_name="Alice",
+                        direction="incoming",
+                        started_at_ms=0,
+                        muted=False,
+                        bt_hfp_active=False,
+                    )
+                )
+            )
+            _drain_idle(local_idle)
+            assert len(spy_notifs.incoming_calls) == 1
+            assert spy_notifs.withdrawn_calls == 0
+
+            app.do_shutdown()
+            assert spy_notifs.withdrawn_calls == 1
+        finally:
+            app_mod.Adw = orig_adw
+            app.hold = orig_hold  # type: ignore[method-assign]
+            app_mod.BluetoothHfpMonitor = orig_bt_cls  # type: ignore[attr-defined]
 
 
 def test_send_dtmf_routes_to_bt_hfp_and_toasts_on_failure_without_double_toast():

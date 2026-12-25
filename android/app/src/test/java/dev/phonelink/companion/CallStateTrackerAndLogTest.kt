@@ -7,6 +7,7 @@ import dev.phonelink.companion.calls.ParsedCallCursor
 import dev.phonelink.companion.calls.checkCallActionPrecondition
 import dev.phonelink.companion.calls.mapAndroidCallType
 import dev.phonelink.companion.calls.paginateCallLogRows
+import dev.phonelink.companion.calls.resolveSubId
 import dev.phonelink.companion.protocol.CallLogEntryPayload
 import dev.phonelink.companion.protocol.CallStatePayload
 import dev.phonelink.companion.protocol.Phase3Plan2Limits
@@ -336,5 +337,22 @@ class CallStateTrackerAndLogTest {
                 ),
             )
         }
+    }
+
+    @Test
+    fun resolveSubIdRejectsUnmatchedNumericPhoneAccountIds() {
+        val subIdMap = mapOf(
+            "1" to 1,
+            "8901260123456789012f" to 2,
+        )
+        assertEquals(1, resolveSubId("1", subIdMap))
+        assertEquals(2, resolveSubId("8901260123456789012F", subIdMap))
+        assertEquals(2, resolveSubId("prefix-8901260123456789012f-suffix", subIdMap))
+
+        // Numeric non-subscription account IDs not present in subIdMap must return -1.
+        assertEquals(-1, resolveSubId("12345", subIdMap))
+        assertEquals(-1, resolveSubId("0", subIdMap))
+        assertEquals(-1, resolveSubId("99", emptyMap()))
+        assertEquals(-1, resolveSubId("   ", subIdMap))
     }
 }

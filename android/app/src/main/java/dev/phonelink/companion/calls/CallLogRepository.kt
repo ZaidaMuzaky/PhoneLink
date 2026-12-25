@@ -76,6 +76,18 @@ fun paginateCallLogRows(
     return Triple(page.map { it.entry }, nextCursor, hasMore)
 }
 
+internal fun resolveSubId(accountId: String, subIdMap: Map<String, Int>): Int {
+    val trimmed = accountId.trim()
+    if (trimmed.isEmpty()) return -1
+    subIdMap[trimmed.lowercase()]?.let { return it }
+    if (trimmed.length >= 10) {
+        subIdMap.entries.firstOrNull { (key, _) ->
+            key.length >= 10 && (trimmed.contains(key, ignoreCase = true) || key.contains(trimmed, ignoreCase = true))
+        }?.value?.let { return it }
+    }
+    return -1
+}
+
 class CallLogRepository(
     private val context: Context,
     private val displayNameLookup: (String) -> String = { "" },
@@ -308,18 +320,6 @@ class CallLogRepository(
         } catch (_: Exception) {
             emptyMap()
         }
-    }
-
-    private fun resolveSubId(accountId: String, subIdMap: Map<String, Int>): Int {
-        val trimmed = accountId.trim()
-        if (trimmed.isEmpty()) return -1
-        subIdMap[trimmed.lowercase()]?.let { return it }
-        if (trimmed.length >= 10) {
-            subIdMap.entries.firstOrNull { (key, _) ->
-                key.length >= 10 && (trimmed.contains(key, ignoreCase = true) || key.contains(trimmed, ignoreCase = true))
-            }?.value?.let { return it }
-        }
-        return trimmed.toIntOrNull()?.takeIf { it >= 0 } ?: -1
     }
 
     companion object {
