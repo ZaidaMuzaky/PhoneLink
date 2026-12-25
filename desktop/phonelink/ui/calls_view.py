@@ -645,6 +645,10 @@ class CallsView(Gtk.Box):
         self._update_call_banner()
         self._update_keypad_mode()
         self._update_call_button_sensitivity()
+        for entry in self._call_log_entries:
+            btn = self._call_log_buttons.get(entry.entry_id)
+            if btn is not None:
+                btn.set_sensitive(self._connected and bool(entry.number.strip()))
 
         if not self._connected:
             self._load_more_button.set_visible(False)

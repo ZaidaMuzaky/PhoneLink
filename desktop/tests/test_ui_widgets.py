@@ -1751,14 +1751,17 @@ def test_calls_view_states_markup_dtmf_gating_bt_pill_and_sim_selector():
     assert view._log_stack.get_visible_child_name() == "empty"
     assert view._load_more_button.get_visible() is False
 
-    # Populated call log with markup-unsafe caller name + Load More.
+    # Populated call log with markup-unsafe caller name + blank number + Load More.
     entries = [
         CallLogEntry("1", "+15551234567", "Alice & <Bob>", "incoming", 1_733_068_700_000, 125, 1),
         CallLogEntry("2", "+15559876543", "", "missed", 1_733_068_600_000, 0, 2),
+        CallLogEntry("3", "   ", "Private Caller", "incoming", 1_733_068_500_000, 30, 1),
     ]
     view.set_call_log(entries, permission_granted=True, has_more=True)
     assert view._log_stack.get_visible_child_name() == "list"
     assert view._load_more_button.get_visible() is True
+    assert view._call_log_buttons["1"].get_sensitive() is True
+    assert view._call_log_buttons["3"].get_sensitive() is False
     row1 = view._call_log_rows["1"]
     assert row1.get_use_markup() is False
     assert row1.get_title() == "Alice & <Bob>"
@@ -1882,6 +1885,14 @@ def test_calls_view_states_markup_dtmf_gating_bt_pill_and_sim_selector():
         ("hangup", "", "", -1),
     ]
 
+    # Call-log callback buttons track connection transitions while keeping blank numbers disabled.
+    view.set_connection_status(False, "Xiaomi 12")
+    assert view._call_log_buttons["1"].get_sensitive() is False
+    assert view._call_log_buttons["3"].get_sensitive() is False
+    view.set_connection_status(True, "Xiaomi 12")
+    assert view._call_log_buttons["1"].get_sensitive() is True
+    assert view._call_log_buttons["3"].get_sensitive() is False
+
     # Refresh button callback and timer cleanup.
     view._refresh_button.emit("clicked")
     assert refreshed == [True]
@@ -1977,12 +1988,36 @@ def test_main_window_calls_tab_global_call_bar_and_bt_audio_row():
         permission_granted=True,
     )
 
-    # Idle hides global call bar and stops timers.
+    # Active call starts timer; disconnecting without explicit idle hides bar & stops timers.
+    now_ms = int(time.time() * 1000) - 5_000
+    win.set_call_state(
+        CallState("active", "c-1", "+15551234567", "Alice", "incoming", now_ms, False, True)
+    )
+    assert win._global_call_bar.get_visible() is True
+    assert win._call_duration_timer_id is not None
+    win.set_connection_status(False, "Xiaomi 12", has_paired_devices=True)
+    assert win._global_call_bar.get_visible() is False
+    assert win._call_duration_timer_id is None
+    assert win._calls_view._duration_timer_id is None
+
+    # Reconnecting restores visibility only while state != idle; idle hides bar.
+    win.set_connection_status(True, "Xiaomi 12")
+    assert win._global_call_bar.get_visible() is True
+    assert win._call_duration_timer_id is not None
     win.set_call_state(CallState.idle())
     assert win._global_call_bar.get_visible() is False
     win.stop_timers()
     assert win._call_duration_timer_id is None
     assert win._calls_view._duration_timer_id is None
 
+    # MainWindow uses unrealize (not removed GTK4 destroy signal) for timer cleanup.
+    win.set_call_state(
+        CallState("active", "c-2", "+15551234567", "Alice", "incoming", now_ms, False, True)
+    )
+    assert win._call_duration_timer_id is not None
+    win.present()
+    _drain_events()
     win.destroy()
+    assert win._call_duration_timer_id is None
+    assert win._calls_view._duration_timer_id is None
 

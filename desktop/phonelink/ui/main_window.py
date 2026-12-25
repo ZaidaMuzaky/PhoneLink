@@ -164,7 +164,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.set_hide_on_close(True)
         self.connect("close-request", self._on_close_request)
         self.connect("notify::is-active", self._on_is_active_changed)
-        self.connect("destroy", lambda _w: self.stop_timers())
+        self.connect("unrealize", lambda _w: self.stop_timers())
 
         self._toast_overlay = Adw.ToastOverlay()
         self.set_content(self._toast_overlay)
@@ -692,7 +692,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._on_call_action(action, "", "", -1)
 
     def _update_global_call_bar(self) -> None:
-        visible = self._call_state.state != "idle"
+        visible = self._connected and self._call_state.state != "idle"
         self._global_call_bar.set_visible(visible)
         self._global_call_separator.set_visible(visible)
         if not visible:
@@ -708,7 +708,11 @@ class MainWindow(Adw.ApplicationWindow):
         self._global_call_mute_button.set_label("Unmute" if self._call_state.muted else "Mute")
 
     def _sync_global_call_timer(self) -> None:
-        should_run = self._call_state.state == "active" and self._call_state.started_at_ms > 0
+        should_run = (
+            self._connected
+            and self._call_state.state == "active"
+            and self._call_state.started_at_ms > 0
+        )
         if should_run:
             if self._call_duration_timer_id is None:
                 self._call_duration_timer_id = GLib.timeout_add_seconds(
@@ -718,7 +722,11 @@ class MainWindow(Adw.ApplicationWindow):
             self._stop_global_call_timer()
 
     def _on_global_call_duration_tick(self) -> bool:
-        if self._call_state.state != "active" or self._call_state.started_at_ms <= 0:
+        if (
+            not self._connected
+            or self._call_state.state != "active"
+            or self._call_state.started_at_ms <= 0
+        ):
             self._call_duration_timer_id = None
             return False
         self._global_call_state_label.set_label(format_call_elapsed_label(self._call_state))
@@ -835,6 +843,8 @@ class MainWindow(Adw.ApplicationWindow):
         self._messages_view.set_connection_status(self._connected, self._device_label)
         self._calls_view.set_connection_status(self._connected, self._device_label)
         self._files_view.set_connection_status(self._connected, self._device_label)
+        self._update_global_call_bar()
+        self._sync_global_call_timer()
         self._refresh_screen_status_page()
 
     def set_device_status(self, status: DeviceStatus | None) -> None:
