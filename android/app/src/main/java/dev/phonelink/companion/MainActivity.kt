@@ -328,12 +328,12 @@ private fun PhoneLinkApp(
                             val wasFromHome = pairingFromHome
                             pairingFromHome = false
                             refreshAll()
-                            if (wasFromHome &&
-                                ConnectionForegroundService.connectionState.value !is ConnectionState.Disconnected
-                            ) {
-                                ConnectionForegroundService.disconnect(context)
+                            runCatching {
+                                ConnectionForegroundService.start(
+                                    context,
+                                    forceReconnect = wasFromHome,
+                                )
                             }
-                            runCatching { ConnectionForegroundService.start(context) }
                             currentScreen = AppScreen.HOME
                         },
                         onBackToOnboarding = {

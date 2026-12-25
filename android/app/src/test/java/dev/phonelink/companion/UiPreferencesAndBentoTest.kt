@@ -1,6 +1,7 @@
 package dev.phonelink.companion
 
 import dev.phonelink.companion.net.ConnectionState
+import dev.phonelink.companion.service.ConnectionForegroundService
 import dev.phonelink.companion.ui.OnboardingStatus
 import dev.phonelink.companion.ui.PairingMode
 import dev.phonelink.companion.ui.PermissionChecker
@@ -8,6 +9,7 @@ import dev.phonelink.companion.ui.SmsTileAction
 import dev.phonelink.companion.ui.UiPreferencesStore
 import dev.phonelink.companion.ui.heroConnectionLabel
 import dev.phonelink.companion.ui.resolveSmsTileUiState
+import dev.phonelink.companion.ui.theme.useLightSystemBars
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -157,5 +159,43 @@ class UiPreferencesAndBentoTest {
         assertEquals("On", both.badgeText)
         assertEquals("Texts & names", both.subLabel)
         assertEquals(SmsTileAction.NONE, both.action)
+    }
+
+    @Test
+    fun useLightSystemBarsMatchesThemeContrast() {
+        assertTrue(useLightSystemBars(darkTheme = false))
+        assertFalse(useLightSystemBars(darkTheme = true))
+    }
+
+    @Test
+    fun shouldRestartConnectionLoopRestartsOnForceReconnectEvenWhenConnected() {
+        assertFalse(
+            ConnectionForegroundService.shouldRestartConnectionLoop(
+                action = ConnectionForegroundService.ACTION_START,
+                forceReconnect = false,
+                currentState = ConnectionState.Connected("Helel"),
+            ),
+        )
+        assertTrue(
+            ConnectionForegroundService.shouldRestartConnectionLoop(
+                action = ConnectionForegroundService.ACTION_START,
+                forceReconnect = true,
+                currentState = ConnectionState.Connected("Helel"),
+            ),
+        )
+        assertTrue(
+            ConnectionForegroundService.shouldRestartConnectionLoop(
+                action = ConnectionForegroundService.ACTION_START,
+                forceReconnect = false,
+                currentState = ConnectionState.Disconnected,
+            ),
+        )
+        assertFalse(
+            ConnectionForegroundService.shouldRestartConnectionLoop(
+                action = null,
+                forceReconnect = true,
+                currentState = ConnectionState.Connected("Helel"),
+            ),
+        )
     }
 }

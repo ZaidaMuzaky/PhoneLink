@@ -60,7 +60,7 @@ _CLIPBOARD_IMAGE_FORMAT_LABELS: dict[str, str] = {
 }
 
 _NAV_PRIMARY_ITEMS: tuple[tuple[str, str, str], ...] = (
-    ("notifications", "Notifications", "notifications-symbolic"),
+    ("notifications", "Notifications", "preferences-system-notifications-symbolic"),
     ("screen", "Screen", "phone-symbolic"),
     ("photos", "Photos", "folder-pictures-symbolic"),
     ("messages", "Messages", "mail-unread-symbolic"),
@@ -275,7 +275,7 @@ class MainWindow(Adw.ApplicationWindow):
         notif_clamp.set_child(notif_box)
 
         notif_page = self._view_stack.add_titled(notif_clamp, "notifications", "Notifications")
-        notif_page.set_icon_name("notifications-symbolic")
+        notif_page.set_icon_name("preferences-system-notifications-symbolic")
 
         # 2. Screen tab
         self._screen_view = ScreenView(

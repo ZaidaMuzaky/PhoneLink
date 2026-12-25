@@ -24,7 +24,7 @@ _WIFI_SIGNAL_ICONS = (
 
 _RINGER_ICONS = {
     "normal": "audio-volume-high-symbolic",
-    "vibrate": "notifications-symbolic",
+    "vibrate": "preferences-system-notifications-symbolic",
     "silent": "audio-volume-muted-symbolic",
 }
 

@@ -313,3 +313,45 @@ def test_messages_and_calls_views_use_generic_restricted_settings_copy():
         "On sideloaded installs, open App info → ⋮ → Allow restricted settings, "
         "then grant Phone and Call Log permissions in the PhoneLink Android app."
     ) in _string_constants(DESKTOP_DIR / "phonelink/ui/calls_view.py")
+
+
+def test_desktop_ui_symbolic_icons_exist_in_adwaita_theme():
+    import re
+
+    ui_dir = DESKTOP_DIR / "phonelink/ui"
+    icon_refs: set[tuple[str, str]] = set()
+    for py_file in sorted(ui_dir.glob("*.py")):
+        src = py_file.read_text(encoding="utf-8")
+        for icon in re.findall(r"""['"]([a-z0-9-]+-symbolic)['"]""", src):
+            icon_refs.add((py_file.name, icon))
+
+    # Known Adwaita-missing icon names caught on Fedora 45 host verification.
+    forbidden = {
+        (fname, icon)
+        for fname, icon in icon_refs
+        if icon in {"notifications-symbolic", "funnel-symbolic"}
+    }
+    assert not forbidden, f"Missing Adwaita symbolic icons referenced: {sorted(forbidden)}"
+
+    try:
+        import gi
+
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Gdk", "4.0")
+        from gi.repository import Gdk, Gtk
+    except Exception:
+        return
+
+    if not Gtk.init_check():
+        return
+    display = Gdk.Display.get_default()
+    if display is None:
+        return
+
+    theme = Gtk.IconTheme.get_for_display(display)
+    missing = sorted(
+        (fname, icon)
+        for fname, icon in icon_refs
+        if not theme.has_icon(icon)
+    )
+    assert not missing, f"Symbolic icons missing from host Gtk.IconTheme: {missing}"
