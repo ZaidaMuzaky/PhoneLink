@@ -1,6 +1,6 @@
 # PhoneLink Wire Protocol Specification (v1)
 
-**Status:** Active (Phase 3, Plan 1)  
+**Status:** Active (Phase 3, Plan 2)  
 **Single Source of Truth:** Every wire message, frame format, pairing formula, and discovery record MUST match this document and `shared/test-vectors/`.
 
 ---
@@ -662,6 +662,95 @@ Phase 3 Plan 1 extends the authenticated `control` channel with SMS thread brows
 
 ---
 
+## 3h. Phase 3 Plan 2 Control Message Payloads (Phone Calls & Bluetooth HFP)
+
+Phase 3 Plan 2 extends the authenticated `control` channel with live call state, call control actions, recent call log browsing, and call log/permission change notifications. Voice audio rides over Bluetooth HFP (`hfp_hf` via native PipeWire/WirePlumber) when connected, with graceful `"Audio on phone"` fallback over Wi-Fi call control. Clients supporting calls advertise `"calls"` in `hello.capabilities` (e.g., `["notifications", "device_status", "quick_toggles", "media", "screen", "files", "clipboard", "photos", "sms", "calls"]`).
+
+### Shared Constants & Rules
+
+- **Cursor Format:** `""` (start from newest) or `<nonneg_int>:<nonneg_int>` matching `^[0-9]+:[0-9]+\z` (strict ASCII digits `0-9`, each component a non-negative signed 64-bit integer `0..9_223_372_036_854_775_807`).
+- **SIM Subscription ID (`sub_id`):** integer `>= -1` (`-1` means default subscription).
+- **DTMF Digits:** single character from `"0123456789*#"`.
+
+### 1. `call_state` (Android → Desktop)
+
+```json
+{"state":"ringing","call_id":"call-2026-001","number":"+15551234567","display_name":"Alice · 小明","direction":"incoming","started_at_ms":1733068800601,"muted":false,"bt_hfp_active":true}
+```
+
+- Key order: `state`, `call_id`, `number`, `display_name`, `direction`, `started_at_ms`, `muted`, `bt_hfp_active`.
+- `state`: `"idle" | "ringing" | "dialing" | "active"`.
+- `call_id`: string (`""` when `state == "idle"`, `<= 128` characters).
+- `number`, `display_name`: string (UTF-8 non-ASCII allowed).
+- `direction`: `"" | "incoming" | "outgoing"` (MUST be `""` when `state == "idle"`).
+- `started_at_ms`: integer `>= 0`.
+- `muted`, `bt_hfp_active`: boolean.
+
+### 2. `call_action` (Desktop → Android)
+
+```json
+{"action":"dial","number":"+15551234567","digit":"","sub_id":1}
+```
+
+```json
+{"action":"dtmf","number":"","digit":"#","sub_id":-1}
+```
+
+- Key order: `action`, `number`, `digit`, `sub_id`.
+- `action`: `"answer" | "decline" | "hangup" | "mute" | "unmute" | "dial" | "dtmf"`.
+- `number`: non-blank string (`<= 64` characters) iff `action == "dial"`, MUST be `""` otherwise.
+- `digit`: single character in `"0123456789*#"` iff `action == "dtmf"`, MUST be `""` otherwise.
+- `sub_id`: integer `>= -1` (default `-1`).
+
+### 3. `call_action_result` (Android → Desktop)
+
+```json
+{"action":"dial","accepted":true,"reason":"ok"}
+```
+
+- Key order: `action`, `accepted`, `reason`.
+- `action`: `"answer" | "decline" | "hangup" | "mute" | "unmute" | "dial" | "dtmf"`.
+- `accepted`: boolean.
+- `reason`: `"ok" | "permission_denied" | "no_active_call" | "unsupported" | "error"`.
+  - Pairing rule: `reason` MUST be `"ok"` iff `accepted == true`.
+
+### 4. `call_log_request` (Desktop → Android)
+
+```json
+{"limit":40,"cursor":"1733068700000:201"}
+```
+
+- Key order: `limit`, `cursor`.
+- `limit`: integer `1..100`.
+- `cursor`: `""` or `<timestamp_ms>:<entry_id>` (ASCII non-negative 64-bit integers).
+
+### 5. `call_log_response` (Android → Desktop)
+
+```json
+{"permission_granted":true,"entries":[{"entry_id":"201","number":"+15551234567","display_name":"Alice · 小明","call_type":"incoming","timestamp_ms":1733068700000,"duration_sec":125,"sub_id":1},{"entry_id":"200","number":"+15559876543","display_name":"Bob","call_type":"missed","timestamp_ms":1733068600000,"duration_sec":0,"sub_id":1}],"next_cursor":"1733068600000:200","has_more":true}
+```
+
+- Outer key order: `permission_granted`, `entries`, `next_cursor`, `has_more`.
+- `permission_granted`, `has_more`: boolean.
+- `entries`: JSON array of up to `100` items. Item key order: `entry_id`, `number`, `display_name`, `call_type`, `timestamp_ms`, `duration_sec`, `sub_id`.
+  - `entry_id`: non-blank string.
+  - `number`, `display_name`: string (UTF-8 non-ASCII allowed).
+  - `call_type`: `"incoming" | "outgoing" | "missed" | "rejected" | "blocked" | "voicemail" | "unknown"`.
+  - `timestamp_ms`, `duration_sec`: integer `>= 0`.
+  - `sub_id`: integer `>= -1`.
+- `next_cursor`: `""` or `<timestamp_ms>:<entry_id>` (ASCII non-negative 64-bit integers).
+
+### 6. `calls_changed` (Android → Desktop)
+
+```json
+{"reason":"call_log_changed"}
+```
+
+- Key order: `reason`.
+- `reason`: `"call_log_changed" | "permission_changed"`.
+
+---
+
 ## 4. QR Payload, SAS Formula & Pairing Security
 
 ### QR Code Payload JSON
@@ -781,12 +870,13 @@ After completing mTLS and sending `hello` with `"channel": "transfer"` on port `
 - **Phase 2 Plan 2 (Shared Clipboard):** `clipboard_sync`.
 - **Phase 2 Plan 3 (Photos Gallery):** `photos_list_request`, `photos_list_response`, `photo_thumbnail_request`, `photo_thumbnail_response`, `photo_download_request`, `photos_changed`.
 - **Phase 3 Plan 1 (SMS Messages & Contacts):** `sms_threads_request`, `sms_threads_response`, `sms_messages_request`, `sms_messages_response`, `sms_send_request`, `sms_send_result`, `contacts_search_request`, `contacts_search_response`, `sms_changed`.
+- **Phase 3 Plan 2 (Phone Calls & Bluetooth HFP):** `call_state`, `call_action`, `call_action_result`, `call_log_request`, `call_log_response`, `calls_changed`.
 
 ---
 
 ## 8. Shared Test Vectors
 
-- `shared/test-vectors/control_frames.json`: Canonical Plan 1, Plan 2, Plan 3, Phase 2 Plan 1, Phase 2 Plan 2, Phase 2 Plan 3, and Phase 3 Plan 1 control frame byte parity (49 valid vectors including non-ASCII UTF-8 strings) and invalid frame lengths (`0`, `1048577`, `2147483648`).
+- `shared/test-vectors/control_frames.json`: Canonical Plan 1, Plan 2, Plan 3, Phase 2 Plan 1, Phase 2 Plan 2, Phase 2 Plan 3, Phase 3 Plan 1, and Phase 3 Plan 2 control frame byte parity (56 valid vectors including non-ASCII UTF-8 strings) and invalid frame lengths (`0`, `1048577`, `2147483648`).
 - `shared/test-vectors/media_frames.json`: Canonical Plan 3 binary media frame vectors (`config_sps_pps`, `keyframe_idr`, `delta_slice`), invalid frame lengths (`0`, `9`, `4194305`, `2147483648`), and invalid flags (`4`, `255`).
 - `shared/test-vectors/transfer_frames.json`: Canonical Phase 2 Plan 1 binary transfer frame vectors (`data_chunk`, `eof_sha256`, `abort_stream`), invalid frame lengths (`0`, `8`, `1048577`, `2147483648`), invalid flags (`3`, `4`, `255`), and invalid per-flag payload lengths (`DATA`: `[0]`, `EOF`: `[0, 31, 33]`, `ABORT`: `[1]`).
 - `shared/test-vectors/pairing_payload.json`: Valid/invalid QR pairing payloads and canonical SAS test vectors.

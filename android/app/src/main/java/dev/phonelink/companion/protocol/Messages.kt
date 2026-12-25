@@ -57,6 +57,13 @@ object MessageTypes {
     const val CONTACTS_SEARCH_REQUEST = "contacts_search_request"
     const val CONTACTS_SEARCH_RESPONSE = "contacts_search_response"
     const val SMS_CHANGED = "sms_changed"
+
+    const val CALL_STATE = "call_state"
+    const val CALL_ACTION = "call_action"
+    const val CALL_ACTION_RESULT = "call_action_result"
+    const val CALL_LOG_REQUEST = "call_log_request"
+    const val CALL_LOG_RESPONSE = "call_log_response"
+    const val CALLS_CHANGED = "calls_changed"
 }
 
 @Serializable
@@ -114,6 +121,7 @@ fun makeHello(
         "clipboard",
         "photos",
         "sms",
+        "calls",
     ),
 ): Envelope = makeEnvelope(
     type = MessageTypes.HELLO,

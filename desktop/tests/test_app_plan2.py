@@ -227,6 +227,7 @@ def test_control_server_default_capabilities_include_plan2():
         "clipboard",
         "photos",
         "sms",
+        "calls",
     ]
 
 

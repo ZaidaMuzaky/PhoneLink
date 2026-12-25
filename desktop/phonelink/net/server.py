@@ -31,6 +31,7 @@ DEFAULT_CAPABILITIES = [
     "clipboard",
     "photos",
     "sms",
+    "calls",
 ]
 
 
