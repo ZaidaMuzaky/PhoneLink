@@ -479,3 +479,82 @@ def test_monitor_degrades_gracefully_when_services_unavailable():
     mon.start()
     assert mon.status == HfpAudioStatus()
     assert mon.status.status_label == "Audio on phone"
+
+
+def test_resolve_hfp_status_ignores_audio_gateway_with_empty_address():
+    telephony = {
+        "/org/pipewire/Telephony/ag_ghost": {
+            PIPEWIRE_AG_IFACE: {"SpeakerVolume": 10},
+            PIPEWIRE_AG_TRANSPORT_IFACE: {"State": "active", "Codec": 2},
+        },
+        "/org/pipewire/Telephony/ag_blank": {
+            PIPEWIRE_AG_IFACE: {"Address": "   "},
+        },
+    }
+    status = resolve_hfp_status(telephony, {})
+    assert status == HfpAudioStatus()
+    assert status.status_label == "Audio on phone"
+
+
+def test_monitor_ignores_stray_properties_changed_on_unknown_or_removed_gateway():
+    updates: list[HfpAudioStatus] = []
+    session_bus = _FakeDBusConnection()
+    system_bus = _FakeDBusConnection()
+    mon = BluetoothHfpMonitor(
+        on_status_changed=updates.append,
+        session_bus=session_bus,
+        system_bus=system_bus,
+    )
+    mon.start()
+
+    # Stray PropertiesChanged before InterfacesAdded must not create a ghost gateway.
+    session_bus.emit_signal(
+        PIPEWIRE_TELEPHONY_BUS_NAME,
+        "org.freedesktop.DBus.Properties",
+        "PropertiesChanged",
+        "/org/pipewire/Telephony/ag1",
+        (PIPEWIRE_AG_IFACE, {"SpeakerVolume": 12}, []),
+    )
+    assert mon.status == HfpAudioStatus()
+    assert mon.status.dtmf_supported is False
+    assert updates == []
+
+    # Add and then remove ag1, then send a stray PropertiesChanged after removal.
+    session_bus.emit_signal(
+        PIPEWIRE_TELEPHONY_BUS_NAME,
+        "org.freedesktop.DBus.ObjectManager",
+        "InterfacesAdded",
+        PIPEWIRE_TELEPHONY_OBJECT_MANAGER_PATH,
+        ("/org/pipewire/Telephony/ag1", _pipewire_ag("FC:D9:08:74:6D:8C", transport_state="idle")),
+    )
+    assert mon.status.hfp_available is True
+    assert mon.status.dtmf_supported is True
+
+    session_bus.emit_signal(
+        PIPEWIRE_TELEPHONY_BUS_NAME,
+        "org.freedesktop.DBus.ObjectManager",
+        "InterfacesRemoved",
+        PIPEWIRE_TELEPHONY_OBJECT_MANAGER_PATH,
+        ("/org/pipewire/Telephony/ag1", [PIPEWIRE_AG_IFACE, PIPEWIRE_AG_TRANSPORT_IFACE]),
+    )
+    assert mon.status == HfpAudioStatus()
+    updates.clear()
+
+    session_bus.emit_signal(
+        PIPEWIRE_TELEPHONY_BUS_NAME,
+        "org.freedesktop.DBus.Properties",
+        "PropertiesChanged",
+        "/org/pipewire/Telephony/ag1",
+        (PIPEWIRE_AG_IFACE, {"SpeakerVolume": 8}, []),
+    )
+    session_bus.emit_signal(
+        PIPEWIRE_TELEPHONY_BUS_NAME,
+        "org.freedesktop.DBus.Properties",
+        "PropertiesChanged",
+        "/org/pipewire/Telephony/ag1",
+        (PIPEWIRE_AG_TRANSPORT_IFACE, {"State": "active", "Codec": 2}, []),
+    )
+    assert mon.status == HfpAudioStatus()
+    assert mon.status.dtmf_supported is False
+    assert updates == []
+

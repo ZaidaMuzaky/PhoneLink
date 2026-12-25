@@ -191,11 +191,12 @@ def resolve_hfp_status(
 
     for ag_path, ag_props in ag_entries:
         address = _normalize_address(ag_props.get("Address", ""))
-        bz = bluez_by_addr.get(address) if address else None
+        if not address:
+            continue
+        bz = bluez_by_addr.get(address)
         if bz is not None and not bz["connected"]:
             continue
-        if address:
-            pw_addresses.add(address)
+        pw_addresses.add(address)
 
         tr_props = _find_transport_for_gateway(ag_path, transport_entries)
         raw_state = tr_props.get("State", "idle") if tr_props is not None else "idle"
@@ -540,7 +541,12 @@ class BluetoothHfpMonitor:
         if iface_name not in self._relevant_ifaces(kind):
             return
         target = self._target_objects(kind)
-        props = target.setdefault(object_path, {}).setdefault(iface_name, {})
+        ifaces = target.get(object_path)
+        if ifaces is None:
+            return
+        props = ifaces.get(iface_name)
+        if props is None:
+            return
         if isinstance(changed_props, dict):
             props.update(changed_props)
         if isinstance(invalidated_props, (list, tuple, set)):
