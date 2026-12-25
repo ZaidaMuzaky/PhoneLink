@@ -8,11 +8,15 @@ from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 
+from phonelink.calls.bluetooth_hfp import HfpAudioStatus
 from phonelink.state.models import (
     MAX_ICON_PNG_BYTES,
     PHOTO_THUMB_MAX_B64_CHARS,
     PHOTO_THUMB_MAX_BYTES,
     AppFilterEntry,
+    CallLogEntry,
+    CallLogResponse,
+    CallState,
     ContactEntry,
     ContactsSearchResponse,
     DeviceStatus,
@@ -30,6 +34,8 @@ from phonelink.state.models import (
     SmsSimInfo,
     SmsThread,
     SmsThreadsResponse,
+    parse_call_state,
+    parse_calls_changed,
     parse_device_status,
     parse_lock_state,
     parse_media_metadata,
@@ -179,6 +185,12 @@ class StoreEvents:
     contacts_changed: bool = False
     sms_refresh_needed: bool = False
     incoming_sms: IncomingSmsAlert | None = None
+    call_state_changed: bool = False
+    incoming_call_alert: CallState | None = None
+    withdraw_call_alert: bool = False
+    call_log_changed: bool = False
+    calls_refresh_needed: bool = False
+    bt_hfp_changed: bool = False
 
 
 class PhoneStateStore:
@@ -224,6 +236,13 @@ class PhoneStateStore:
         self._pending_sms_excluded_ids: dict[str, frozenset[str]] = {}
         self._contacts_permission_granted: bool = False
         self._contacts: list[ContactEntry] = []
+        self._call_state: CallState = CallState.idle()
+        self._call_log_permission_granted: bool = False
+        self._call_log_loaded: bool = False
+        self._call_log_entries: list[CallLogEntry] = []
+        self._call_log_next_cursor: str = ""
+        self._call_log_has_more: bool = False
+        self._bt_hfp_status: HfpAudioStatus = HfpAudioStatus()
         self._subscribers: list[Callable[[StoreEvents], None]] = []
 
     @property
@@ -340,6 +359,121 @@ class PhoneStateStore:
     def contacts(self) -> list[ContactEntry]:
         """Snapshot copy of the latest contacts search results."""
         return list(self._contacts)
+
+    @property
+    def call_state(self) -> CallState:
+        """Current live phone call state."""
+        return self._call_state
+
+    @property
+    def call_log_permission_granted(self) -> bool:
+        """Whether Android has granted call log read permission."""
+        return self._call_log_permission_granted
+
+    @property
+    def call_log_loaded(self) -> bool:
+        """Whether at least one `call_log_response` has been applied since connect/reset."""
+        return self._call_log_loaded
+
+    @property
+    def call_log_entries(self) -> list[CallLogEntry]:
+        """Snapshot copy of loaded recent call log entries."""
+        return list(self._call_log_entries)
+
+    @property
+    def call_log_next_cursor(self) -> str:
+        """Pagination cursor for the next page of call log entries, or empty string."""
+        return self._call_log_next_cursor
+
+    @property
+    def call_log_has_more(self) -> bool:
+        """Whether more call log pages are available from Android."""
+        return self._call_log_has_more
+
+    @property
+    def bt_hfp_status(self) -> HfpAudioStatus:
+        """Current desktop Bluetooth HFP / PipeWire Telephony audio status."""
+        return self._bt_hfp_status
+
+    def apply_call_state(self, state: CallState) -> StoreEvents:
+        """Update live call state, emitting edge-triggered incoming alert / withdraw flags."""
+        prev = self._call_state
+        if state == prev:
+            return StoreEvents()
+        self._call_state = state
+        incoming_alert: CallState | None = None
+        withdraw_alert = False
+        if state.state == "ringing":
+            if prev.state != "ringing" or state.call_id != prev.call_id:
+                incoming_alert = state
+        elif prev.state == "ringing":
+            withdraw_alert = True
+        events = StoreEvents(
+            call_state_changed=True,
+            incoming_call_alert=incoming_alert,
+            withdraw_call_alert=withdraw_alert,
+        )
+        self._notify(events)
+        return events
+
+    def set_transient_dialing(self, number: str, display_name: str = "") -> StoreEvents:
+        """Set an optimistic `dialing` call state if currently idle."""
+        if self._call_state.state != "idle":
+            return StoreEvents()
+        return self.apply_call_state(
+            CallState(
+                state="dialing",
+                call_id="pending-dial",
+                number=number,
+                display_name=display_name,
+                direction="outgoing",
+                started_at_ms=0,
+                muted=False,
+                bt_hfp_active=self._bt_hfp_status.sco_active,
+            )
+        )
+
+    def clear_transient_dialing(self) -> StoreEvents:
+        """Revert a transient `dialing` call state back to `idle`."""
+        if self._call_state.state != "dialing":
+            return StoreEvents()
+        return self.apply_call_state(CallState.idle())
+
+    def apply_call_log(self, resp: CallLogResponse, *, append: bool = False) -> StoreEvents:
+        """Apply a `CallLogResponse`, deduplicating by `entry_id` on pagination."""
+        if not resp.permission_granted:
+            self._call_log_permission_granted = False
+            self._call_log_entries = []
+            self._call_log_next_cursor = ""
+            self._call_log_has_more = False
+            self._call_log_loaded = True
+        else:
+            merged: list[CallLogEntry] = list(self._call_log_entries) if append else []
+            index_by_id: dict[str, int] = {entry.entry_id: idx for idx, entry in enumerate(merged)}
+            for entry in resp.entries:
+                existing_idx = index_by_id.get(entry.entry_id)
+                if existing_idx is None:
+                    index_by_id[entry.entry_id] = len(merged)
+                    merged.append(entry)
+                else:
+                    merged[existing_idx] = entry
+            self._call_log_permission_granted = True
+            self._call_log_entries = merged
+            self._call_log_next_cursor = resp.next_cursor
+            self._call_log_has_more = bool(resp.has_more)
+            self._call_log_loaded = True
+        events = StoreEvents(call_log_changed=True)
+        self._notify(events)
+        return events
+
+    def set_bt_hfp_status(self, status: HfpAudioStatus) -> StoreEvents:
+        """Update desktop Bluetooth HFP audio routing status and notify if changed."""
+        if status == self._bt_hfp_status:
+            return StoreEvents()
+        self._bt_hfp_status = status
+        events = StoreEvents(bt_hfp_changed=True)
+        self._notify(events)
+        return events
 
     def _clear_sms_state(self) -> None:
         self._sms_permission_granted = False
@@ -869,6 +1003,11 @@ class PhoneStateStore:
                 else None
             )
             events = StoreEvents(sms_refresh_needed=True, incoming_sms=alert)
+        elif msg_type == "call_state":
+            return self.apply_call_state(parse_call_state(payload))
+        elif msg_type == "calls_changed":
+            parse_calls_changed(payload)
+            events = StoreEvents(calls_refresh_needed=True)
         else:
             return StoreEvents()
 
@@ -953,6 +1092,21 @@ class PhoneStateStore:
         had_contacts = bool(self._contacts_permission_granted or self._contacts)
         self._contacts_permission_granted = False
         self._contacts = []
+        was_ringing = self._call_state.state == "ringing"
+        had_call_state = self._call_state != CallState.idle()
+        self._call_state = CallState.idle()
+        had_call_log = bool(
+            self._call_log_permission_granted
+            or self._call_log_loaded
+            or self._call_log_entries
+            or self._call_log_next_cursor
+            or self._call_log_has_more
+        )
+        self._call_log_permission_granted = False
+        self._call_log_loaded = False
+        self._call_log_entries = []
+        self._call_log_next_cursor = ""
+        self._call_log_has_more = False
         events = StoreEvents(
             withdrawn_keys=cleared_keys,
             notifications_changed=bool(cleared_keys),
@@ -963,6 +1117,9 @@ class PhoneStateStore:
             photos_changed=had_photos,
             sms_threads_changed=had_sms,
             contacts_changed=had_contacts,
+            call_state_changed=had_call_state,
+            withdraw_call_alert=was_ringing,
+            call_log_changed=had_call_log,
         )
         self._notify(events)
         return events

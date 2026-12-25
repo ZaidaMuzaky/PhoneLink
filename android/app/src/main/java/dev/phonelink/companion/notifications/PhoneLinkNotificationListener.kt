@@ -60,6 +60,20 @@ internal fun shouldSuppressPostedSmsNotification(
     )
 }
 
+internal const val CATEGORY_CALL_VALUE = "call"
+
+internal fun shouldSuppressCallNotification(
+    raw: RawNotificationData,
+    policy: NotificationFilterPolicy,
+    callsSyncActive: Boolean,
+    hasPhonePermission: Boolean,
+    isCallRingingOrActive: Boolean,
+): Boolean {
+    if (!NotificationMapper.shouldInclude(raw, policy)) return false
+    if (!callsSyncActive || !hasPhonePermission || !isCallRingingOrActive) return false
+    return raw.category == CATEGORY_CALL_VALUE
+}
+
 object NotificationBridge {
 
     private val _isConnected = MutableStateFlow(false)
@@ -67,12 +81,26 @@ object NotificationBridge {
 
     val smsDeduper = SmsNotificationDeduper()
     private val smsSyncActive = AtomicBoolean(false)
+    private val callsSyncActive = AtomicBoolean(false)
+    private val callRingingOrActive = AtomicBoolean(false)
 
     fun setSmsSyncActive(active: Boolean) {
         smsSyncActive.set(active)
     }
 
     fun isSmsSyncActive(): Boolean = smsSyncActive.get()
+
+    fun setCallsSyncActive(active: Boolean) {
+        callsSyncActive.set(active)
+    }
+
+    fun isCallsSyncActive(): Boolean = callsSyncActive.get()
+
+    fun setCallRingingOrActive(active: Boolean) {
+        callRingingOrActive.set(active)
+    }
+
+    fun isCallRingingOrActive(): Boolean = callRingingOrActive.get()
 
     fun requestRebindIfNeeded(context: Context): Boolean {
         val appContext = context.applicationContext ?: context
@@ -120,6 +148,14 @@ object NotificationBridge {
         }
     }
 
+    private fun removeForwarded(key: String) {
+        if (key.isNotBlank() && forwardedKeys.remove(key)) {
+            lastSentByKey.remove(key)
+            replyActions.remove(key)
+            _events.tryEmit(NotificationBridgeEvent.Removed(key))
+        }
+    }
+
     internal fun handleNotificationPosted(
         sbn: StatusBarNotification?,
         filterStore: NotificationFilterStore,
@@ -132,11 +168,23 @@ object NotificationBridge {
         val policy = filterStore.policy.value
 
         if (!NotificationMapper.shouldInclude(raw, policy)) {
-            if (raw.key.isNotBlank() && forwardedKeys.remove(raw.key)) {
-                lastSentByKey.remove(raw.key)
-                replyActions.remove(raw.key)
-                _events.tryEmit(NotificationBridgeEvent.Removed(raw.key))
-            }
+            removeForwarded(raw.key)
+            return
+        }
+
+        if (context != null &&
+            callsSyncActive.get() &&
+            callRingingOrActive.get() &&
+            PermissionChecker.checkPhoneStatePermission(context) &&
+            shouldSuppressCallNotification(
+                raw = raw,
+                policy = policy,
+                callsSyncActive = true,
+                hasPhonePermission = true,
+                isCallRingingOrActive = true,
+            )
+        ) {
+            removeForwarded(raw.key)
             return
         }
 
@@ -291,6 +339,7 @@ object NotificationBridge {
             isGroupSummary = (notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0,
             canReply = replyAction != null,
             replyLabel = replyLabel,
+            category = notification.category.orEmpty(),
         )
         return ExtractedNotification(
             raw = raw,

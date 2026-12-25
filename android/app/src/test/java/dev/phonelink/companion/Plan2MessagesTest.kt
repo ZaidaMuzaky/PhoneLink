@@ -68,7 +68,7 @@ class Plan2MessagesTest {
         )
         val caps = hello.payload.getValue("capabilities").jsonArray.map { it.jsonPrimitive.content }
         assertEquals(
-            listOf("notifications", "device_status", "quick_toggles", "media", "screen", "files", "clipboard", "photos", "sms"),
+            listOf("notifications", "device_status", "quick_toggles", "media", "screen", "files", "clipboard", "photos", "sms", "calls"),
             caps,
         )
     }

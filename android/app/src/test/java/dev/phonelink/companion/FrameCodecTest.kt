@@ -37,7 +37,7 @@ class FrameCodecTest {
     fun validVectorsEncodeAndDecodeExactBytes() {
         val root = Json.parseToJsonElement(loadVectorsText()).jsonObject
         val valid = root.getValue("valid").jsonArray
-        assertEquals(49, valid.size)
+        assertEquals(56, valid.size)
 
         for (item in valid) {
             val obj = item.jsonObject

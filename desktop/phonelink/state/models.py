@@ -2495,3 +2495,486 @@ def build_sms_changed(
         msg_id=msg_id,
         ts=ts,
     )
+
+
+# --- Phase 3 Plan 2: Phone Calls & Bluetooth HFP ---
+
+CALL_ID_MAX_CHARS = 128
+CALL_NUMBER_MAX_CHARS = 64
+CALL_LOG_LIMIT_MIN = 1
+CALL_LOG_LIMIT_MAX = 100
+CALL_DTMF_DIGITS = frozenset("0123456789*#")
+
+PHASE3_PLAN2_MESSAGE_TYPES = frozenset({
+    "call_state",
+    "call_action",
+    "call_action_result",
+    "call_log_request",
+    "call_log_response",
+    "calls_changed",
+})
+
+CALL_STATES = frozenset({"idle", "ringing", "dialing", "active"})
+CALL_DIRECTIONS = frozenset({"", "incoming", "outgoing"})
+CALL_ACTIONS = frozenset({"answer", "decline", "hangup", "mute", "unmute", "dial", "dtmf"})
+CALL_ACTION_REASONS = frozenset({"ok", "permission_denied", "no_active_call", "unsupported", "error"})
+CALL_LOG_TYPES = frozenset({"incoming", "outgoing", "missed", "rejected", "blocked", "voicemail", "unknown"})
+CALLS_CHANGED_REASONS = frozenset({"call_log_changed", "permission_changed"})
+
+_CALL_CURSOR_RE = re.compile(r"^[0-9]+:[0-9]+\Z", re.ASCII)
+_CALL_INT64_MAX = 9_223_372_036_854_775_807
+
+
+def is_valid_call_cursor(cursor: str) -> bool:
+    """Return True iff `cursor` matches `<nonneg_i64>:<nonneg_i64>` (ASCII digits only)."""
+    if not isinstance(cursor, str) or _CALL_CURSOR_RE.match(cursor) is None:
+        return False
+    ts_part, id_part = cursor.split(":", 1)
+    ts_norm = ts_part.lstrip("0") or "0"
+    id_norm = id_part.lstrip("0") or "0"
+    if len(ts_norm) > 19 or len(id_norm) > 19:
+        return False
+    return int(ts_norm) <= _CALL_INT64_MAX and int(id_norm) <= _CALL_INT64_MAX
+
+
+@dataclass(frozen=True)
+class CallState:
+    """Live call state reported by Android."""
+
+    state: str
+    call_id: str
+    number: str
+    display_name: str
+    direction: str
+    started_at_ms: int
+    muted: bool
+    bt_hfp_active: bool
+
+    @classmethod
+    def idle(cls) -> CallState:
+        """Return the canonical idle call state."""
+        return cls(
+            state="idle",
+            call_id="",
+            number="",
+            display_name="",
+            direction="",
+            started_at_ms=0,
+            muted=False,
+            bt_hfp_active=False,
+        )
+
+
+@dataclass(frozen=True)
+class CallAction:
+    """Call control command sent by Desktop to Android."""
+
+    action: str
+    number: str = ""
+    digit: str = ""
+    sub_id: int = -1
+
+
+@dataclass(frozen=True)
+class CallActionResult:
+    """Outcome reported by Android after handling a `call_action`."""
+
+    action: str
+    accepted: bool
+    reason: str
+
+
+@dataclass(frozen=True)
+class CallLogRequest:
+    """Paginated recent calls listing request sent by Desktop."""
+
+    limit: int
+    cursor: str = ""
+
+
+@dataclass(frozen=True)
+class CallLogEntry:
+    """Single recent call log entry reported by Android."""
+
+    entry_id: str
+    number: str
+    display_name: str
+    call_type: str
+    timestamp_ms: int
+    duration_sec: int
+    sub_id: int
+
+
+@dataclass(frozen=True)
+class CallLogResponse:
+    """Paginated recent call log page reported by Android."""
+
+    permission_granted: bool
+    entries: tuple[CallLogEntry, ...]
+    next_cursor: str
+    has_more: bool
+
+
+@dataclass(frozen=True)
+class CallsChangedNotice:
+    """Call log or permission change notification from Android."""
+
+    reason: str
+
+
+def _validate_call_cursor_or_empty(cursor: object, field_name: str) -> str:
+    if not isinstance(cursor, str):
+        raise ProtocolError(f"Field '{field_name}' must be a string")
+    if cursor != "" and not is_valid_call_cursor(cursor):
+        raise ProtocolError(f"Invalid {field_name}: {cursor!r}")
+    return cursor
+
+
+def _validate_call_state_fields(
+    state: str,
+    call_id: str,
+    number: str,
+    display_name: str,
+    direction: str,
+    started_at_ms: int,
+    muted: bool,
+    bt_hfp_active: bool,
+) -> None:
+    if not isinstance(state, str):
+        raise ProtocolError("Field 'state' must be a string")
+    _require_enum(state, CALL_STATES, "call state")
+    if not isinstance(call_id, str):
+        raise ProtocolError("Field 'call_id' must be a string")
+    if len(call_id) > CALL_ID_MAX_CHARS:
+        raise ProtocolError(f"Field 'call_id' exceeds {CALL_ID_MAX_CHARS} chars (got {len(call_id)})")
+    if not isinstance(number, str):
+        raise ProtocolError("Field 'number' must be a string")
+    if not isinstance(display_name, str):
+        raise ProtocolError("Field 'display_name' must be a string")
+    if not isinstance(direction, str):
+        raise ProtocolError("Field 'direction' must be a string")
+    _require_enum(direction, CALL_DIRECTIONS, "call direction")
+    if state == "idle":
+        if call_id != "":
+            raise ProtocolError("Field 'call_id' must be empty when state is 'idle'")
+        if direction != "":
+            raise ProtocolError("Field 'direction' must be empty when state is 'idle'")
+    if type(started_at_ms) is not int or started_at_ms < 0:
+        raise ProtocolError("Field 'started_at_ms' must be an integer >= 0")
+    if type(muted) is not bool:
+        raise ProtocolError("Field 'muted' must be a boolean")
+    if type(bt_hfp_active) is not bool:
+        raise ProtocolError("Field 'bt_hfp_active' must be a boolean")
+
+
+def _validate_call_action_fields(action: str, number: str, digit: str, sub_id: int) -> None:
+    if not isinstance(action, str):
+        raise ProtocolError("Field 'action' must be a string")
+    _require_enum(action, CALL_ACTIONS, "call action")
+    if not isinstance(number, str):
+        raise ProtocolError("Field 'number' must be a string")
+    if not isinstance(digit, str):
+        raise ProtocolError("Field 'digit' must be a string")
+    if type(sub_id) is not int or sub_id < -1:
+        raise ProtocolError("Field 'sub_id' must be an integer >= -1")
+
+    if action == "dial":
+        if not number.strip():
+            raise ProtocolError("Field 'number' must be non-blank when action is 'dial'")
+        if len(number) > CALL_NUMBER_MAX_CHARS:
+            raise ProtocolError(
+                f"Field 'number' exceeds {CALL_NUMBER_MAX_CHARS} chars (got {len(number)})"
+            )
+        if digit != "":
+            raise ProtocolError("Field 'digit' must be empty when action is 'dial'")
+    elif action == "dtmf":
+        if number != "":
+            raise ProtocolError("Field 'number' must be empty when action is 'dtmf'")
+        if len(digit) != 1 or digit not in CALL_DTMF_DIGITS:
+            raise ProtocolError(f"Field 'digit' must be a single DTMF char in 0-9*#, got {digit!r}")
+    else:
+        if number != "":
+            raise ProtocolError(f"Field 'number' must be empty when action is {action!r}")
+        if digit != "":
+            raise ProtocolError(f"Field 'digit' must be empty when action is {action!r}")
+
+
+def _validate_call_action_result_fields(action: str, accepted: bool, reason: str) -> None:
+    if not isinstance(action, str):
+        raise ProtocolError("Field 'action' must be a string")
+    _require_enum(action, CALL_ACTIONS, "call action")
+    if type(accepted) is not bool:
+        raise ProtocolError("Field 'accepted' must be a boolean")
+    if not isinstance(reason, str):
+        raise ProtocolError("Field 'reason' must be a string")
+    _require_enum(reason, CALL_ACTION_REASONS, "call action reason")
+    if accepted and reason != "ok":
+        raise ProtocolError(f"Field 'reason' must be 'ok' when accepted is True, got {reason!r}")
+    if not accepted and reason == "ok":
+        raise ProtocolError("Field 'reason' cannot be 'ok' when accepted is False")
+
+
+def _validate_call_log_entry(item: CallLogEntry) -> dict:
+    _validate_non_blank_field(item.entry_id, "entry_id")
+    if not isinstance(item.number, str):
+        raise ProtocolError("Field 'number' must be a string")
+    if not isinstance(item.display_name, str):
+        raise ProtocolError("Field 'display_name' must be a string")
+    if not isinstance(item.call_type, str):
+        raise ProtocolError("Field 'call_type' must be a string")
+    _require_enum(item.call_type, CALL_LOG_TYPES, "call_type")
+    if type(item.timestamp_ms) is not int or item.timestamp_ms < 0:
+        raise ProtocolError("Field 'timestamp_ms' must be an integer >= 0")
+    if type(item.duration_sec) is not int or item.duration_sec < 0:
+        raise ProtocolError("Field 'duration_sec' must be an integer >= 0")
+    if type(item.sub_id) is not int or item.sub_id < -1:
+        raise ProtocolError("Field 'sub_id' must be an integer >= -1")
+    return {
+        "entry_id": item.entry_id,
+        "number": item.number,
+        "display_name": item.display_name,
+        "call_type": item.call_type,
+        "timestamp_ms": item.timestamp_ms,
+        "duration_sec": item.duration_sec,
+        "sub_id": item.sub_id,
+    }
+
+
+def parse_call_state(payload: object) -> CallState:
+    """Parse and validate a `call_state` payload."""
+    data = _require_dict(payload, "call_state")
+    state = _require_str(data, "state")
+    call_id = _require_str(data, "call_id", allow_empty=True)
+    number = _require_str(data, "number", allow_empty=True)
+    display_name = _require_str(data, "display_name", allow_empty=True)
+    direction = _require_str(data, "direction", allow_empty=True)
+    started_at_ms = _require_int(data, "started_at_ms", min_value=0)
+    muted = _require_bool(data, "muted")
+    bt_hfp_active = _require_bool(data, "bt_hfp_active")
+    _validate_call_state_fields(
+        state, call_id, number, display_name, direction, started_at_ms, muted, bt_hfp_active
+    )
+    return CallState(
+        state=state,
+        call_id=call_id,
+        number=number,
+        display_name=display_name,
+        direction=direction,
+        started_at_ms=started_at_ms,
+        muted=muted,
+        bt_hfp_active=bt_hfp_active,
+    )
+
+
+def parse_call_action(payload: object) -> CallAction:
+    """Parse and validate a `call_action` payload."""
+    data = _require_dict(payload, "call_action")
+    action = _require_str(data, "action")
+    number = _require_str(data, "number", allow_empty=True)
+    digit = _require_str(data, "digit", allow_empty=True)
+    sub_id = _require_int(data, "sub_id", min_value=-1)
+    _validate_call_action_fields(action, number, digit, sub_id)
+    return CallAction(action=action, number=number, digit=digit, sub_id=sub_id)
+
+
+def parse_call_action_result(payload: object) -> CallActionResult:
+    """Parse and validate a `call_action_result` payload."""
+    data = _require_dict(payload, "call_action_result")
+    action = _require_str(data, "action")
+    accepted = _require_bool(data, "accepted")
+    reason = _require_str(data, "reason")
+    _validate_call_action_result_fields(action, accepted, reason)
+    return CallActionResult(action=action, accepted=accepted, reason=reason)
+
+
+def parse_call_log_request(payload: object) -> CallLogRequest:
+    """Parse and validate a `call_log_request` payload."""
+    data = _require_dict(payload, "call_log_request")
+    limit = _require_int(data, "limit", min_value=CALL_LOG_LIMIT_MIN, max_value=CALL_LOG_LIMIT_MAX)
+    cursor = _validate_call_cursor_or_empty(data.get("cursor"), "cursor")
+    return CallLogRequest(limit=limit, cursor=cursor)
+
+
+def parse_call_log_entry(payload: object) -> CallLogEntry:
+    """Parse and validate a single call log entry object."""
+    data = _require_dict(payload, "call_log_entry")
+    return CallLogEntry(
+        entry_id=_require_str(data, "entry_id", allow_empty=False),
+        number=_require_str(data, "number", allow_empty=True),
+        display_name=_require_str(data, "display_name", allow_empty=True),
+        call_type=_require_enum(_require_str(data, "call_type"), CALL_LOG_TYPES, "call_type"),
+        timestamp_ms=_require_int(data, "timestamp_ms", min_value=0),
+        duration_sec=_require_int(data, "duration_sec", min_value=0),
+        sub_id=_require_int(data, "sub_id", min_value=-1),
+    )
+
+
+def parse_call_log_response(payload: object) -> CallLogResponse:
+    """Parse and validate a `call_log_response` payload."""
+    data = _require_dict(payload, "call_log_response")
+    permission_granted = _require_bool(data, "permission_granted")
+    raw_entries = data.get("entries")
+    if not isinstance(raw_entries, list):
+        raise ProtocolError("Field 'entries' must be a JSON array")
+    if len(raw_entries) > CALL_LOG_LIMIT_MAX:
+        raise ProtocolError(f"Field 'entries' exceeds {CALL_LOG_LIMIT_MAX} items, got {len(raw_entries)}")
+    entries = tuple(parse_call_log_entry(entry) for entry in raw_entries)
+    next_cursor = _validate_call_cursor_or_empty(data.get("next_cursor"), "next_cursor")
+    has_more = _require_bool(data, "has_more")
+    return CallLogResponse(
+        permission_granted=permission_granted,
+        entries=entries,
+        next_cursor=next_cursor,
+        has_more=has_more,
+    )
+
+
+def parse_calls_changed(payload: object) -> CallsChangedNotice:
+    """Parse and validate a `calls_changed` payload."""
+    data = _require_dict(payload, "calls_changed")
+    reason = _require_enum(_require_str(data, "reason"), CALLS_CHANGED_REASONS, "calls_changed reason")
+    return CallsChangedNotice(reason=reason)
+
+
+def build_call_state(
+    state: str,
+    call_id: str = "",
+    number: str = "",
+    display_name: str = "",
+    direction: str = "",
+    started_at_ms: int = 0,
+    muted: bool = False,
+    bt_hfp_active: bool = False,
+    *,
+    msg_id: str | None = None,
+    ts: int | None = None,
+) -> dict:
+    """Build a canonical `call_state` control message."""
+    _validate_call_state_fields(
+        state, call_id, number, display_name, direction, started_at_ms, muted, bt_hfp_active
+    )
+    return make_message(
+        "call_state",
+        {
+            "state": state,
+            "call_id": call_id,
+            "number": number,
+            "display_name": display_name,
+            "direction": direction,
+            "started_at_ms": started_at_ms,
+            "muted": muted,
+            "bt_hfp_active": bt_hfp_active,
+        },
+        msg_id=msg_id,
+        ts=ts,
+    )
+
+
+def build_call_action(
+    action: str,
+    number: str = "",
+    digit: str = "",
+    sub_id: int = -1,
+    *,
+    msg_id: str | None = None,
+    ts: int | None = None,
+) -> dict:
+    """Build a canonical `call_action` control message."""
+    _validate_call_action_fields(action, number, digit, sub_id)
+    return make_message(
+        "call_action",
+        {
+            "action": action,
+            "number": number,
+            "digit": digit,
+            "sub_id": sub_id,
+        },
+        msg_id=msg_id,
+        ts=ts,
+    )
+
+
+def build_call_action_result(
+    action: str,
+    accepted: bool,
+    reason: str,
+    *,
+    msg_id: str | None = None,
+    ts: int | None = None,
+) -> dict:
+    """Build a canonical `call_action_result` control message."""
+    _validate_call_action_result_fields(action, accepted, reason)
+    return make_message(
+        "call_action_result",
+        {
+            "action": action,
+            "accepted": accepted,
+            "reason": reason,
+        },
+        msg_id=msg_id,
+        ts=ts,
+    )
+
+
+def build_call_log_request(
+    limit: int = 40,
+    cursor: str = "",
+    *,
+    msg_id: str | None = None,
+    ts: int | None = None,
+) -> dict:
+    """Build a canonical `call_log_request` control message."""
+    validated_limit = _validate_int_range(limit, "limit", CALL_LOG_LIMIT_MIN, CALL_LOG_LIMIT_MAX)
+    validated_cursor = _validate_call_cursor_or_empty(cursor, "cursor")
+    return make_message(
+        "call_log_request",
+        {"limit": validated_limit, "cursor": validated_cursor},
+        msg_id=msg_id,
+        ts=ts,
+    )
+
+
+def build_call_log_response(
+    permission_granted: bool,
+    entries: list[CallLogEntry] | tuple[CallLogEntry, ...],
+    next_cursor: str,
+    has_more: bool,
+    *,
+    msg_id: str | None = None,
+    ts: int | None = None,
+) -> dict:
+    """Build a canonical `call_log_response` control message."""
+    if type(permission_granted) is not bool:
+        raise ProtocolError("Field 'permission_granted' must be a boolean")
+    if not isinstance(entries, (list, tuple)):
+        raise ProtocolError("Field 'entries' must be a sequence")
+    if len(entries) > CALL_LOG_LIMIT_MAX:
+        raise ProtocolError(f"Field 'entries' exceeds {CALL_LOG_LIMIT_MAX} items, got {len(entries)}")
+    if type(has_more) is not bool:
+        raise ProtocolError("Field 'has_more' must be a boolean")
+    serialized_entries = [_validate_call_log_entry(item) for item in entries]
+    validated_next = _validate_call_cursor_or_empty(next_cursor, "next_cursor")
+    return make_message(
+        "call_log_response",
+        {
+            "permission_granted": permission_granted,
+            "entries": serialized_entries,
+            "next_cursor": validated_next,
+            "has_more": has_more,
+        },
+        msg_id=msg_id,
+        ts=ts,
+    )
+
+
+def build_calls_changed(
+    reason: str,
+    *,
+    msg_id: str | None = None,
+    ts: int | None = None,
+) -> dict:
+    """Build a canonical `calls_changed` control message."""
+    if not isinstance(reason, str):
+        raise ProtocolError("Field 'reason' must be a string")
+    validated_reason = _require_enum(reason, CALLS_CHANGED_REASONS, "calls_changed reason")
+    return make_message("calls_changed", {"reason": validated_reason}, msg_id=msg_id, ts=ts)

@@ -66,9 +66,19 @@ PHASE3_PLAN1_TYPES = {
 }
 
 
+PHASE3_PLAN2_TYPES = {
+    "call_state",
+    "call_action",
+    "call_action_result",
+    "call_log_request",
+    "call_log_response",
+    "calls_changed",
+}
+
+
 def test_control_frames_vectors_schema_and_non_ascii():
     vectors = json.loads((ROOT / "shared/test-vectors/control_frames.json").read_text(encoding="utf-8"))
-    assert len(vectors["valid"]) == 49
+    assert len(vectors["valid"]) == 56
     present_types = {case["message"]["type"] for case in vectors["valid"]}
     assert PLAN2_TYPES <= present_types
     assert PLAN3_TYPES <= present_types
@@ -76,6 +86,7 @@ def test_control_frames_vectors_schema_and_non_ascii():
     assert PHASE2_PLAN2_TYPES <= present_types
     assert PHASE2_PLAN3_TYPES <= present_types
     assert PHASE3_PLAN1_TYPES <= present_types
+    assert PHASE3_PLAN2_TYPES <= present_types
     assert any(not case["message"]["payload"].get("device_name", "").isascii() for case in vectors["valid"])
     assert any(
         case["message"]["type"] == "input_event"
@@ -110,6 +121,17 @@ def test_control_frames_vectors_schema_and_non_ascii():
     assert any(
         case["message"]["type"] == "sms_messages_response"
         and any(not item.get("body", "").isascii() for item in case["message"]["payload"].get("messages", []))
+        for case in vectors["valid"]
+    )
+    assert any(
+        case["message"]["type"] == "call_state"
+        and case["message"]["payload"].get("bt_hfp_active") is True
+        and not case["message"]["payload"].get("display_name", "").isascii()
+        for case in vectors["valid"]
+    )
+    assert any(
+        case["message"]["type"] == "call_log_response"
+        and any(not item.get("display_name", "").isascii() for item in case["message"]["payload"].get("entries", []))
         for case in vectors["valid"]
     )
     for case in vectors["valid"]:

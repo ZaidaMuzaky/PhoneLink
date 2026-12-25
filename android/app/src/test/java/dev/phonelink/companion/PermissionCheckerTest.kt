@@ -279,4 +279,24 @@ class PermissionCheckerTest {
         assertFalse(status.contactsPermissionGranted)
         assertTrue(status.missingSteps().isEmpty())
     }
+
+    @Test
+    fun shouldNotifyCallsPermissionChangeDetectsTransitionsAndKeepsMissingStepsUnchanged() {
+        assertTrue(PermissionChecker.shouldNotifyCallsPermissionChange(previous = false, current = true))
+        assertTrue(PermissionChecker.shouldNotifyCallsPermissionChange(previous = true, current = false))
+        assertFalse(PermissionChecker.shouldNotifyCallsPermissionChange(previous = true, current = true))
+        assertFalse(PermissionChecker.shouldNotifyCallsPermissionChange(previous = false, current = false))
+
+        val status = OnboardingStatus(
+            postNotifications = true,
+            dndAccess = true,
+            batteryUnrestricted = true,
+            paired = true,
+            notificationAccess = true,
+            accessibilityEnabled = true,
+        )
+        assertFalse(status.callsPermissionGranted)
+        assertFalse(status.phoneStatePermissionGranted)
+        assertTrue(status.missingSteps().isEmpty())
+    }
 }

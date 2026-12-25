@@ -245,6 +245,13 @@ class _FakeMainWindow:
         self.sms_messages_updates: list[tuple] = []
         self.contacts_updates: list[tuple] = []
         self.selected_focused_sms_threads: list[str] = []
+        self.call_state_updates: list[object] = []
+        self.bt_hfp_updates: list[object] = []
+        self.call_log_updates: list[tuple] = []
+        self.calls_sims_updates: list[list[object]] = []
+        self.calls_contacts_updates: list[tuple] = []
+        self.focus_calls_count = 0
+        self.stop_timers_count = 0
 
     def is_active(self) -> bool:
         return self.active
@@ -333,6 +340,27 @@ class _FakeMainWindow:
     def select_and_focus_sms_thread(self, thread_id: str) -> None:
         self.active_sms_thread_id = thread_id
         self.selected_focused_sms_threads.append(thread_id)
+
+    def set_call_state(self, call_state) -> None:
+        self.call_state_updates.append(call_state)
+
+    def set_bt_hfp_status(self, status) -> None:
+        self.bt_hfp_updates.append(status)
+
+    def set_call_log(self, entries, *, permission_granted: bool, has_more: bool) -> None:
+        self.call_log_updates.append((list(entries), permission_granted, has_more))
+
+    def set_calls_sims(self, sims) -> None:
+        self.calls_sims_updates.append(list(sims))
+
+    def set_calls_contacts(self, contacts, *, permission_granted: bool) -> None:
+        self.calls_contacts_updates.append((list(contacts), permission_granted))
+
+    def focus_calls_tab(self) -> None:
+        self.focus_calls_count += 1
+
+    def stop_timers(self) -> None:
+        self.stop_timers_count += 1
 
 
 class _FakeLoop:
@@ -501,6 +529,8 @@ def test_do_startup_registers_photo_handler_and_caches_without_downloads_or_noti
         orig_sleep = app_mod.SleepMonitor
         orig_reg = app._register_actions
         orig_hold = app.hold
+        orig_bt_start = app._bt_hfp.start
+        orig_bt_stop = app._bt_hfp.stop
         app_mod.Adw = types.SimpleNamespace(  # type: ignore[assignment]
             Application=types.SimpleNamespace(
                 do_startup=lambda _self: None,
@@ -514,6 +544,8 @@ def test_do_startup_registers_photo_handler_and_caches_without_downloads_or_noti
         app_mod.SleepMonitor = lambda **_kw: types.SimpleNamespace(start=lambda: None, stop=lambda: None)  # type: ignore[assignment]
         app._register_actions = lambda: None  # type: ignore[method-assign]
         app.hold = lambda: None  # type: ignore[method-assign]
+        app._bt_hfp.start = lambda: None  # type: ignore[method-assign]
+        app._bt_hfp.stop = lambda: None  # type: ignore[method-assign]
 
         # Seed a stale .part file to verify startup cleanup.
         cache_dir = tmp_path / "photos_cache"
@@ -594,6 +626,8 @@ def test_do_startup_registers_photo_handler_and_caches_without_downloads_or_noti
             app_mod.SleepMonitor = orig_sleep
             app._register_actions = orig_reg  # type: ignore[method-assign]
             app.hold = orig_hold  # type: ignore[method-assign]
+            app._bt_hfp.start = orig_bt_start  # type: ignore[method-assign]
+            app._bt_hfp.stop = orig_bt_stop  # type: ignore[method-assign]
 
 
 def test_lazy_fetch_on_photos_tab_switch_and_no_duplicate_when_loaded():
