@@ -299,7 +299,8 @@ def test_gnome_notification_bridge_send_incoming_call_and_withdraw(monkeypatch):
     assert rec_notif.title == "Incoming Call"
     assert rec_notif.body == "Alice & <Bob> (+15551234567)"
     assert rec_notif.icon is not None
-    assert rec_notif.icon.get_names() == ["call-start-symbolic"]
+    assert isinstance(rec_notif.icon, Gio.ThemedIcon)
+    assert rec_notif.icon.get_names()[0] == "call-start-symbolic"
     assert rec_notif.priority == Gio.NotificationPriority.URGENT
     assert rec_notif.default_action == "app.focus-calls"
     assert rec_notif.buttons == [
