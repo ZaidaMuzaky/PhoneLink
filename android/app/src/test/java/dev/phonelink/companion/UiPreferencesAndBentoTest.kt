@@ -1,9 +1,13 @@
 package dev.phonelink.companion
 
+import dev.phonelink.companion.net.ConnectionState
 import dev.phonelink.companion.ui.OnboardingStatus
 import dev.phonelink.companion.ui.PairingMode
 import dev.phonelink.companion.ui.PermissionChecker
+import dev.phonelink.companion.ui.SmsTileAction
 import dev.phonelink.companion.ui.UiPreferencesStore
+import dev.phonelink.companion.ui.heroConnectionLabel
+import dev.phonelink.companion.ui.resolveSmsTileUiState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -109,5 +113,49 @@ class UiPreferencesAndBentoTest {
             listOf(PairingMode.QR, PairingMode.MANUAL),
             PairingMode.entries,
         )
+    }
+
+    @Test
+    fun heroConnectionLabelMapsAllStates() {
+        assertEquals("Connected", heroConnectionLabel(ConnectionState.Connected("Helel")))
+        assertEquals("Connecting…", heroConnectionLabel(ConnectionState.Connecting))
+        assertEquals("Disconnected", heroConnectionLabel(ConnectionState.Disconnected))
+        assertEquals("Disconnected", heroConnectionLabel(ConnectionState.Error("timeout")))
+    }
+
+    @Test
+    fun resolveSmsTileUiStateRoutesActionsAndLabels() {
+        val base = OnboardingStatus(
+            postNotifications = true,
+            dndAccess = false,
+            batteryUnrestricted = false,
+            paired = true,
+        )
+
+        val missingSms = resolveSmsTileUiState(base)
+        assertFalse(missingSms.isOn)
+        assertEquals("Off", missingSms.badgeText)
+        assertEquals("Grant access", missingSms.subLabel)
+        assertEquals(SmsTileAction.REQUEST_SMS, missingSms.action)
+
+        val contactsOnly = resolveSmsTileUiState(base.copy(contactsPermissionGranted = true))
+        assertFalse(contactsOnly.isOn)
+        assertEquals("Off", contactsOnly.badgeText)
+        assertEquals("Grant access", contactsOnly.subLabel)
+        assertEquals(SmsTileAction.REQUEST_SMS, contactsOnly.action)
+
+        val smsOnly = resolveSmsTileUiState(base.copy(smsPermissionGranted = true))
+        assertFalse(smsOnly.isOn)
+        assertEquals("Grant", smsOnly.badgeText)
+        assertEquals("Contacts", smsOnly.subLabel)
+        assertEquals(SmsTileAction.REQUEST_CONTACTS, smsOnly.action)
+
+        val both = resolveSmsTileUiState(
+            base.copy(smsPermissionGranted = true, contactsPermissionGranted = true),
+        )
+        assertTrue(both.isOn)
+        assertEquals("On", both.badgeText)
+        assertEquals("Texts & names", both.subLabel)
+        assertEquals(SmsTileAction.NONE, both.action)
     }
 }
