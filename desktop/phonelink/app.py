@@ -708,6 +708,10 @@ class PhoneLinkApp(Adw.Application):
                 self._store.get_icon_png,
                 connected=self._connected,
             )
+            if connected:
+                visible_tab = getattr(self._main_window, "visible_tab_name", None)
+                if isinstance(visible_tab, str):
+                    self._on_tab_changed(visible_tab)
         return False
 
     async def _on_message(self, message: dict) -> None:

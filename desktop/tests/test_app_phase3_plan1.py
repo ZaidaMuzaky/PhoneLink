@@ -1070,3 +1070,36 @@ def test_tab_changed_messages_ignores_duplicate_inflight_request():
         app._on_tab_changed("messages")
         app._on_tab_changed("messages")
         assert len([m for m in server.sent_messages if m["type"] == "sms_threads_request"]) == 1
+
+
+def test_reconnect_auto_reloads_visible_messages_and_photos_tab_only():
+    with _make_app() as (_mod, app, win, server, _notifs, _idle, _timers, _cancelled, _sn, _tmp):
+        # 1. Sitting on Messages tab: disconnect then reconnect auto-reloads SMS threads.
+        win.visible_tab_name = "messages"
+        app._connected = False
+        app._handle_connection_change_on_main(False)
+        server.sent_messages.clear()
+
+        app._connected = True
+        app._handle_connection_change_on_main(True)
+        assert [m["type"] for m in server.sent_messages] == ["sms_threads_request"]
+
+        # 2. Sitting on Photos tab: disconnect then reconnect auto-reloads Photos list.
+        win.visible_tab_name = "photos"
+        app._connected = False
+        app._handle_connection_change_on_main(False)
+        server.sent_messages.clear()
+
+        app._connected = True
+        app._handle_connection_change_on_main(True)
+        assert [m["type"] for m in server.sent_messages] == ["photos_list_request"]
+
+        # 3. Sitting on Screen tab: reconnect remains lazy (no SMS or Photos fetch).
+        win.visible_tab_name = "screen"
+        app._connected = False
+        app._handle_connection_change_on_main(False)
+        server.sent_messages.clear()
+
+        app._connected = True
+        app._handle_connection_change_on_main(True)
+        assert server.sent_messages == []

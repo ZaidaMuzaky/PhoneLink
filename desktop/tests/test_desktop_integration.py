@@ -132,10 +132,15 @@ def test_sms_notification_dbus_id_is_deterministic_and_safe():
     assert re.fullmatch(r"phonelink-sms-[0-9a-f]{16}", id_a1)
 
 
-def test_gnome_notification_bridge_send_sms_and_withdraw():
+def test_gnome_notification_bridge_send_sms_and_withdraw(monkeypatch):
+    import phonelink.desktop_integration.notifications as notif_mod
+    from gi.repository import Gio
+
     fake_app = FakeGioApp()
     bridge = GnomeNotificationBridge(fake_app)  # type: ignore[arg-type]
 
+    # 1. Smoke-test against the real Gio.Notification (PyGObject does not expose
+    # GLib's private g_notification_serialize() symbol).
     alert = IncomingSmsAlert(
         thread_id="12",
         sender="+15551234567",
@@ -147,17 +152,50 @@ def test_gnome_notification_bridge_send_sms_and_withdraw():
     assert len(fake_app.sent) == 1
     sent_id, sent_notif = fake_app.sent[0]
     assert sent_id == notif_id
+    assert isinstance(sent_notif, Gio.Notification)
 
-    data = sent_notif.serialize().unpack()
-    assert data["title"] == "Alice & <Bob>"
-    assert data["body"] == "Dinner at 7? 🍜"
-    assert data["default-action"] == "app.focus-sms-thread"
-    assert data["default-action-target"] == "12"
-    buttons = data.get("buttons", [])
-    assert len(buttons) == 1
-    assert buttons[0]["label"] == "Reply"
-    assert buttons[0]["action"] == "app.focus-sms-thread"
-    assert buttons[0]["target"] == "12"
+    bridge.withdraw_sms("12")
+    assert fake_app.withdrawn == [notif_id]
+
+    # 2. Record exact Gio.Notification builder calls for title/body/action/button parity.
+    class RecordingNotification:
+        def __init__(self, title: str) -> None:
+            self.title = title
+            self.body = ""
+            self.icon = None
+            self.default_action: tuple[str, object] | None = None
+            self.buttons: list[tuple[str, str, object]] = []
+
+        @classmethod
+        def new(cls, title: str) -> RecordingNotification:
+            return cls(title)
+
+        def set_body(self, body: str) -> None:
+            self.body = body
+
+        def set_icon(self, icon: object) -> None:
+            self.icon = icon
+
+        def set_default_action_and_target(self, action: str, target: object) -> None:
+            self.default_action = (action, target.unpack() if hasattr(target, "unpack") else target)
+
+        def add_button_with_target(self, label: str, action: str, target: object) -> None:
+            self.buttons.append(
+                (label, action, target.unpack() if hasattr(target, "unpack") else target)
+            )
+
+    monkeypatch.setattr(notif_mod.Gio, "Notification", RecordingNotification)
+    rec_app = FakeGioApp()
+    rec_bridge = GnomeNotificationBridge(rec_app)  # type: ignore[arg-type]
+
+    rec_id = rec_bridge.send_sms(alert)
+    assert rec_id == sms_notification_dbus_id("12")
+    rec_notif = rec_app.sent[0][1]
+    assert isinstance(rec_notif, RecordingNotification)
+    assert rec_notif.title == "Alice & <Bob>"
+    assert rec_notif.body == "Dinner at 7? 🍜"
+    assert rec_notif.default_action == ("app.focus-sms-thread", "12")
+    assert rec_notif.buttons == [("Reply", "app.focus-sms-thread", "12")]
 
     # Empty thread_id falls back to sender for notification ID, action target stays alert.thread_id.
     alert_no_tid = IncomingSmsAlert(
@@ -166,13 +204,13 @@ def test_gnome_notification_bridge_send_sms_and_withdraw():
         display_name="",
         body_preview="",
     )
-    notif_id_sender = bridge.send_sms(alert_no_tid)
+    notif_id_sender = rec_bridge.send_sms(alert_no_tid)
     assert notif_id_sender == sms_notification_dbus_id("+15559876543")
-    data_sender = fake_app.sent[1][1].serialize().unpack()
-    assert data_sender["title"] == "+15559876543"
-    assert data_sender["body"] != ""
-    assert data_sender["default-action"] == "app.focus-sms-thread"
-    assert data_sender["default-action-target"] == ""
+    rec_sender = rec_app.sent[1][1]
+    assert isinstance(rec_sender, RecordingNotification)
+    assert rec_sender.title == "+15559876543"
+    assert rec_sender.body != ""
+    assert rec_sender.default_action == ("app.focus-sms-thread", "")
 
     # Empty sender, display_name, and body_preview fall back to non-empty strings.
     alert_empty = IncomingSmsAlert(
@@ -181,12 +219,10 @@ def test_gnome_notification_bridge_send_sms_and_withdraw():
         display_name="",
         body_preview="",
     )
-    bridge.send_sms(alert_empty)
-    data_empty = fake_app.sent[2][1].serialize().unpack()
-    assert data_empty["title"] != ""
-    assert data_empty["body"] != ""
-    assert data_empty["default-action-target"] == "99"
-
-    bridge.withdraw_sms("12")
-    assert fake_app.withdrawn == [notif_id]
+    rec_bridge.send_sms(alert_empty)
+    rec_empty = rec_app.sent[2][1]
+    assert isinstance(rec_empty, RecordingNotification)
+    assert rec_empty.title != ""
+    assert rec_empty.body != ""
+    assert rec_empty.default_action == ("app.focus-sms-thread", "99")
 
