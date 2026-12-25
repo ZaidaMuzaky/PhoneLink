@@ -1824,3 +1824,342 @@ def test_optimistic_sms_migration_moves_sibling_new_thread_entries():
         ("req-1", "sent", ""),
         ("req-2", "failed", "no_service"),
     ]
+
+
+# --- Phase 3 Plan 2: Phone Calls & Bluetooth HFP ---
+
+
+def _call_state_dict(
+    state: str,
+    *,
+    call_id: str = "",
+    number: str = "",
+    display_name: str = "",
+    direction: str = "",
+    started_at_ms: int = 0,
+    muted: bool = False,
+    bt_hfp_active: bool = False,
+) -> dict:
+    return {
+        "state": state,
+        "call_id": call_id,
+        "number": number,
+        "display_name": display_name,
+        "direction": direction,
+        "started_at_ms": started_at_ms,
+        "muted": muted,
+        "bt_hfp_active": bt_hfp_active,
+    }
+
+
+def _call_log_entry(
+    entry_id: str,
+    *,
+    number: str = "+15551234567",
+    display_name: str = "Alice",
+    call_type: str = "incoming",
+    timestamp_ms: int = 1733068700000,
+    duration_sec: int = 60,
+    sub_id: int = 1,
+):
+    from phonelink.state.models import CallLogEntry
+
+    return CallLogEntry(
+        entry_id=entry_id,
+        number=number,
+        display_name=display_name,
+        call_type=call_type,
+        timestamp_ms=timestamp_ms,
+        duration_sec=duration_sec,
+        sub_id=sub_id,
+    )
+
+
+def test_calls_initial_defaults():
+    from phonelink.calls import HfpAudioStatus
+    from phonelink.state.models import CallState
+
+    store = PhoneStateStore()
+    assert store.call_state == CallState.idle()
+    assert store.call_log_permission_granted is False
+    assert store.call_log_loaded is False
+    assert store.call_log_entries == []
+    assert store.call_log_next_cursor == ""
+    assert store.call_log_has_more is False
+    assert store.bt_hfp_status == HfpAudioStatus()
+    ev = StoreEvents()
+    assert ev.call_state_changed is False
+    assert ev.incoming_call_alert is None
+    assert ev.withdraw_call_alert is False
+    assert ev.call_log_changed is False
+    assert ev.calls_refresh_needed is False
+    assert ev.bt_hfp_changed is False
+
+
+def test_call_state_ringing_alert_edge_trigger_dedup_and_withdraw():
+    from phonelink.state.models import CallState
+
+    store = PhoneStateStore()
+    received: list[StoreEvents] = []
+    store.subscribe(received.append)
+
+    # Transition idle -> ringing emits incoming_call_alert.
+    e1 = store.apply_message(
+        _msg(
+            "call_state",
+            _call_state_dict(
+                "ringing",
+                call_id="c1",
+                number="+15551234567",
+                display_name="Alice",
+                direction="incoming",
+                started_at_ms=1000,
+                muted=False,
+                bt_hfp_active=False,
+            ),
+        )
+    )
+    assert e1.call_state_changed is True
+    assert e1.incoming_call_alert == store.call_state
+    assert e1.withdraw_call_alert is False
+    assert len(received) == 1
+
+    # Updating muted / bt_hfp_active on same ringing call_id MUST NOT re-emit alert.
+    e2 = store.apply_message(
+        _msg(
+            "call_state",
+            _call_state_dict(
+                "ringing",
+                call_id="c1",
+                number="+15551234567",
+                display_name="Alice",
+                direction="incoming",
+                started_at_ms=1000,
+                muted=True,
+                bt_hfp_active=True,
+            ),
+        )
+    )
+    assert e2 == StoreEvents(
+        call_state_changed=True,
+        incoming_call_alert=None,
+        withdraw_call_alert=False,
+    )
+    assert len(received) == 2
+
+    # Different ringing call_id DOES emit a new incoming_call_alert.
+    e3 = store.apply_message(
+        _msg(
+            "call_state",
+            _call_state_dict(
+                "ringing",
+                call_id="c2",
+                number="+15559876543",
+                display_name="Bob",
+                direction="incoming",
+                started_at_ms=2000,
+            ),
+        )
+    )
+    assert e3.call_state_changed is True
+    assert e3.incoming_call_alert is not None
+    assert e3.incoming_call_alert.call_id == "c2"
+    assert e3.withdraw_call_alert is False
+
+    # Answer (ringing -> active) withdraws alert.
+    e4 = store.apply_call_state(
+        CallState(
+            state="active",
+            call_id="c2",
+            number="+15559876543",
+            display_name="Bob",
+            direction="incoming",
+            started_at_ms=2500,
+            muted=False,
+            bt_hfp_active=True,
+        )
+    )
+    assert e4 == StoreEvents(
+        call_state_changed=True,
+        incoming_call_alert=None,
+        withdraw_call_alert=True,
+    )
+
+    # Identical state emits nothing.
+    assert store.apply_call_state(store.call_state) == StoreEvents()
+
+    # Returning ringing -> idle via disconnect also withdraws alert.
+    store.apply_call_state(
+        CallState(
+            state="ringing",
+            call_id="c3",
+            number="+15550001111",
+            display_name="Carol",
+            direction="incoming",
+            started_at_ms=3000,
+            muted=False,
+            bt_hfp_active=False,
+        )
+    )
+    ev_disc = store.on_disconnected()
+    assert ev_disc.call_state_changed is True
+    assert ev_disc.withdraw_call_alert is True
+    assert store.call_state == CallState.idle()
+
+
+def test_transient_dialing_set_and_clear():
+    from phonelink.calls import HfpAudioStatus
+    from phonelink.state.models import CallState
+
+    store = PhoneStateStore()
+    store.set_bt_hfp_status(
+        HfpAudioStatus(bt_connected=True, hfp_available=True, sco_active=True, dtmf_supported=True)
+    )
+
+    e1 = store.set_transient_dialing("+15551234567", "Alice")
+    assert e1 == StoreEvents(call_state_changed=True)
+    assert store.call_state == CallState(
+        state="dialing",
+        call_id="pending-dial",
+        number="+15551234567",
+        display_name="Alice",
+        direction="outgoing",
+        started_at_ms=0,
+        muted=False,
+        bt_hfp_active=True,
+    )
+
+    # No-op when not idle.
+    assert store.set_transient_dialing("+15559999999", "Other") == StoreEvents()
+    assert store.call_state.number == "+15551234567"
+
+    # clear_transient_dialing reverts dialing -> idle.
+    e2 = store.clear_transient_dialing()
+    assert e2 == StoreEvents(call_state_changed=True)
+    assert store.call_state == CallState.idle()
+
+    # No-op when already idle or active.
+    assert store.clear_transient_dialing() == StoreEvents()
+    store.apply_call_state(
+        CallState(
+            state="active",
+            call_id="c-live",
+            number="+15551234567",
+            display_name="Alice",
+            direction="outgoing",
+            started_at_ms=100,
+            muted=False,
+            bt_hfp_active=True,
+        )
+    )
+    assert store.clear_transient_dialing() == StoreEvents()
+    assert store.call_state.state == "active"
+
+
+def test_call_log_pagination_dedup_permission_denied_and_calls_changed():
+    from phonelink.state.models import CallLogResponse
+
+    store = PhoneStateStore()
+    received: list[StoreEvents] = []
+    store.subscribe(received.append)
+
+    e1 = store.apply_call_log(
+        CallLogResponse(
+            permission_granted=True,
+            entries=(
+                _call_log_entry("201", timestamp_ms=2000),
+                _call_log_entry("200", timestamp_ms=1000),
+            ),
+            next_cursor="1000:200",
+            has_more=True,
+        )
+    )
+    assert e1 == StoreEvents(call_log_changed=True)
+    assert store.call_log_permission_granted is True
+    assert store.call_log_loaded is True
+    assert store.call_log_next_cursor == "1000:200"
+    assert store.call_log_has_more is True
+    assert [e.entry_id for e in store.call_log_entries] == ["201", "200"]
+
+    # Append page 2 with overlapping entry_id "200" updates in place without duplicating.
+    store.apply_call_log(
+        CallLogResponse(
+            permission_granted=True,
+            entries=(
+                _call_log_entry("200", display_name="Alice Updated", timestamp_ms=1000),
+                _call_log_entry("199", timestamp_ms=500),
+            ),
+            next_cursor="",
+            has_more=False,
+        ),
+        append=True,
+    )
+    assert [e.entry_id for e in store.call_log_entries] == ["201", "200", "199"]
+    assert store.call_log_entries[1].display_name == "Alice Updated"
+    assert store.call_log_has_more is False
+    assert store.call_log_next_cursor == ""
+
+    # Snapshot copy must not mutate store.
+    snap = store.call_log_entries
+    snap.clear()
+    assert len(store.call_log_entries) == 3
+
+    # Permission denied clears entries and cursors while keeping loaded=True.
+    store.apply_call_log(
+        CallLogResponse(
+            permission_granted=False,
+            entries=(_call_log_entry("999"),),
+            next_cursor="999:999",
+            has_more=True,
+        )
+    )
+    assert store.call_log_permission_granted is False
+    assert store.call_log_loaded is True
+    assert store.call_log_entries == []
+    assert store.call_log_next_cursor == ""
+    assert store.call_log_has_more is False
+
+    # calls_changed emits calls_refresh_needed.
+    received.clear()
+    e_chg = store.apply_message(_msg("calls_changed", {"reason": "call_log_changed"}))
+    assert e_chg == StoreEvents(calls_refresh_needed=True)
+    assert received == [e_chg]
+
+
+def test_bt_hfp_status_preserved_across_disconnect_while_call_log_clears():
+    from phonelink.calls import HfpAudioStatus
+    from phonelink.state.models import CallLogResponse
+
+    store = PhoneStateStore()
+    hfp = HfpAudioStatus(
+        bt_connected=True,
+        hfp_available=True,
+        sco_active=True,
+        dtmf_supported=True,
+        device_address="FC:D9:08:74:6D:8C",
+        device_name="Xiaomi 12",
+        gateway_path="/org/pipewire/Telephony/ag1",
+        transport_state="active",
+        codec=2,
+    )
+    assert store.set_bt_hfp_status(hfp) == StoreEvents(bt_hfp_changed=True)
+    assert store.set_bt_hfp_status(hfp) == StoreEvents()
+    store.apply_call_log(
+        CallLogResponse(
+            permission_granted=True,
+            entries=(_call_log_entry("201"),),
+            next_cursor="100:201",
+            has_more=True,
+        )
+    )
+
+    ev = store.on_disconnected()
+    assert ev.call_log_changed is True
+    assert ev.bt_hfp_changed is False
+    assert store.bt_hfp_status == hfp
+    assert store.call_log_permission_granted is False
+    assert store.call_log_loaded is False
+    assert store.call_log_entries == []
+    assert store.call_log_next_cursor == ""
+    assert store.call_log_has_more is False
+
