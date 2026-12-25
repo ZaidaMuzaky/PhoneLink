@@ -83,6 +83,7 @@ class FakeMainWindow:
         self.calls_sims_updates: list[list[object]] = []
         self.calls_contacts_updates: list[tuple] = []
         self.focus_calls_count = 0
+        self.focus_notifications_count = 0
         self.stop_timers_count = 0
 
     def present(self) -> None:
@@ -193,6 +194,9 @@ class FakeMainWindow:
 
     def focus_calls_tab(self) -> None:
         self.focus_calls_count += 1
+
+    def focus_notifications_tab(self) -> None:
+        self.focus_notifications_count += 1
 
     def stop_timers(self) -> None:
         self.stop_timers_count += 1
@@ -696,18 +700,20 @@ def test_app_actions_autostart_dismiss_reply_focus_and_filter(tmp_path: Path):
     assert sent_messages[-1]["type"] == "notification_dismiss"
     assert sent_messages[-1]["payload"] == {"key": "act-1", "source": "desktop"}
 
-    # 3. app.reply-notification presents MainWindow and focuses reply entry
+    # 3. app.reply-notification focuses notifications tab, presents MainWindow, and focuses reply entry
     reply_action = app.lookup_action("reply-notification")
     assert reply_action is not None
     reply_action.activate(GLib.Variant.new_string("act-2"))
+    assert fake_win.focus_notifications_count == 1
     assert fake_win.presented >= 1
     assert fake_win.focused_reply_keys == ["act-2"]
 
-    # 4. app.focus-notification presents MainWindow
+    # 4. app.focus-notification focuses notifications tab and presents MainWindow
     prev_presented = fake_win.presented
     focus_action = app.lookup_action("focus-notification")
     assert focus_action is not None
     focus_action.activate(GLib.Variant.new_string("act-2"))
+    assert fake_win.focus_notifications_count == 2
     assert fake_win.presented == prev_presented + 1
 
     # 5. app.notification-filter presents filter dialog on MainWindow

@@ -83,6 +83,7 @@ from phonelink.transfer.manager import TransferManager, TransferRecord
 from phonelink.transfer.naming import sanitize_filename
 from phonelink.ui.main_window import MainWindow
 from phonelink.ui.pairing_window import PairingWindow
+from phonelink.ui.theme import install_theme
 
 logger = logging.getLogger(__name__)
 
@@ -309,6 +310,10 @@ class PhoneLinkApp(Adw.Application):
 
     def do_startup(self) -> None:
         Adw.Application.do_startup(self)
+        try:
+            install_theme()
+        except Exception as exc:
+            logger.debug("Desktop theme unavailable: %s", exc)
 
         # Keep the background daemon alive when the window is hidden or started via D-Bus.
         self.hold()
@@ -505,12 +510,21 @@ class PhoneLinkApp(Adw.Application):
         if param is not None:
             self._on_dismiss_notification(param.get_string())
 
+    def _focus_notifications_page(self, main_window: Any) -> None:
+        if hasattr(main_window, "focus_notifications_tab"):
+            main_window.focus_notifications_tab()
+        elif hasattr(main_window, "set_visible_tab"):
+            main_window.set_visible_tab("notifications")
+        elif hasattr(main_window, "_view_stack"):
+            main_window._view_stack.set_visible_child_name("notifications")
+
     def _on_reply_notification_action(
         self,
         _action: Gio.SimpleAction,
         param: GLib.Variant | None,
     ) -> None:
         main_window = self._ensure_main_window()
+        self._focus_notifications_page(main_window)
         main_window.present()
         if param is not None:
             main_window.focus_notification_reply(param.get_string())
@@ -521,6 +535,7 @@ class PhoneLinkApp(Adw.Application):
         _param: GLib.Variant | None,
     ) -> None:
         main_window = self._ensure_main_window()
+        self._focus_notifications_page(main_window)
         main_window.present()
 
     def _on_focus_sms_thread_action(

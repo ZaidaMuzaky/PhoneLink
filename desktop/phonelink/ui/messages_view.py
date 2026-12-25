@@ -160,13 +160,13 @@ class MessagesView(Gtk.Box):
         )
         self._stack.add_named(self._disconnected_page, "disconnected")
 
-        # Permission state (explicitly mentions HyperOS 3 Restricted Settings + Send SMS)
+        # Permission state (generic sideloaded Restricted Settings guidance)
         self._permission_page = Adw.StatusPage()
         self._permission_page.set_icon_name("dialog-warning-symbolic")
         self._permission_page.set_title("SMS Permission Required")
         self._permission_page.set_description(
-            "On Xiaomi HyperOS 3, open App info → Restricted settings → Allow restricted settings, "
-            "then grant SMS and Send SMS permissions in the PhoneLink Android app."
+            "On sideloaded installs, open App info → ⋮ → Allow restricted settings, "
+            "then grant SMS (and Send SMS on some phones) in the PhoneLink Android app."
         )
         perm_refresh = Gtk.Button(label="Refresh")
         perm_refresh.add_css_class("pill")

@@ -1,4 +1,4 @@
-"""Main GTK4 / Libadwaita window for PhoneLink desktop."""
+"""Main GTK4 / Libadwaita window for PhoneLink desktop with minimizable unified sidebar."""
 
 from __future__ import annotations
 
@@ -50,12 +50,28 @@ from phonelink.ui.notification_list import NotificationList
 from phonelink.ui.now_playing import NowPlayingBar
 from phonelink.ui.photos_view import PhotoLightboxDialog, PhotosView
 from phonelink.ui.screen_view import ScreenView
+from phonelink.ui.theme import create_logo_widget, install_theme
 
 _CLIPBOARD_PREVIEW_MAX_CHARS = 120
 _CLIPBOARD_IMAGE_FORMAT_LABELS: dict[str, str] = {
     "image/png": "PNG",
     "image/jpeg": "JPEG",
     "image/webp": "WEBP",
+}
+
+_NAV_PRIMARY_ITEMS: tuple[tuple[str, str, str], ...] = (
+    ("notifications", "Notifications", "notifications-symbolic"),
+    ("screen", "Screen", "phone-symbolic"),
+    ("photos", "Photos", "folder-pictures-symbolic"),
+    ("messages", "Messages", "mail-unread-symbolic"),
+    ("calls", "Calls", "call-start-symbolic"),
+    ("files", "Files", "folder-documents-symbolic"),
+)
+_NAV_BOTTOM_ITEMS: tuple[tuple[str, str, str], ...] = (
+    ("device", "Device & Settings", "emblem-system-symbolic"),
+)
+_NAV_PAGE_TITLES: dict[str, str] = {
+    name: title for name, title, _icon in (*_NAV_PRIMARY_ITEMS, *_NAV_BOTTOM_ITEMS)
 }
 
 
@@ -81,8 +97,15 @@ def _format_clipboard_preview(state: ClipboardState) -> str:
     return preview
 
 
+def _format_notification_badge(count: int) -> str:
+    """Format an integer notification count as a compact badge label."""
+    if count > 99:
+        return "99+"
+    return str(max(0, count))
+
+
 class MainWindow(Adw.ApplicationWindow):
-    """Primary PhoneLink window with status header, notification sidebar, and screen/photos/messages/calls/files/device tabs."""
+    """Primary PhoneLink window with minimizable unified sidebar (`0` top tabs) and 7 views."""
 
     def __init__(
         self,
@@ -130,6 +153,8 @@ class MainWindow(Adw.ApplicationWindow):
         on_search_calls_contacts: Callable[[str], None] | None = None,
     ) -> None:
         super().__init__(application=application)
+        install_theme()
+
         self._on_quick_toggle = on_quick_toggle
         self._on_open_pairing = on_open_pairing
         self._on_screen_start = on_screen_start or (lambda: None)
@@ -148,19 +173,25 @@ class MainWindow(Adw.ApplicationWindow):
         self._on_call_action = on_call_action or (lambda _a, _n, _d, _s: None)
 
         self._updating = False
+        self._sidebar_minimized = False
         self._connected = False
         self._has_paired_devices = False
         self._device_label: str | None = None
         self._device_status: DeviceStatus | None = None
         self._lock_state: LockState | None = None
+        self._dnd_enabled = False
         self._ringer_mode = "normal"
         self._call_state = CallState.idle()
         self._bt_hfp_status = HfpAudioStatus()
         self._call_duration_timer_id: int | None = None
         self._filter_dialog: NotificationFilterDialog | None = None
 
+        self._nav_rows: dict[str, Gtk.ListBoxRow] = {}
+        self._row_id_to_name: dict[int, str] = {}
+        self._rail_nav_buttons: dict[str, Gtk.Button] = {}
+
         self.set_title("PhoneLink")
-        self.set_default_size(980, 680)
+        self.set_default_size(1040, 700)
         self.set_hide_on_close(True)
         self.connect("close-request", self._on_close_request)
         self.connect("notify::is-active", self._on_is_active_changed)
@@ -169,47 +200,89 @@ class MainWindow(Adw.ApplicationWindow):
         self._toast_overlay = Adw.ToastOverlay()
         self.set_content(self._toast_overlay)
 
-        toolbar_view = Adw.ToolbarView()
-        self._toast_overlay.set_child(toolbar_view)
+        root_split = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        root_split.set_hexpand(True)
+        root_split.set_vexpand(True)
+        self._toast_overlay.set_child(root_split)
 
-        # Build content & view stack first so ViewSwitcher can bind to it.
-        self._view_stack = Adw.ViewStack()
+        self._main_menu = self._build_main_menu()
+
+        # Left minimizable sidebar stack: "expanded" (255px) <-> "rail" (64px)
+        self._sidebar_stack = Gtk.Stack()
+        self._sidebar_stack.set_transition_type(Gtk.StackTransitionType.NONE)
+        self._sidebar_stack.set_hhomogeneous(False)
+        self._sidebar_stack.set_vexpand(True)
+        self._sidebar_stack.set_hexpand(False)
+
+        expanded_sidebar = self._build_expanded_sidebar()
+        rail_sidebar = self._build_rail_sidebar()
+        self._sidebar_stack.add_named(expanded_sidebar, "expanded")
+        self._sidebar_stack.add_named(rail_sidebar, "rail")
+        self._sidebar_stack.set_visible_child_name("expanded")
+        root_split.append(self._sidebar_stack)
+
+        # Right main pane with clean header bar (0 top tabs)
+        toolbar_view = Adw.ToolbarView()
+        toolbar_view.set_hexpand(True)
+        toolbar_view.set_vexpand(True)
+        toolbar_view.add_css_class("phonelink-content")
 
         header = self._build_header_bar()
         toolbar_view.add_top_bar(header)
 
-        root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        content_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        content_box.set_hexpand(True)
+        content_box.set_vexpand(True)
 
         self._error_banner = Adw.Banner(title="", button_label="Dismiss")
         self._error_banner.set_revealed(False)
         self._error_banner.connect("button-clicked", lambda _b: self.clear_banner_error())
-        root_box.append(self._error_banner)
+        content_box.append(self._error_banner)
 
-        root_box.append(self._build_global_call_bar())
+        content_box.append(self._build_global_call_bar())
         self._global_call_separator = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
         self._global_call_separator.set_visible(False)
-        root_box.append(self._global_call_separator)
+        content_box.append(self._global_call_separator)
 
-        self._split_view = Adw.OverlaySplitView()
-        self._split_view.set_vexpand(True)
-        self._split_view.set_min_sidebar_width(300)
-        self._split_view.set_max_sidebar_width(420)
-        self._split_view.set_sidebar_width_fraction(0.36)
+        self._view_stack = Adw.ViewStack()
+        self._view_stack.set_hexpand(True)
+        self._view_stack.set_vexpand(True)
 
-        sidebar_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        # 1. Notifications page (NowPlayingBar above NotificationList in Adw.Clamp)
+        notif_scrolled = Gtk.ScrolledWindow()
+        notif_scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        notif_scrolled.set_hexpand(True)
+        notif_scrolled.set_vexpand(True)
+
+        notif_clamp = Adw.Clamp(maximum_size=760)
+        notif_clamp.set_hexpand(True)
+        notif_clamp.set_vexpand(True)
+        notif_clamp.set_margin_top(8)
+        notif_clamp.set_margin_bottom(12)
+        notif_clamp.set_margin_start(12)
+        notif_clamp.set_margin_end(12)
+
+        notif_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        notif_box.set_hexpand(True)
+        notif_box.set_vexpand(True)
         self._now_playing = NowPlayingBar(on_action=on_media_action)
-        sidebar_box.append(self._now_playing)
-        sidebar_box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+        self._now_playing_bar = self._now_playing
+        notif_box.append(self._now_playing)
         self._notification_list = NotificationList(
             on_dismiss=on_dismiss_notification,
             on_reply=on_reply_notification,
             on_clear_all=on_clear_all_notifications,
             on_open_filter=on_open_filter,
         )
-        sidebar_box.append(self._notification_list)
-        self._split_view.set_sidebar(sidebar_box)
+        self._notification_list.set_vexpand(True)
+        notif_box.append(self._notification_list)
+        notif_clamp.set_child(notif_box)
+        notif_scrolled.set_child(notif_clamp)
 
-        # Screen tab
+        notif_page = self._view_stack.add_titled(notif_scrolled, "notifications", "Notifications")
+        notif_page.set_icon_name("notifications-symbolic")
+
+        # 2. Screen tab
         self._screen_view = ScreenView(
             on_open_pairing=self._on_open_pairing,
             on_start_mirroring=self._on_screen_start,
@@ -222,7 +295,7 @@ class MainWindow(Adw.ApplicationWindow):
         screen_page = self._view_stack.add_titled(self._screen_view, "screen", "Screen")
         screen_page.set_icon_name("phone-symbolic")
 
-        # Photos tab
+        # 3. Photos tab
         self._photos_view = PhotosView(
             on_refresh=on_photos_refresh,
             on_load_more=on_photos_load_more,
@@ -237,7 +310,7 @@ class MainWindow(Adw.ApplicationWindow):
         photos_page = self._view_stack.add_titled(self._photos_view, "photos", "Photos")
         photos_page.set_icon_name("folder-pictures-symbolic")
 
-        # Messages tab
+        # 4. Messages tab
         self._messages_view = MessagesView(
             on_refresh=on_sms_refresh,
             on_load_more_threads=on_sms_load_more_threads,
@@ -249,7 +322,7 @@ class MainWindow(Adw.ApplicationWindow):
         messages_page = self._view_stack.add_titled(self._messages_view, "messages", "Messages")
         messages_page.set_icon_name("mail-unread-symbolic")
 
-        # Calls tab
+        # 5. Calls tab
         self._calls_view = CallsView(
             on_refresh=on_calls_refresh,
             on_load_more_call_log=on_load_more_call_log,
@@ -260,7 +333,7 @@ class MainWindow(Adw.ApplicationWindow):
         calls_page = self._view_stack.add_titled(self._calls_view, "calls", "Calls")
         calls_page.set_icon_name("call-start-symbolic")
 
-        # Files tab
+        # 6. Files tab
         self._files_view = FilesView(
             on_send_files=self._on_send_files,
             on_cancel_transfer=self._on_cancel_transfer,
@@ -270,104 +343,29 @@ class MainWindow(Adw.ApplicationWindow):
         files_page = self._view_stack.add_titled(self._files_view, "files", "Files")
         files_page.set_icon_name("folder-documents-symbolic")
 
-        # Device tab
+        # 7. Device & Settings tab
         device_scrolled = Gtk.ScrolledWindow()
         device_scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         device_prefs = self._build_device_preferences_page()
         device_scrolled.set_child(device_prefs)
 
-        device_page = self._view_stack.add_titled(device_scrolled, "device", "Device")
-        device_page.set_icon_name("smartphone-symbolic")
+        device_page = self._view_stack.add_titled(device_scrolled, "device", "Device & Settings")
+        device_page.set_icon_name("emblem-system-symbolic")
 
         self._view_stack.connect("notify::visible-child-name", self._on_visible_tab_changed)
 
-        self._split_view.set_content(self._view_stack)
-        root_box.append(self._split_view)
-        toolbar_view.set_content(root_box)
+        content_box.append(self._view_stack)
+        toolbar_view.set_content(content_box)
+        root_split.append(toolbar_view)
 
+        self._view_stack.set_visible_child_name("notifications")
+        self._sync_nav_selection("notifications")
         self.set_connection_status(False, None, has_paired_devices=False)
         self.set_device_status(None)
         self.set_lock_state(None)
         self.set_clipboard_state(None, auto_sync=True)
 
-    def _build_header_bar(self) -> Adw.HeaderBar:
-        header = Adw.HeaderBar()
-
-        # Left status cluster: device badge, battery, Wi-Fi
-        status_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-
-        badge_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        badge_box.add_css_class("card")
-        badge_inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        badge_inner.set_margin_top(4)
-        badge_inner.set_margin_bottom(4)
-        badge_inner.set_margin_start(8)
-        badge_inner.set_margin_end(8)
-
-        self._conn_icon = Gtk.Image.new_from_icon_name("network-offline-symbolic")
-        self._conn_icon.set_pixel_size(16)
-        badge_inner.append(self._conn_icon)
-
-        self._device_badge_label = Gtk.Label(label="Not Paired")
-        self._device_badge_label.add_css_class("caption-heading")
-        self._device_badge_label.set_ellipsize(Pango.EllipsizeMode.END)
-        self._device_badge_label.set_max_width_chars(18)
-        badge_inner.append(self._device_badge_label)
-
-        badge_box.append(badge_inner)
-        status_box.append(badge_box)
-
-        battery_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-        self._battery_icon = Gtk.Image.new_from_icon_name("battery-missing-symbolic")
-        self._battery_icon.set_pixel_size(16)
-        battery_box.append(self._battery_icon)
-
-        self._battery_label = Gtk.Label(label="--")
-        self._battery_label.add_css_class("caption")
-        self._battery_label.add_css_class("numeric")
-        battery_box.append(self._battery_label)
-        status_box.append(battery_box)
-
-        self._wifi_icon = Gtk.Image.new_from_icon_name("network-wireless-offline-symbolic")
-        self._wifi_icon.set_pixel_size(16)
-        self._wifi_icon.set_tooltip_text("Wi-Fi status unavailable")
-        status_box.append(self._wifi_icon)
-
-        header.pack_start(status_box)
-
-        # Center view switcher
-        switcher = Adw.ViewSwitcher()
-        switcher.set_stack(self._view_stack)
-        switcher.set_policy(Adw.ViewSwitcherPolicy.NARROW)
-        self._view_switcher = switcher
-        header.set_title_widget(switcher)
-
-        # Right quick toggles & main menu
-        self._dnd_button = Gtk.ToggleButton()
-        self._dnd_button.set_icon_name("notifications-disabled-symbolic")
-        self._dnd_button.set_tooltip_text("Toggle Do Not Disturb")
-        self._dnd_button.connect("toggled", self._on_dnd_toggled)
-        header.pack_end(self._dnd_button)
-
-        self._ringer_button = Gtk.Button()
-        self._ringer_button.set_tooltip_text("Cycle Ringer Mode (Ring / Vibrate / Silent)")
-        ringer_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-        self._ringer_icon = Gtk.Image.new_from_icon_name(ringer_icon_name("normal"))
-        self._ringer_icon.set_pixel_size(16)
-        self._ringer_label = Gtk.Label(label=ringer_label("normal"))
-        ringer_box.append(self._ringer_icon)
-        ringer_box.append(self._ringer_label)
-        self._ringer_button.set_child(ringer_box)
-        self._ringer_button.connect("clicked", self._on_ringer_clicked)
-        header.pack_end(self._ringer_button)
-
-        self._send_clipboard_button = Gtk.Button(
-            icon_name="edit-copy-symbolic",
-            tooltip_text="Send Clipboard to Phone (Ctrl+Shift+V)",
-        )
-        self._send_clipboard_button.connect("clicked", lambda _b: self._on_send_clipboard())
-        header.pack_end(self._send_clipboard_button)
-
+    def _build_main_menu(self) -> Gio.Menu:
         menu = Gio.Menu()
         nav_section = Gio.Menu()
         nav_section.append("Notification Filter…", "app.notification-filter")
@@ -381,15 +379,397 @@ class MainWindow(Adw.ApplicationWindow):
         quit_section = Gio.Menu()
         quit_section.append("Quit PhoneLink", "app.quit")
         menu.append_section(None, quit_section)
+        return menu
 
-        menu_button = Gtk.MenuButton(
+    def _build_header_bar(self) -> Adw.HeaderBar:
+        header = Adw.HeaderBar()
+
+        self._page_title_label = Gtk.Label(label="Notifications")
+        self._page_title_label.set_use_markup(False)
+        self._page_title_label.add_css_class("heading")
+        self._page_title_label.set_ellipsize(Pango.EllipsizeMode.END)
+        header.pack_start(self._page_title_label)
+
+        # Pack menu button FIRST via pack_end so GTK4 right-to-left stacking places
+        # it cleanly next to the window controls. Visible only when sidebar is minimized.
+        self._header_menu_button = Gtk.MenuButton(
             icon_name="open-menu-symbolic",
-            menu_model=menu,
+            menu_model=self._main_menu,
             tooltip_text="Main Menu",
         )
-        header.pack_end(menu_button)
+        self._header_menu_button.set_visible(False)
+        header.pack_end(self._header_menu_button)
 
         return header
+
+    def _build_nav_row(self, name: str, title: str, icon_name: str, *, with_badge: bool = False) -> Gtk.ListBoxRow:
+        row = Gtk.ListBoxRow()
+        row.add_css_class("phonelink-nav-row")
+
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        box.set_margin_top(4)
+        box.set_margin_bottom(4)
+        box.set_margin_start(6)
+        box.set_margin_end(6)
+
+        icon = Gtk.Image.new_from_icon_name(icon_name)
+        icon.set_pixel_size(16)
+        box.append(icon)
+
+        label = Gtk.Label(label=title)
+        label.set_use_markup(False)
+        label.set_xalign(0.0)
+        label.set_hexpand(True)
+        label.set_ellipsize(Pango.EllipsizeMode.END)
+        box.append(label)
+
+        if with_badge:
+            self._notif_count_badge = Gtk.Label(label="0")
+            self._notif_count_badge.set_use_markup(False)
+            self._notif_count_badge.add_css_class("phonelink-badge")
+            self._notif_count_badge.add_css_class("numeric")
+            self._notif_count_badge.set_valign(Gtk.Align.CENTER)
+            self._notif_count_badge.set_visible(False)
+            box.append(self._notif_count_badge)
+
+        row.set_child(box)
+        self._nav_rows[name] = row
+        self._row_id_to_name[id(row)] = name
+        return row
+
+    def _build_expanded_sidebar(self) -> Gtk.Box:
+        sidebar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        sidebar.set_size_request(255, -1)
+        sidebar.set_hexpand(False)
+        sidebar.set_vexpand(True)
+        sidebar.add_css_class("phonelink-sidebar")
+
+        # Header row (48px): logo + title + menu + collapse button
+        header_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        header_row.set_size_request(-1, 48)
+        header_row.set_margin_start(12)
+        header_row.set_margin_end(8)
+        header_row.set_margin_top(4)
+
+        header_row.append(create_logo_widget(22))
+
+        brand_label = Gtk.Label(label="PhoneLink")
+        brand_label.set_use_markup(False)
+        brand_label.add_css_class("heading")
+        brand_label.set_xalign(0.0)
+        brand_label.set_hexpand(True)
+        header_row.append(brand_label)
+
+        self._sidebar_menu_button = Gtk.MenuButton(
+            icon_name="open-menu-symbolic",
+            menu_model=self._main_menu,
+            tooltip_text="Main Menu",
+        )
+        self._sidebar_menu_button.add_css_class("flat")
+        header_row.append(self._sidebar_menu_button)
+
+        self._collapse_sidebar_button = Gtk.Button(
+            icon_name="go-previous-symbolic",
+            tooltip_text="Minimize sidebar",
+        )
+        self._collapse_sidebar_button.add_css_class("flat")
+        self._collapse_sidebar_button.connect(
+            "clicked", lambda _b: self.set_sidebar_minimized(True)
+        )
+        header_row.append(self._collapse_sidebar_button)
+        sidebar.append(header_row)
+
+        # Compact Device Card
+        device_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        device_card.add_css_class("phonelink-device-card")
+        device_card.set_margin_start(10)
+        device_card.set_margin_end(10)
+
+        status_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+
+        self._conn_icon = Gtk.Image.new_from_icon_name("network-offline-symbolic")
+        self._conn_icon.set_pixel_size(16)
+        status_row.append(self._conn_icon)
+
+        self._device_badge_label = Gtk.Label(label="Not Paired")
+        self._device_badge_label.set_use_markup(False)
+        self._device_badge_label.add_css_class("caption-heading")
+        self._device_badge_label.set_ellipsize(Pango.EllipsizeMode.END)
+        self._device_badge_label.set_xalign(0.0)
+        self._device_badge_label.set_hexpand(True)
+        status_row.append(self._device_badge_label)
+
+        self._wifi_icon = Gtk.Image.new_from_icon_name("network-wireless-offline-symbolic")
+        self._wifi_icon.set_pixel_size(15)
+        self._wifi_icon.set_tooltip_text("Wi-Fi status unavailable")
+        status_row.append(self._wifi_icon)
+
+        self._battery_icon = Gtk.Image.new_from_icon_name("battery-missing-symbolic")
+        self._battery_icon.set_pixel_size(15)
+        status_row.append(self._battery_icon)
+
+        self._battery_label = Gtk.Label(label="--")
+        self._battery_label.set_use_markup(False)
+        self._battery_label.add_css_class("caption")
+        self._battery_label.add_css_class("numeric")
+        status_row.append(self._battery_label)
+
+        device_card.append(status_row)
+        device_card.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+
+        controls_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        controls_row.add_css_class("phonelink-quick-controls")
+
+        self._dnd_button = Gtk.ToggleButton()
+        self._dnd_button.set_icon_name("notifications-disabled-symbolic")
+        self._dnd_button.set_tooltip_text("Toggle Do Not Disturb")
+        self._dnd_button.connect("toggled", self._on_dnd_toggled)
+        controls_row.append(self._dnd_button)
+
+        self._ringer_button = Gtk.Button()
+        self._ringer_button.set_hexpand(True)
+        self._ringer_button.set_tooltip_text("Cycle Ringer Mode (Ring / Vibrate / Silent)")
+        ringer_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        ringer_box.set_halign(Gtk.Align.CENTER)
+        self._ringer_icon = Gtk.Image.new_from_icon_name(ringer_icon_name("normal"))
+        self._ringer_icon.set_pixel_size(16)
+        self._ringer_label = Gtk.Label(label=ringer_label("normal"))
+        self._ringer_label.set_use_markup(False)
+        ringer_box.append(self._ringer_icon)
+        ringer_box.append(self._ringer_label)
+        self._ringer_button.set_child(ringer_box)
+        self._ringer_button.connect("clicked", self._on_ringer_clicked)
+        controls_row.append(self._ringer_button)
+
+        self._send_clipboard_button = Gtk.Button(
+            icon_name="edit-copy-symbolic",
+            tooltip_text="Send Clipboard to Phone (Ctrl+Shift+V)",
+        )
+        self._send_clipboard_button.connect("clicked", lambda _b: self._on_send_clipboard())
+        controls_row.append(self._send_clipboard_button)
+
+        device_card.append(controls_row)
+        sidebar.append(device_card)
+
+        # Primary navigation list
+        nav_scrolled = Gtk.ScrolledWindow()
+        nav_scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        nav_scrolled.set_vexpand(True)
+
+        self._nav_listbox = Gtk.ListBox()
+        self._nav_listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self._nav_listbox.add_css_class("navigation-sidebar")
+        self._nav_listbox.set_margin_start(6)
+        self._nav_listbox.set_margin_end(6)
+        self._nav_listbox.set_margin_top(4)
+        self._nav_listbox.connect("row-selected", self._on_nav_row_selected)
+
+        for name, title, icon_name in _NAV_PRIMARY_ITEMS:
+            row = self._build_nav_row(
+                name,
+                title,
+                icon_name,
+                with_badge=(name == "notifications"),
+            )
+            self._nav_listbox.append(row)
+
+        nav_scrolled.set_child(self._nav_listbox)
+        sidebar.append(nav_scrolled)
+
+        # Bottom separator + Device & Settings row
+        sidebar.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+
+        self._nav_bottom_listbox = Gtk.ListBox()
+        self._nav_bottom_listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self._nav_bottom_listbox.add_css_class("navigation-sidebar")
+        self._nav_bottom_listbox.set_margin_start(6)
+        self._nav_bottom_listbox.set_margin_end(6)
+        self._nav_bottom_listbox.set_margin_top(2)
+        self._nav_bottom_listbox.set_margin_bottom(8)
+        self._nav_bottom_listbox.connect("row-selected", self._on_nav_row_selected)
+
+        for name, title, icon_name in _NAV_BOTTOM_ITEMS:
+            self._nav_bottom_listbox.append(self._build_nav_row(name, title, icon_name))
+
+        sidebar.append(self._nav_bottom_listbox)
+        return sidebar
+
+    def _build_rail_sidebar(self) -> Gtk.Box:
+        rail = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        rail.set_size_request(64, -1)
+        rail.set_hexpand(False)
+        rail.set_vexpand(True)
+        rail.add_css_class("phonelink-rail")
+
+        logo_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        logo_box.set_size_request(-1, 48)
+        logo_box.set_halign(Gtk.Align.CENTER)
+        logo_box.set_valign(Gtk.Align.CENTER)
+        logo_box.append(create_logo_widget(26))
+        rail.append(logo_box)
+
+        self._expand_sidebar_button = Gtk.Button(
+            icon_name="go-next-symbolic",
+            tooltip_text="Expand sidebar",
+        )
+        self._expand_sidebar_button.add_css_class("flat")
+        self._expand_sidebar_button.add_css_class("phonelink-rail-btn")
+        self._expand_sidebar_button.set_size_request(44, 44)
+        self._expand_sidebar_button.set_halign(Gtk.Align.CENTER)
+        self._expand_sidebar_button.connect(
+            "clicked", lambda _b: self.set_sidebar_minimized(False)
+        )
+        rail.append(self._expand_sidebar_button)
+
+        # Compact status + battery pill opening Quick Controls popover
+        self._rail_quick_popover = self._build_rail_quick_popover()
+        self._rail_status_button = Gtk.MenuButton(tooltip_text="Device status & quick controls")
+        self._rail_status_button.add_css_class("flat")
+        self._rail_status_button.add_css_class("phonelink-rail-btn")
+        self._rail_status_button.set_size_request(44, 44)
+        self._rail_status_button.set_halign(Gtk.Align.CENTER)
+        self._rail_status_button.set_popover(self._rail_quick_popover)
+
+        status_inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        status_inner.set_halign(Gtk.Align.CENTER)
+        status_inner.set_valign(Gtk.Align.CENTER)
+
+        self._rail_conn_icon = Gtk.Image.new_from_icon_name("network-offline-symbolic")
+        self._rail_conn_icon.set_pixel_size(14)
+        status_inner.append(self._rail_conn_icon)
+
+        self._rail_battery_label = Gtk.Label(label="--")
+        self._rail_battery_label.set_use_markup(False)
+        self._rail_battery_label.add_css_class("caption")
+        self._rail_battery_label.add_css_class("numeric")
+        status_inner.append(self._rail_battery_label)
+
+        self._rail_status_button.set_child(status_inner)
+        rail.append(self._rail_status_button)
+
+        rail.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+
+        # Primary 44x44 rail icon buttons
+        nav_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        nav_col.set_halign(Gtk.Align.CENTER)
+        nav_col.set_vexpand(True)
+        nav_col.set_margin_top(2)
+
+        for name, title, icon_name in _NAV_PRIMARY_ITEMS:
+            btn = Gtk.Button(icon_name=icon_name, tooltip_text=title)
+            btn.add_css_class("phonelink-rail-btn")
+            btn.add_css_class("flat")
+            btn.set_size_request(44, 44)
+            btn.set_halign(Gtk.Align.CENTER)
+            btn.connect("clicked", lambda _b, target=name: self.set_visible_tab(target))
+            self._rail_nav_buttons[name] = btn
+
+            if name == "notifications":
+                overlay = Gtk.Overlay()
+                overlay.set_child(btn)
+                self._rail_notif_badge = Gtk.Label(label="0")
+                self._rail_notif_badge.set_use_markup(False)
+                self._rail_notif_badge.add_css_class("phonelink-badge")
+                self._rail_notif_badge.add_css_class("numeric")
+                self._rail_notif_badge.set_halign(Gtk.Align.END)
+                self._rail_notif_badge.set_valign(Gtk.Align.START)
+                self._rail_notif_badge.set_can_target(False)
+                self._rail_notif_badge.set_visible(False)
+                overlay.add_overlay(self._rail_notif_badge)
+                nav_col.append(overlay)
+            else:
+                nav_col.append(btn)
+
+        rail.append(nav_col)
+
+        rail.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+
+        # Bottom Device & Settings rail icon button
+        for name, title, icon_name in _NAV_BOTTOM_ITEMS:
+            btn = Gtk.Button(icon_name=icon_name, tooltip_text=title)
+            btn.add_css_class("phonelink-rail-btn")
+            btn.add_css_class("flat")
+            btn.set_size_request(44, 44)
+            btn.set_halign(Gtk.Align.CENTER)
+            btn.set_margin_bottom(8)
+            btn.connect("clicked", lambda _b, target=name: self.set_visible_tab(target))
+            self._rail_nav_buttons[name] = btn
+            rail.append(btn)
+
+        return rail
+
+    def _build_rail_quick_popover(self) -> Gtk.Popover:
+        popover = Gtk.Popover()
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.set_margin_top(10)
+        box.set_margin_bottom(10)
+        box.set_margin_start(12)
+        box.set_margin_end(12)
+        box.set_size_request(210, -1)
+
+        self._rail_device_label = Gtk.Label(label="Not Paired")
+        self._rail_device_label.set_use_markup(False)
+        self._rail_device_label.add_css_class("heading")
+        self._rail_device_label.set_xalign(0.0)
+        self._rail_device_label.set_ellipsize(Pango.EllipsizeMode.END)
+        box.append(self._rail_device_label)
+
+        self._rail_status_summary_label = Gtk.Label(label="Unavailable")
+        self._rail_status_summary_label.set_use_markup(False)
+        self._rail_status_summary_label.add_css_class("caption")
+        self._rail_status_summary_label.add_css_class("dim-label")
+        self._rail_status_summary_label.set_xalign(0.0)
+        self._rail_status_summary_label.set_ellipsize(Pango.EllipsizeMode.END)
+        box.append(self._rail_status_summary_label)
+
+        box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+
+        controls = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        controls.add_css_class("phonelink-quick-controls")
+
+        self._rail_dnd_button = Gtk.ToggleButton()
+        self._rail_dnd_button.set_tooltip_text("Toggle Do Not Disturb")
+        dnd_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        dnd_icon = Gtk.Image.new_from_icon_name("notifications-disabled-symbolic")
+        dnd_icon.set_pixel_size(16)
+        dnd_lbl = Gtk.Label(label="Do Not Disturb")
+        dnd_lbl.set_use_markup(False)
+        dnd_row.append(dnd_icon)
+        dnd_row.append(dnd_lbl)
+        self._rail_dnd_button.set_child(dnd_row)
+        self._rail_dnd_button.connect("toggled", self._on_dnd_toggled)
+        controls.append(self._rail_dnd_button)
+
+        self._rail_ringer_button = Gtk.Button()
+        self._rail_ringer_button.set_tooltip_text("Cycle Ringer Mode (Ring / Vibrate / Silent)")
+        ringer_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self._rail_ringer_icon = Gtk.Image.new_from_icon_name(ringer_icon_name("normal"))
+        self._rail_ringer_icon.set_pixel_size(16)
+        self._rail_ringer_label = Gtk.Label(label=ringer_label("normal"))
+        self._rail_ringer_label.set_use_markup(False)
+        ringer_row.append(self._rail_ringer_icon)
+        ringer_row.append(self._rail_ringer_label)
+        self._rail_ringer_button.set_child(ringer_row)
+        self._rail_ringer_button.connect("clicked", self._on_ringer_clicked)
+        controls.append(self._rail_ringer_button)
+
+        self._rail_send_clipboard_button = Gtk.Button(
+            tooltip_text="Send Clipboard to Phone (Ctrl+Shift+V)",
+        )
+        clip_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        clip_icon = Gtk.Image.new_from_icon_name("edit-copy-symbolic")
+        clip_icon.set_pixel_size(16)
+        clip_lbl = Gtk.Label(label="Send Clipboard")
+        clip_lbl.set_use_markup(False)
+        clip_row.append(clip_icon)
+        clip_row.append(clip_lbl)
+        self._rail_send_clipboard_button.set_child(clip_row)
+        self._rail_send_clipboard_button.connect("clicked", lambda _b: self._on_send_clipboard())
+        controls.append(self._rail_send_clipboard_button)
+
+        box.append(controls)
+        popover.set_child(box)
+        return popover
 
     def _build_device_preferences_page(self) -> Adw.PreferencesPage:
         page = Adw.PreferencesPage()
@@ -464,8 +844,16 @@ class MainWindow(Adw.ApplicationWindow):
     def _on_dnd_toggled(self, button: Gtk.ToggleButton) -> None:
         if self._updating:
             return
-        value = "on" if button.get_active() else "off"
-        self._on_quick_toggle("dnd", value)
+        active = bool(button.get_active())
+        self._dnd_enabled = active
+        other = self._rail_dnd_button if button is self._dnd_button else self._dnd_button
+        prev_updating = self._updating
+        self._updating = True
+        try:
+            other.set_active(active)
+        finally:
+            self._updating = prev_updating
+        self._on_quick_toggle("dnd", "on" if active else "off")
 
     def _on_ringer_clicked(self, _button: Gtk.Button) -> None:
         if self._updating:
@@ -487,15 +875,105 @@ class MainWindow(Adw.ApplicationWindow):
             return
         self._on_toggle_auto_clipboard_sync(bool(row.get_active()))
 
+    def _on_nav_row_selected(
+        self,
+        _list_box: Gtk.ListBox,
+        row: Gtk.ListBoxRow | None,
+    ) -> None:
+        if self._updating or row is None:
+            return
+        name = self._row_id_to_name.get(id(row))
+        if name is not None:
+            self.set_visible_tab(name)
+
     def _on_visible_tab_changed(self, stack: Adw.ViewStack, _pspec: object) -> None:
         name = stack.get_visible_child_name()
-        if name is not None and self._on_tab_changed is not None:
-            self._on_tab_changed(name)
+        if name is not None:
+            self._sync_nav_selection(name)
+            if self._on_tab_changed is not None:
+                self._on_tab_changed(name)
+
+    def _sync_nav_selection(self, name: str) -> None:
+        title = _NAV_PAGE_TITLES.get(name)
+        if title is not None:
+            self._page_title_label.set_label(title)
+
+        prev_updating = self._updating
+        self._updating = True
+        try:
+            row = self._nav_rows.get(name)
+            if name == "device" and row is not None:
+                self._nav_listbox.unselect_all()
+                self._nav_bottom_listbox.select_row(row)
+            elif row is not None:
+                self._nav_bottom_listbox.unselect_all()
+                self._nav_listbox.select_row(row)
+
+            for btn_name, btn in self._rail_nav_buttons.items():
+                if btn_name == name:
+                    btn.remove_css_class("flat")
+                    btn.add_css_class("suggested-action")
+                else:
+                    btn.remove_css_class("suggested-action")
+                    btn.add_css_class("flat")
+        finally:
+            self._updating = prev_updating
+
+    def _refresh_quick_controls(self) -> None:
+        self._dnd_button.set_sensitive(self._connected)
+        self._ringer_button.set_sensitive(self._connected)
+        self._send_clipboard_button.set_sensitive(self._connected)
+        self._rail_dnd_button.set_sensitive(self._connected)
+        self._rail_ringer_button.set_sensitive(self._connected)
+        self._rail_send_clipboard_button.set_sensitive(self._connected)
+
+        prev_updating = self._updating
+        self._updating = True
+        try:
+            self._dnd_button.set_active(self._dnd_enabled)
+            self._rail_dnd_button.set_active(self._dnd_enabled)
+
+            icon = ringer_icon_name(self._ringer_mode)
+            lbl = ringer_label(self._ringer_mode)
+            self._ringer_icon.set_from_icon_name(icon)
+            self._ringer_label.set_label(lbl)
+            self._rail_ringer_icon.set_from_icon_name(icon)
+            self._rail_ringer_label.set_label(lbl)
+        finally:
+            self._updating = prev_updating
+
+    @property
+    def sidebar_minimized(self) -> bool:
+        """Return whether the left sidebar is minimized to the always-open 64px icon rail."""
+        return self._sidebar_minimized
+
+    def set_sidebar_minimized(self, minimized: bool) -> None:
+        """Switch between the 255px expanded sidebar and the always-open 64px icon rail."""
+        self._sidebar_minimized = bool(minimized)
+        self._sidebar_stack.set_visible_child_name(
+            "rail" if self._sidebar_minimized else "expanded"
+        )
+        self._header_menu_button.set_visible(self._sidebar_minimized)
+
+    def toggle_sidebar(self) -> None:
+        """Toggle between expanded sidebar and minimized 64px icon rail."""
+        self.set_sidebar_minimized(not self._sidebar_minimized)
 
     @property
     def visible_tab_name(self) -> str | None:
         """Return the name of the currently visible ViewStack tab."""
         return self._view_stack.get_visible_child_name()
+
+    def set_visible_tab(self, name: str) -> None:
+        """Switch to `name` in `_view_stack` and sync sidebar selection and header title."""
+        if name not in _NAV_PAGE_TITLES:
+            return
+        self._view_stack.set_visible_child_name(name)
+        self._sync_nav_selection(name)
+
+    def focus_notifications_tab(self) -> None:
+        """Switch the main ViewStack to the Notifications tab."""
+        self.set_visible_tab("notifications")
 
     def _refresh_screen_status_page(self) -> None:
         self._screen_view.set_connection_status(
@@ -780,7 +1258,7 @@ class MainWindow(Adw.ApplicationWindow):
 
     def focus_calls_tab(self) -> None:
         """Switch the main ViewStack to the Calls tab."""
-        self._view_stack.set_visible_child_name("calls")
+        self.set_visible_tab("calls")
 
     def stop_timers(self) -> None:
         """Stop all active GLib timers owned by the window and its child views."""
@@ -813,7 +1291,7 @@ class MainWindow(Adw.ApplicationWindow):
         *,
         has_paired_devices: bool | None = None,
     ) -> None:
-        """Update header badge, quick-toggle sensitivity, and Screen/Device connection state."""
+        """Update sidebar/rail device badge, quick-toggle sensitivity, and view states."""
         self._connected = bool(connected)
         self._device_label = device_label
         if has_paired_devices is not None:
@@ -824,21 +1302,34 @@ class MainWindow(Adw.ApplicationWindow):
         if self._connected:
             label = device_label or "Android Device"
             self._conn_icon.set_from_icon_name("phone-symbolic")
+            self._conn_icon.add_css_class("phonelink-status-online")
+            self._rail_conn_icon.set_from_icon_name("phone-symbolic")
+            self._rail_conn_icon.add_css_class("phonelink-status-online")
             self._device_badge_label.set_label(label)
+            self._rail_device_label.set_label(label)
             self._summary_conn_row.set_subtitle(f"Connected ({label})")
+            self._rail_status_button.set_tooltip_text(f"{label} — Quick Controls")
         elif self._has_paired_devices:
             label = device_label or "Paired Device"
             self._conn_icon.set_from_icon_name("network-offline-symbolic")
+            self._conn_icon.remove_css_class("phonelink-status-online")
+            self._rail_conn_icon.set_from_icon_name("network-offline-symbolic")
+            self._rail_conn_icon.remove_css_class("phonelink-status-online")
             self._device_badge_label.set_label(f"{label} (Offline)")
+            self._rail_device_label.set_label(f"{label} (Offline)")
             self._summary_conn_row.set_subtitle(f"Disconnected ({label})")
+            self._rail_status_button.set_tooltip_text(f"{label} (Offline)")
         else:
             self._conn_icon.set_from_icon_name("network-offline-symbolic")
+            self._conn_icon.remove_css_class("phonelink-status-online")
+            self._rail_conn_icon.set_from_icon_name("network-offline-symbolic")
+            self._rail_conn_icon.remove_css_class("phonelink-status-online")
             self._device_badge_label.set_label("Not Paired")
+            self._rail_device_label.set_label("Not Paired")
             self._summary_conn_row.set_subtitle("No paired devices")
+            self._rail_status_button.set_tooltip_text("Not Paired")
 
-        self._dnd_button.set_sensitive(self._connected)
-        self._ringer_button.set_sensitive(self._connected)
-        self._send_clipboard_button.set_sensitive(self._connected)
+        self._refresh_quick_controls()
         self._photos_view.set_connection_status(self._connected, self._device_label)
         self._messages_view.set_connection_status(self._connected, self._device_label)
         self._calls_view.set_connection_status(self._connected, self._device_label)
@@ -850,57 +1341,60 @@ class MainWindow(Adw.ApplicationWindow):
     def set_device_status(self, status: DeviceStatus | None) -> None:
         """Apply phone battery, Wi-Fi, DND, and ringer state without echoing signals."""
         self._device_status = status
-        self._updating = True
-        try:
-            if status is None:
-                self._battery_icon.set_from_icon_name("battery-missing-symbolic")
-                self._battery_label.set_label("--")
-                self._wifi_icon.set_from_icon_name("network-wireless-offline-symbolic")
-                self._wifi_icon.set_tooltip_text("Wi-Fi status unavailable")
-                self._dnd_button.set_active(False)
-                self._ringer_mode = "normal"
-                self._ringer_icon.set_from_icon_name(ringer_icon_name("normal"))
-                self._ringer_label.set_label(ringer_label("normal"))
-                self._summary_battery_row.set_subtitle("Unavailable")
-                self._summary_wifi_row.set_subtitle("Unavailable")
-                self._summary_sound_row.set_subtitle("Unavailable")
-                return
+        if status is None:
+            self._battery_icon.set_from_icon_name("battery-missing-symbolic")
+            self._battery_label.set_label("--")
+            self._rail_battery_label.set_label("--")
+            self._wifi_icon.set_from_icon_name("network-wireless-offline-symbolic")
+            self._wifi_icon.set_tooltip_text("Wi-Fi status unavailable")
+            self._rail_status_summary_label.set_label("Unavailable")
+            self._dnd_enabled = False
+            self._ringer_mode = "normal"
+            self._summary_battery_row.set_subtitle("Unavailable")
+            self._summary_wifi_row.set_subtitle("Unavailable")
+            self._summary_sound_row.set_subtitle("Unavailable")
+            self._refresh_quick_controls()
+            return
 
-            self._battery_icon.set_from_icon_name(
-                battery_icon_name(status.battery_pct, status.charging)
-            )
-            if status.battery_pct >= 0:
-                pct_text = f"{status.battery_pct}%"
-                self._battery_label.set_label(pct_text)
-                charge_suffix = " (Charging)" if status.charging else ""
-                self._summary_battery_row.set_subtitle(f"{pct_text}{charge_suffix}")
-            else:
-                self._battery_label.set_label("--")
-                self._summary_battery_row.set_subtitle("Unavailable")
+        self._battery_icon.set_from_icon_name(
+            battery_icon_name(status.battery_pct, status.charging)
+        )
+        if status.battery_pct >= 0:
+            pct_text = f"{status.battery_pct}%"
+            self._battery_label.set_label(pct_text)
+            self._rail_battery_label.set_label(pct_text)
+            charge_suffix = " (Charging)" if status.charging else ""
+            self._summary_battery_row.set_subtitle(f"{pct_text}{charge_suffix}")
+            batt_short = f"{pct_text}{charge_suffix}"
+        else:
+            self._battery_label.set_label("--")
+            self._rail_battery_label.set_label("--")
+            self._summary_battery_row.set_subtitle("Unavailable")
+            batt_short = "Battery unavailable"
 
-            self._wifi_icon.set_from_icon_name(
-                wifi_icon_name(status.wifi_connected, status.wifi_signal)
-            )
-            if status.wifi_connected:
-                ssid = status.wifi_ssid or "Connected"
-                self._wifi_icon.set_tooltip_text(f"Wi-Fi: {ssid} (signal {status.wifi_signal}/4)")
-                self._summary_wifi_row.set_subtitle(f"{ssid} (signal {status.wifi_signal}/4)")
-            else:
-                self._wifi_icon.set_tooltip_text("Wi-Fi disconnected")
-                self._summary_wifi_row.set_subtitle("Disconnected")
+        self._wifi_icon.set_from_icon_name(
+            wifi_icon_name(status.wifi_connected, status.wifi_signal)
+        )
+        if status.wifi_connected:
+            ssid = status.wifi_ssid or "Connected"
+            self._wifi_icon.set_tooltip_text(f"Wi-Fi: {ssid} (signal {status.wifi_signal}/4)")
+            self._summary_wifi_row.set_subtitle(f"{ssid} (signal {status.wifi_signal}/4)")
+            wifi_short = ssid
+        else:
+            self._wifi_icon.set_tooltip_text("Wi-Fi disconnected")
+            self._summary_wifi_row.set_subtitle("Disconnected")
+            wifi_short = "Wi-Fi off"
 
-            self._dnd_button.set_active(bool(status.dnd_enabled))
-            self._ringer_mode = status.ringer_mode
-            self._ringer_icon.set_from_icon_name(ringer_icon_name(status.ringer_mode))
-            self._ringer_label.set_label(ringer_label(status.ringer_mode))
+        self._rail_status_summary_label.set_label(f"{batt_short} · {wifi_short}")
+        self._dnd_enabled = bool(status.dnd_enabled)
+        self._ringer_mode = status.ringer_mode
 
-            dnd_text = "DND On" if status.dnd_enabled else "DND Off"
-            access_text = "" if status.dnd_access else " · No DND Access"
-            self._summary_sound_row.set_subtitle(
-                f"Ringer: {ringer_label(status.ringer_mode)} · {dnd_text}{access_text}"
-            )
-        finally:
-            self._updating = False
+        dnd_text = "DND On" if status.dnd_enabled else "DND Off"
+        access_text = "" if status.dnd_access else " · No DND Access"
+        self._summary_sound_row.set_subtitle(
+            f"Ringer: {ringer_label(status.ringer_mode)} · {dnd_text}{access_text}"
+        )
+        self._refresh_quick_controls()
 
     def set_lock_state(self, lock_state: LockState | None) -> None:
         """Update phone lock/screen state on the Screen and Device tabs."""
@@ -917,14 +1411,23 @@ class MainWindow(Adw.ApplicationWindow):
         """Update the collapsible Now Playing bar."""
         self._now_playing.update_media(media)
 
+    def _update_notification_badges(self, count: int) -> None:
+        label = _format_notification_badge(count)
+        visible = count > 0
+        self._notif_count_badge.set_label(label)
+        self._notif_count_badge.set_visible(visible)
+        self._rail_notif_badge.set_label(label)
+        self._rail_notif_badge.set_visible(visible)
+
     def set_notifications(
         self,
         items: list[NotificationItem],
         icon_lookup: Callable[[str], bytes | None],
         connected: bool = True,
     ) -> None:
-        """Refresh the sidebar notification list while preserving reply drafts."""
+        """Refresh the Notifications page feed and live sidebar/rail count badges."""
         self._notification_list.set_notifications(items, icon_lookup, connected=connected)
+        self._update_notification_badges(len(items) if connected else 0)
 
     def show_banner_error(self, message: str) -> None:
         """Reveal the dismissible inline error banner."""
@@ -944,7 +1447,8 @@ class MainWindow(Adw.ApplicationWindow):
         self._toast_overlay.add_toast(toast)
 
     def focus_notification_reply(self, key: str) -> bool:
-        """Focus the inline reply entry for notification `key`, if visible."""
+        """Switch to the Notifications page and focus the inline reply entry for `key`."""
+        self.focus_notifications_tab()
         return self._notification_list.focus_reply(key)
 
     def present_filter_dialog(

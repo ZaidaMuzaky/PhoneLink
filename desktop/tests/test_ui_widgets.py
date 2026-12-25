@@ -861,7 +861,8 @@ def test_main_window_files_tab_and_callbacks():
 
     pages = win._view_stack.get_pages()
     page_names = [pages.get_item(i).get_name() for i in range(pages.get_n_items())]
-    assert page_names == ["screen", "photos", "messages", "calls", "files", "device"]
+    assert page_names == ["notifications", "screen", "photos", "messages", "calls", "files", "device"]
+    assert not hasattr(win, "_view_switcher")
 
     files_page = win._view_stack.get_page(win._files_view)
     assert files_page.get_name() == "files"
@@ -1337,7 +1338,8 @@ def test_main_window_photos_tab_order_and_on_tab_changed(tmp_path):
 
     pages = win._view_stack.get_pages()
     page_names = [pages.get_item(i).get_name() for i in range(pages.get_n_items())]
-    assert page_names == ["screen", "photos", "messages", "calls", "files", "device"]
+    assert page_names == ["notifications", "screen", "photos", "messages", "calls", "files", "device"]
+    assert not hasattr(win, "_view_switcher")
 
     photos_page = win._view_stack.get_page(win._photos_view)
     assert photos_page.get_name() == "photos"
@@ -1432,13 +1434,13 @@ def test_messages_view_states_markup_sim_group_and_callbacks():
     assert view._stack.get_visible_child_name() == "disconnected"
     assert view.active_thread_id is None
 
-    # Connected without SMS permission shows HyperOS 3 / Restricted Settings / Send SMS page.
+    # Connected without SMS permission shows generic sideloaded Restricted Settings guidance.
     view.set_connection_status(True, "Xiaomi 12")
     view.set_threads([], sims=[], permission_granted=False, has_more=False)
     assert view._stack.get_visible_child_name() == "permission"
     perm_desc = view._permission_page.get_description()
-    assert "HyperOS 3" in perm_desc
-    assert "Restricted settings" in perm_desc
+    assert "HyperOS 3" not in perm_desc
+    assert "Allow restricted settings" in perm_desc
     assert "Send SMS" in perm_desc
 
     # Connected with permission and no threads shows empty state.
@@ -1636,13 +1638,13 @@ def test_main_window_messages_tab_order_and_forwarding():
 
     pages = win._view_stack.get_pages()
     page_names = [pages.get_item(i).get_name() for i in range(pages.get_n_items())]
-    assert page_names == ["screen", "photos", "messages", "calls", "files", "device"]
+    assert page_names == ["notifications", "screen", "photos", "messages", "calls", "files", "device"]
 
     messages_page = win._view_stack.get_page(win._messages_view)
     assert messages_page.get_name() == "messages"
     assert messages_page.get_title() == "Messages"
     assert messages_page.get_icon_name() == "mail-unread-symbolic"
-    assert win._view_switcher.get_policy() == Adw.ViewSwitcherPolicy.NARROW
+    assert not hasattr(win, "_view_switcher")
 
     win.set_connection_status(True, "Xiaomi 12")
     thread = SmsThread(
@@ -1737,14 +1739,14 @@ def test_calls_view_states_markup_dtmf_gating_bt_pill_and_sim_selector():
     assert view._stack.get_visible_child_name() == "disconnected"
     assert view._call_banner.get_visible() is False
 
-    # Connected without Call Log permission shows HyperOS 3 Restricted Settings guidance.
+    # Connected without Call Log permission shows generic sideloaded Restricted Settings guidance.
     view.set_connection_status(True, "Xiaomi 12")
     assert view._stack.get_visible_child_name() == "calls"
     view.set_call_log([], permission_granted=False, has_more=False)
     assert view._log_stack.get_visible_child_name() == "permission"
     perm_desc = view._permission_page.get_description()
-    assert "HyperOS 3" in perm_desc
-    assert "Restricted settings" in perm_desc
+    assert "HyperOS 3" not in perm_desc
+    assert "Allow restricted settings" in perm_desc
 
     # Empty call log state.
     view.set_call_log([], permission_granted=True, has_more=False)
@@ -1925,13 +1927,13 @@ def test_main_window_calls_tab_global_call_bar_and_bt_audio_row():
 
     pages = win._view_stack.get_pages()
     page_names = [pages.get_item(i).get_name() for i in range(pages.get_n_items())]
-    assert page_names == ["screen", "photos", "messages", "calls", "files", "device"]
+    assert page_names == ["notifications", "screen", "photos", "messages", "calls", "files", "device"]
 
     calls_page = win._view_stack.get_page(win._calls_view)
     assert calls_page.get_name() == "calls"
     assert calls_page.get_title() == "Calls"
     assert calls_page.get_icon_name() == "call-start-symbolic"
-    assert win._view_switcher.get_policy() == Adw.ViewSwitcherPolicy.NARROW
+    assert not hasattr(win, "_view_switcher")
 
     # Device tab Bluetooth Call Audio row disables markup.
     assert win._summary_bt_audio_row.get_title() == "Bluetooth Call Audio"
@@ -2020,4 +2022,153 @@ def test_main_window_calls_tab_global_call_bar_and_bt_audio_row():
     win.destroy()
     assert win._call_duration_timer_id is None
     assert win._calls_view._duration_timer_id is None
+
+
+@pytest.mark.skipif(not _gtk_available(), reason="GTK4 display unavailable")
+def test_main_window_unified_sidebar_rail_popover_and_badges():
+    from phonelink.ui.main_window import MainWindow
+
+    app = Adw.Application(application_id="dev.phonelink.TestUiSidebar")
+    toggles: list[tuple[str, str]] = []
+    sent_clips: list[bool] = []
+    tab_changes: list[str] = []
+
+    win = MainWindow(
+        application=app,
+        on_quick_toggle=lambda t, v: toggles.append((t, v)),
+        on_media_action=lambda _a, _p: None,
+        on_dismiss_notification=lambda _k: None,
+        on_reply_notification=lambda _k, _t: None,
+        on_clear_all_notifications=lambda: None,
+        on_open_filter=lambda: None,
+        on_open_pairing=lambda: None,
+        on_send_clipboard=lambda: sent_clips.append(True),
+        on_tab_changed=tab_changes.append,
+    )
+
+    # Zero top tabs and 7 ordered pages starting on notifications.
+    assert not hasattr(win, "_view_switcher")
+    pages = win._view_stack.get_pages()
+    page_names = [pages.get_item(i).get_name() for i in range(pages.get_n_items())]
+    assert page_names == [
+        "notifications",
+        "screen",
+        "photos",
+        "messages",
+        "calls",
+        "files",
+        "device",
+    ]
+    assert win.visible_tab_name == "notifications"
+    assert win._page_title_label.get_label() == "Notifications"
+    assert win.sidebar_minimized is False
+    assert win._sidebar_stack.get_visible_child_name() == "expanded"
+    assert win._header_menu_button.get_visible() is False
+
+    # Minimize switches to always-open 64px rail and reveals header menu button.
+    win._collapse_sidebar_button.emit("clicked")
+    assert win.sidebar_minimized is True
+    assert win._sidebar_stack.get_visible_child_name() == "rail"
+    assert win._header_menu_button.get_visible() is True
+
+    # Expand restores 255px sidebar and hides header menu button.
+    win._expand_sidebar_button.emit("clicked")
+    assert win.sidebar_minimized is False
+    assert win._sidebar_stack.get_visible_child_name() == "expanded"
+    assert win._header_menu_button.get_visible() is False
+
+    win.toggle_sidebar()
+    assert win.sidebar_minimized is True
+    win.set_sidebar_minimized(False)
+    assert win.sidebar_minimized is False
+
+    # Rail navigation buttons sync view stack, header title, and active CSS class.
+    win._rail_nav_buttons["messages"].emit("clicked")
+    _drain_events()
+    assert win.visible_tab_name == "messages"
+    assert win._page_title_label.get_label() == "Messages"
+    assert win._rail_nav_buttons["messages"].has_css_class("suggested-action")
+    assert not win._rail_nav_buttons["notifications"].has_css_class("suggested-action")
+
+    # Unknown tab names are ignored safely.
+    win.set_visible_tab("nonexistent")
+    assert win.visible_tab_name == "messages"
+
+    # Rail quick controls popover stays synced with expanded controls without echo loops.
+    win.set_connection_status(True, "Pixel & Phone <Test>")
+    assert win._rail_device_label.get_use_markup() is False
+    assert win._rail_device_label.get_label() == "Pixel & Phone <Test>"
+    assert win._rail_dnd_button.get_sensitive() is True
+    assert win._rail_ringer_button.get_sensitive() is True
+    assert win._rail_send_clipboard_button.get_sensitive() is True
+
+    win.set_device_status(
+        DeviceStatus(
+            battery_pct=72,
+            charging=False,
+            wifi_connected=True,
+            wifi_ssid="Studio",
+            wifi_signal=4,
+            dnd_enabled=True,
+            ringer_mode="vibrate",
+            dnd_access=True,
+        )
+    )
+    _drain_events()
+    assert toggles == []
+    assert win._rail_battery_label.get_label() == "72%"
+    assert win._rail_dnd_button.get_active() is True
+    assert win._rail_ringer_label.get_label() == "Vibrate"
+
+    win._rail_dnd_button.set_active(False)
+    _drain_events()
+    assert toggles == [("dnd", "off")]
+    assert win._dnd_button.get_active() is False
+
+    win._rail_ringer_button.emit("clicked")
+    win._rail_send_clipboard_button.emit("clicked")
+    assert toggles[-1] == ("ringer", "silent")
+    assert sent_clips == [True]
+
+    # Disconnecting disables rail quick controls too.
+    win.set_connection_status(False, "Pixel & Phone <Test>", has_paired_devices=True)
+    assert win._rail_dnd_button.get_sensitive() is False
+    assert win._rail_ringer_button.get_sensitive() is False
+    assert win._rail_send_clipboard_button.get_sensitive() is False
+
+    # Notification badges track live count on both expanded sidebar and rail.
+    win.set_connection_status(True, "Pixel & Phone <Test>")
+    items = [
+        NotificationItem(
+            key=f"n-{i}",
+            package_name="com.whatsapp",
+            app_name="WhatsApp",
+            title="Alice",
+            body="Ping",
+            post_time=int(time.time() * 1000),
+            clearable=True,
+            ongoing=False,
+            can_reply=(i == 0),
+            reply_label="Reply",
+        )
+        for i in range(2)
+    ]
+    win.set_notifications(items, lambda _pkg: None, connected=True)
+    assert win._notif_count_badge.get_visible() is True
+    assert win._notif_count_badge.get_label() == "2"
+    assert win._rail_notif_badge.get_visible() is True
+    assert win._rail_notif_badge.get_label() == "2"
+
+    # focus_notification_reply switches from messages -> notifications first.
+    assert win.visible_tab_name == "messages"
+    assert win.focus_notification_reply("n-0") is True
+    assert win.visible_tab_name == "notifications"
+    assert win._page_title_label.get_label() == "Notifications"
+
+    # Clearing / disconnecting hides badges.
+    win.set_notifications([], lambda _pkg: None, connected=False)
+    assert win._notif_count_badge.get_visible() is False
+    assert win._rail_notif_badge.get_visible() is False
+
+    win.destroy()
 
