@@ -108,10 +108,15 @@ class MainActivity : ComponentActivity() {
 
     internal fun syncCallsPermissionState(
         forceNotify: Boolean = false,
-        // Task 5 wires ConnectionForegroundService.notifyCallsPermissionChanged(applicationContext).
-        onCallsChanged: () -> Unit = {},
+        onCallsChanged: () -> Unit = {
+            runCatching {
+                ConnectionForegroundService.notifyCallsPermissionChanged(applicationContext)
+            }
+        },
         onSmsChanged: () -> Unit = {
-            ConnectionForegroundService.notifySmsPermissionChanged(applicationContext)
+            runCatching {
+                ConnectionForegroundService.notifySmsPermissionChanged(applicationContext)
+            }
         },
     ) {
         val currentCalls = PermissionChecker.checkCallsPermission(applicationContext)

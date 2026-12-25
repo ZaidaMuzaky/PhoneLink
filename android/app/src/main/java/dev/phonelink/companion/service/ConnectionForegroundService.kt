@@ -27,6 +27,8 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import dev.phonelink.companion.MainActivity
 import dev.phonelink.companion.R
+import dev.phonelink.companion.calls.CallController
+import dev.phonelink.companion.calls.CallLogRepository
 import dev.phonelink.companion.clipboard.ClipboardBridge
 import dev.phonelink.companion.clipboard.ClipboardLoopGuard
 import dev.phonelink.companion.clipboard.ClipboardSyncActivity
@@ -48,6 +50,9 @@ import dev.phonelink.companion.notifications.NotificationFilterStore
 import dev.phonelink.companion.notifications.PhoneLinkNotificationListener
 import dev.phonelink.companion.photos.PhotoRepository
 import dev.phonelink.companion.photos.PhotoSourceResult
+import dev.phonelink.companion.protocol.CallActionPayload
+import dev.phonelink.companion.protocol.CallLogRequestPayload
+import dev.phonelink.companion.protocol.CallsChangedPayload
 import dev.phonelink.companion.protocol.ClipboardSyncPayload
 import dev.phonelink.companion.protocol.ContactsSearchRequestPayload
 import dev.phonelink.companion.protocol.Envelope
@@ -146,10 +151,13 @@ class ConnectionForegroundService : Service() {
     private lateinit var photoRepository: PhotoRepository
     private lateinit var smsRepository: SmsRepository
     private lateinit var smsSender: SmsSender
+    private lateinit var callLogRepository: CallLogRepository
+    private lateinit var callController: CallController
     private var smsReceivedReceiver: BroadcastReceiver? = null
     private val outgoingClipboardFiles = ConcurrentHashMap<String, File>()
     private val activePhotoJobs: MutableSet<Job> = ConcurrentHashMap.newKeySet()
     private val activeSmsJobs: MutableSet<Job> = ConcurrentHashMap.newKeySet()
+    private val activeCallJobs: MutableSet<Job> = ConcurrentHashMap.newKeySet()
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val snapshotPushMutex = Mutex()
@@ -244,6 +252,22 @@ class ConnectionForegroundService : Service() {
         runCatching {
             smsRepository.startObserving { reason, threadId ->
                 emitSmsChanged(reason = reason, threadId = threadId)
+            }
+        }
+        callLogRepository = CallLogRepository(
+            context = applicationContext,
+            displayNameLookup = smsRepository::lookupDisplayName,
+        )
+        callController = CallController(
+            context = applicationContext,
+            displayNameLookup = smsRepository::lookupDisplayName,
+        )
+        runCatching {
+            callController.start()
+        }
+        runCatching {
+            callLogRepository.startObserving { reason ->
+                emitCallsChanged(reason = reason)
             }
         }
         registerSmsReceivedReceiver()
@@ -358,6 +382,14 @@ class ConnectionForegroundService : Service() {
                 return START_STICKY
             }
 
+            ACTION_CALLS_PERMISSION_CHANGED -> {
+                if (::callController.isInitialized) {
+                    runCatching { callController.ensureRegistered() }
+                }
+                emitCallsChanged(reason = "permission_changed")
+                return START_STICKY
+            }
+
             ACTION_START, null -> {
                 promoteToForeground("Waiting for paired desktop…")
                 if (!identityStore.isPaired()) {
@@ -381,6 +413,8 @@ class ConnectionForegroundService : Service() {
         currentActiveNetwork = null
         NotificationBridge.setSmsSyncActive(false)
         NotificationBridge.smsDeduper.clear()
+        NotificationBridge.setCallsSyncActive(false)
+        NotificationBridge.setCallRingingOrActive(false)
         unregisterSmsReceivedReceiver()
         if (::photoRepository.isInitialized) {
             photoRepository.stopObserving()
@@ -390,6 +424,12 @@ class ConnectionForegroundService : Service() {
         }
         if (::smsSender.isInitialized) {
             smsSender.unregisterAll()
+        }
+        if (::callLogRepository.isInitialized) {
+            callLogRepository.stopObserving()
+        }
+        if (::callController.isInitialized) {
+            callController.stop()
         }
         stopActiveSession()
         stopConnectionLoop()
@@ -521,6 +561,11 @@ class ConnectionForegroundService : Service() {
     private fun startActiveSession() {
         stopActiveSession()
         NotificationBridge.setSmsSyncActive(true)
+        NotificationBridge.setCallsSyncActive(true)
+        if (::callController.isInitialized) {
+            runCatching { callController.ensureRegistered() }
+            runCatching { callController.refreshAudioFlags() }
+        }
         activeSessionJob = serviceScope.launch {
             deviceStatusMonitor.refreshNow()
             mediaSessionBridge.refresh()
@@ -528,6 +573,9 @@ class ConnectionForegroundService : Service() {
             sendSafely(deviceStatusMonitor.deviceStatus.value.toEnvelope())
             sendSafely(deviceStatusMonitor.lockState.value.toEnvelope())
             sendSafely(mediaSessionBridge.mediaMetadata.value.toEnvelope())
+            if (::callController.isInitialized) {
+                sendSafely(callController.callState.value.toEnvelope())
+            }
             val initialScreenConfig = updateScreenConfig {
                 ScreenConfigPayload.IDLE.copy(accessibilityEnabled = AccessibilityInputBridge.isEnabled.value)
             }
@@ -546,6 +594,13 @@ class ConnectionForegroundService : Service() {
             launch {
                 mediaSessionBridge.mediaMetadata.drop(1).collect { metadata ->
                     sendSafely(metadata.toEnvelope())
+                }
+            }
+            if (::callController.isInitialized) {
+                launch {
+                    callController.callState.drop(1).collect { callState ->
+                        sendSafely(callState.toEnvelope())
+                    }
                 }
             }
             launch {
@@ -935,6 +990,27 @@ class ConnectionForegroundService : Service() {
                         }.getOrElse { err ->
                             if (err is CancellationException) throw err
                             return@launchTrackedSmsJob
+                        }
+                        sendSafely(response.toEnvelope())
+                    }
+                }
+
+                MessageTypes.CALL_ACTION -> {
+                    val req = CallActionPayload.fromJsonObject(envelope.payload)
+                    launchTrackedCallJob {
+                        val result = callController.handleAction(req)
+                        sendSafely(result.toEnvelope())
+                    }
+                }
+
+                MessageTypes.CALL_LOG_REQUEST -> {
+                    val req = CallLogRequestPayload.fromJsonObject(envelope.payload)
+                    launchTrackedCallJob {
+                        val response = runCatching {
+                            callLogRepository.listCallLog(req.limit, req.cursor)
+                        }.getOrElse { err ->
+                            if (err is CancellationException) throw err
+                            return@launchTrackedCallJob
                         }
                         sendSafely(response.toEnvelope())
                     }
@@ -1349,6 +1425,30 @@ class ConnectionForegroundService : Service() {
         }
     }
 
+    private fun launchTrackedCallJob(block: suspend () -> Unit) {
+        val job = serviceScope.launch(start = CoroutineStart.LAZY) {
+            block()
+        }
+        activeCallJobs.add(job)
+        job.invokeOnCompletion { activeCallJobs.remove(job) }
+        job.start()
+    }
+
+    private fun cancelActiveCallJobs() {
+        val jobs = activeCallJobs.toList()
+        activeCallJobs.clear()
+        for (job in jobs) {
+            job.cancel()
+        }
+    }
+
+    private fun emitCallsChanged(reason: String) {
+        if (_connectionState.value !is ConnectionState.Connected) return
+        serviceScope.launch {
+            sendSafely(CallsChangedPayload(reason).toEnvelope())
+        }
+    }
+
     private fun emitSmsChanged(
         reason: String,
         threadId: String = "",
@@ -1441,10 +1541,13 @@ class ConnectionForegroundService : Service() {
     private fun stopActiveSession() {
         NotificationBridge.setSmsSyncActive(false)
         NotificationBridge.smsDeduper.clear()
+        NotificationBridge.setCallsSyncActive(false)
+        NotificationBridge.setCallRingingOrActive(false)
         activeSessionJob?.cancel()
         activeSessionJob = null
         cancelActivePhotoJobs()
         cancelActiveSmsJobs()
+        cancelActiveCallJobs()
         cancelCapturePromptNotification()
         if (::transferManager.isInitialized) {
             transferManager.cancelAll("disconnected")
@@ -1770,6 +1873,7 @@ class ConnectionForegroundService : Service() {
         const val ACTION_SEND_CLIPBOARD_IMAGE = "dev.phonelink.companion.action.SEND_CLIPBOARD_IMAGE"
         const val ACTION_PHOTO_PERMISSION_CHANGED = "dev.phonelink.companion.action.PHOTO_PERMISSION_CHANGED"
         const val ACTION_SMS_PERMISSION_CHANGED = "dev.phonelink.companion.action.SMS_PERMISSION_CHANGED"
+        const val ACTION_CALLS_PERMISSION_CHANGED = "dev.phonelink.companion.action.CALLS_PERMISSION_CHANGED"
         const val EXTRA_TRANSFER_ID = "transfer_id"
         const val EXTRA_CLIPBOARD_TEXT = "clipboard_text"
         const val EXTRA_CLIPBOARD_FORCE = "clipboard_force"
@@ -1868,6 +1972,14 @@ class ConnectionForegroundService : Service() {
             if (_connectionState.value !is ConnectionState.Connected) return
             val intent = Intent(context, ConnectionForegroundService::class.java).apply {
                 action = ACTION_SMS_PERMISSION_CHANGED
+            }
+            runCatching { context.startService(intent) }
+        }
+
+        fun notifyCallsPermissionChanged(context: Context) {
+            if (_connectionState.value !is ConnectionState.Connected) return
+            val intent = Intent(context, ConnectionForegroundService::class.java).apply {
+                action = ACTION_CALLS_PERMISSION_CHANGED
             }
             runCatching { context.startService(intent) }
         }

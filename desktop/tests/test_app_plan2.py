@@ -77,6 +77,13 @@ class FakeMainWindow:
         self.sms_messages_updates: list[tuple] = []
         self.contacts_updates: list[tuple] = []
         self.selected_focused_sms_threads: list[str] = []
+        self.call_state_updates: list[object] = []
+        self.bt_hfp_updates: list[object] = []
+        self.call_log_updates: list[tuple] = []
+        self.calls_sims_updates: list[list[object]] = []
+        self.calls_contacts_updates: list[tuple] = []
+        self.focus_calls_count = 0
+        self.stop_timers_count = 0
 
     def present(self) -> None:
         self.presented += 1
@@ -169,6 +176,27 @@ class FakeMainWindow:
         self.active_sms_thread_id = thread_id
         self.selected_focused_sms_threads.append(thread_id)
 
+    def set_call_state(self, call_state) -> None:
+        self.call_state_updates.append(call_state)
+
+    def set_bt_hfp_status(self, status) -> None:
+        self.bt_hfp_updates.append(status)
+
+    def set_call_log(self, entries, *, permission_granted: bool, has_more: bool) -> None:
+        self.call_log_updates.append((list(entries), permission_granted, has_more))
+
+    def set_calls_sims(self, sims) -> None:
+        self.calls_sims_updates.append(list(sims))
+
+    def set_calls_contacts(self, contacts, *, permission_granted: bool) -> None:
+        self.calls_contacts_updates.append((list(contacts), permission_granted))
+
+    def focus_calls_tab(self) -> None:
+        self.focus_calls_count += 1
+
+    def stop_timers(self) -> None:
+        self.stop_timers_count += 1
+
 
 class SpyNotifications:
     """Records GNOME GNotification sends and withdrawals."""
@@ -178,6 +206,8 @@ class SpyNotifications:
         self.withdrawn: list[str] = []
         self.sent_sms: list[object] = []
         self.withdrawn_sms: list[str] = []
+        self.incoming_calls: list[object] = []
+        self.withdrawn_calls = 0
 
     def send(self, item: NotificationItem, icon_png: bytes | None = None) -> str:
         self.sent.append((item, icon_png))
@@ -196,6 +226,13 @@ class SpyNotifications:
 
     def withdraw_sms(self, thread_id: str) -> None:
         self.withdrawn_sms.append(thread_id)
+
+    def send_incoming_call(self, call) -> str:
+        self.incoming_calls.append(call)
+        return "phonelink-incoming-call"
+
+    def withdraw_incoming_call(self) -> None:
+        self.withdrawn_calls += 1
 
 
 def _make_client_ssl_ctx(

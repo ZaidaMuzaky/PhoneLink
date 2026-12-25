@@ -23,6 +23,7 @@ gi.require_version("Adw", "1")
 
 from gi.repository import Adw, Gio, GLib
 
+from phonelink.calls.bluetooth_hfp import BluetoothHfpMonitor, HfpAudioStatus
 from phonelink.clipboard.loop_guard import ClipboardLoopGuard, detect_image_mime
 from phonelink.clipboard.manager import DesktopClipboardManager
 from phonelink.desktop_integration.autostart import AutostartManager
@@ -44,12 +45,15 @@ from phonelink.state.models import (
     PHASE2_PLAN2_MESSAGE_TYPES,
     PHASE2_PLAN3_MESSAGE_TYPES,
     PHASE3_PLAN1_MESSAGE_TYPES,
+    PHASE3_PLAN2_MESSAGE_TYPES,
     PHOTO_THUMB_MAX_IDS,
     PLAN2_MESSAGE_TYPES,
     PLAN3_MESSAGE_TYPES,
     PhotoItem,
     SmsSendResult,
     TransferOffer,
+    build_call_action,
+    build_call_log_request,
     build_contacts_search_request,
     build_media_action,
     build_notification_dismiss,
@@ -65,6 +69,8 @@ from phonelink.state.models import (
     build_sms_messages_request,
     build_sms_send_request,
     build_sms_threads_request,
+    parse_call_action_result,
+    parse_call_log_response,
     parse_contacts_search_response,
     parse_photo_thumbnail_response,
     parse_photos_list_response,
@@ -181,6 +187,10 @@ class PhoneLinkApp(Adw.Application):
         self._sms_refresh_timer_id: int | None = None
         self._contacts_search_timer_id: int | None = None
         self._pending_contacts_query: str = ""
+        self._call_log_append_next: bool = False
+        self._call_log_fetching: bool = False
+        self._calls_refresh_timer_id: int | None = None
+        self._bt_hfp = BluetoothHfpMonitor(on_status_changed=self._on_bt_hfp_status_changed)
         self._port = int(port)
         self._bound_port = self._port
         self._hostname = socket.gethostname()
@@ -279,6 +289,24 @@ class PhoneLinkApp(Adw.Application):
         focus_sms_action.connect("activate", self._on_focus_sms_thread_action)
         self.add_action(focus_sms_action)
 
+        focus_calls_action = Gio.SimpleAction.new("focus-calls", None)
+        focus_calls_action.connect("activate", self._on_focus_calls_action)
+        self.add_action(focus_calls_action)
+
+        call_answer_action = Gio.SimpleAction.new("call-answer", None)
+        call_answer_action.connect(
+            "activate",
+            lambda _a, _p: self._on_call_action_from_ui("answer", "", "", -1),
+        )
+        self.add_action(call_answer_action)
+
+        call_decline_action = Gio.SimpleAction.new("call-decline", None)
+        call_decline_action.connect(
+            "activate",
+            lambda _a, _p: self._on_call_action_from_ui("decline", "", "", -1),
+        )
+        self.add_action(call_decline_action)
+
     def do_startup(self) -> None:
         Adw.Application.do_startup(self)
 
@@ -343,6 +371,11 @@ class PhoneLinkApp(Adw.Application):
         except Exception as exc:
             logger.warning("systemd-logind PrepareForSleep monitor unavailable: %s", exc)
             self._sleep_monitor = None
+
+        try:
+            self._bt_hfp.start()
+        except Exception as exc:
+            logger.warning("Bluetooth HFP monitor unavailable: %s", exc)
 
     def _start_network_thread(self) -> None:
         self._loop_ready.clear()
@@ -410,6 +443,11 @@ class PhoneLinkApp(Adw.Application):
                 on_sms_load_more_messages=self._on_sms_load_more_messages,
                 on_send_sms=self._on_send_sms_from_ui,
                 on_search_contacts=self._on_search_contacts_from_ui,
+                on_calls_refresh=lambda: self._request_call_log_page(cursor="", append=False),
+                on_load_more_call_log=self._on_calls_load_more,
+                on_call_action=self._on_call_action_from_ui,
+                on_send_dtmf=self._on_send_dtmf_from_ui,
+                on_search_calls_contacts=self._on_search_contacts_from_ui,
             )
             self._sync_main_window_all()
         return self._main_window
@@ -505,6 +543,17 @@ class PhoneLinkApp(Adw.Application):
         self._apply_store_events(mark_events)
         self._notifications.withdraw_sms(thread_id)
         main_window.select_and_focus_sms_thread(thread_id)
+
+    def _on_focus_calls_action(
+        self,
+        _action: Gio.SimpleAction | None,
+        _param: Any,
+    ) -> None:
+        main_window = self._ensure_main_window()
+        main_window.present()
+        main_window.focus_calls_tab()
+        if self._connected and not self._store.call_log_loaded and not self._call_log_fetching:
+            self._request_call_log_page(cursor="", append=False)
 
     async def _refresh_pairing_on_loop(self) -> None:
         """Mutate `PairingSession` on the asyncio thread and marshal UI updates back to GLib."""
@@ -604,10 +653,34 @@ class PhoneLinkApp(Adw.Application):
         )
         self._sync_main_window_photos()
         self._sync_main_window_sms_threads()
+        self._main_window.set_bt_hfp_status(self._store.bt_hfp_status)
+        self._main_window.set_call_state(self._store.call_state)
+        self._sync_main_window_call_log()
+        self._main_window.set_calls_sims(self._store.sms_sims)
         if self._video_pipeline is not None and self._video_pipeline.is_running:
             self._main_window.set_screen_paintable(self._video_pipeline.paintable)
 
+    def _resolve_known_device_name(self, device_id: str | None) -> str:
+        if not device_id:
+            return ""
+        key = device_id.lower()
+        name = self._device_names.get(key, "")
+        if name:
+            return name
+        if self._trust_store is not None:
+            for entry in self._trust_store.list_devices():
+                if str(entry.get("device_id") or "").lower() == key:
+                    entry_name = str(entry.get("name") or "")
+                    if entry_name:
+                        self._device_names[key] = entry_name
+                        return entry_name
+        return ""
+
     def _sync_window_status(self) -> bool:
+        if self._connected:
+            preferred = self._resolve_known_device_name(self._connected_device_id)
+            if preferred:
+                self._bt_hfp.set_preferred_device_name(preferred)
         if self._window is not None:
             label = self._resolve_device_label(self._connected_device_id)
             self._window.set_connection_status(self._connected, label)
@@ -625,6 +698,10 @@ class PhoneLinkApp(Adw.Application):
         if events.incoming_sms is not None:
             if not self._is_viewing_sms_thread(events.incoming_sms.thread_id):
                 self._notifications.send_sms(events.incoming_sms)
+        if events.withdraw_call_alert:
+            self._notifications.withdraw_incoming_call()
+        if events.incoming_call_alert is not None:
+            self._notifications.send_incoming_call(events.incoming_call_alert)
 
         if self._main_window is None:
             return
@@ -679,8 +756,20 @@ class PhoneLinkApp(Adw.Application):
                 self._store.contacts,
                 permission_granted=self._store.contacts_permission_granted,
             )
+            self._main_window.set_calls_contacts(
+                self._store.contacts,
+                permission_granted=self._store.contacts_permission_granted,
+            )
         if events.sms_refresh_needed:
             self._schedule_sms_refresh()
+        if events.call_state_changed:
+            self._main_window.set_call_state(self._store.call_state)
+        if events.bt_hfp_changed:
+            self._main_window.set_bt_hfp_status(self._store.bt_hfp_status)
+        if events.call_log_changed:
+            self._sync_main_window_call_log()
+        if events.calls_refresh_needed:
+            self._schedule_calls_refresh()
         if events.toggle_error is not None:
             self._main_window.show_banner_error(events.toggle_error)
 
@@ -700,6 +789,7 @@ class PhoneLinkApp(Adw.Application):
             self._stop_video_pipeline()
             self._reset_photos_state()
             self._reset_sms_state()
+            self._reset_calls_state()
             events = self._store.on_disconnected()
             self._apply_store_events(events)
         if self._main_window is not None:
@@ -758,6 +848,14 @@ class PhoneLinkApp(Adw.Application):
             elif msg_type == "contacts_search_response":
                 GLib.idle_add(self._handle_contacts_search_response_on_main, message)
             elif msg_type == "sms_changed":
+                GLib.idle_add(self._handle_plan2_message_on_main, message)
+            return
+        if msg_type in PHASE3_PLAN2_MESSAGE_TYPES:
+            if msg_type == "call_log_response":
+                GLib.idle_add(self._handle_call_log_response_on_main, message)
+            elif msg_type == "call_action_result":
+                GLib.idle_add(self._handle_call_action_result_on_main, message)
+            elif msg_type in ("call_state", "calls_changed"):
                 GLib.idle_add(self._handle_plan2_message_on_main, message)
             return
         if msg_type in PLAN2_MESSAGE_TYPES or msg_type in PLAN3_MESSAGE_TYPES:
@@ -1133,6 +1231,13 @@ class PhoneLinkApp(Adw.Application):
             and not self._sms_threads_fetching
         ):
             self._request_sms_threads_page(cursor="", append=False)
+        elif (
+            name == "calls"
+            and self._connected
+            and not self._store.call_log_loaded
+            and not self._call_log_fetching
+        ):
+            self._request_call_log_page(cursor="", append=False)
 
     def _request_photos_page(self, cursor: str = "", *, append: bool = False) -> None:
         if not self._connected:
@@ -1375,6 +1480,7 @@ class PhoneLinkApp(Adw.Application):
             permission_granted=self._store.sms_permission_granted,
             has_more=self._store.sms_threads_has_more,
         )
+        self._main_window.set_calls_sims(self._store.sms_sims)
 
     def _cancel_sms_refresh_timer(self) -> None:
         timer_id = self._sms_refresh_timer_id
@@ -1590,6 +1696,168 @@ class PhoneLinkApp(Adw.Application):
         events = self._store.apply_contacts_search(resp)
         self._apply_store_events(events)
         return False
+
+    # --- Phase 3 Plan 2: Phone Calls & Bluetooth HFP ---
+
+    def _on_bt_hfp_status_changed(self, status: HfpAudioStatus) -> None:
+        GLib.idle_add(self._handle_bt_hfp_status_on_main, status)
+
+    def _handle_bt_hfp_status_on_main(self, status: HfpAudioStatus) -> bool:
+        events = self._store.set_bt_hfp_status(status)
+        self._apply_store_events(events)
+        return False
+
+    def _sync_main_window_call_log(self) -> None:
+        if self._main_window is None:
+            return
+        self._main_window.set_call_log(
+            self._store.call_log_entries,
+            permission_granted=self._store.call_log_permission_granted,
+            has_more=self._store.call_log_has_more,
+        )
+
+    def _cancel_calls_refresh_timer(self) -> None:
+        timer_id = self._calls_refresh_timer_id
+        self._calls_refresh_timer_id = None
+        if timer_id is not None:
+            source_remove = getattr(GLib, "source_remove", None)
+            if callable(source_remove):
+                with contextlib.suppress(Exception):
+                    source_remove(timer_id)
+
+    def _on_calls_refresh_timer(self) -> bool:
+        self._calls_refresh_timer_id = None
+        if self._connected and self._store.call_log_loaded:
+            self._request_call_log_page(cursor="", append=False)
+        return False
+
+    def _schedule_calls_refresh(self) -> None:
+        if not self._connected or not self._store.call_log_loaded:
+            return
+        self._cancel_calls_refresh_timer()
+        timeout_add = getattr(GLib, "timeout_add", None)
+        if callable(timeout_add):
+            self._calls_refresh_timer_id = timeout_add(400, self._on_calls_refresh_timer)
+        else:
+            self._on_calls_refresh_timer()
+
+    def _reset_calls_state(self) -> None:
+        self._cancel_calls_refresh_timer()
+        self._call_log_append_next = False
+        self._call_log_fetching = False
+
+    def _request_call_log_page(self, cursor: str = "", *, append: bool = False) -> None:
+        if not self._connected:
+            return
+        self._call_log_append_next = bool(append)
+        if self.send_control_safe(build_call_log_request(limit=30, cursor=cursor)):
+            self._call_log_fetching = True
+        else:
+            self._call_log_fetching = False
+
+    def _on_calls_load_more(self) -> None:
+        if (
+            self._connected
+            and self._store.call_log_has_more
+            and self._store.call_log_next_cursor
+        ):
+            self._request_call_log_page(
+                cursor=self._store.call_log_next_cursor,
+                append=True,
+            )
+
+    def _handle_call_log_response_on_main(self, message: dict) -> bool:
+        self._call_log_fetching = False
+        try:
+            resp = parse_call_log_response(message.get("payload"))
+        except ProtocolError as exc:
+            logger.warning("Ignoring invalid call_log_response: %s", exc)
+            return False
+        append = self._call_log_append_next
+        self._call_log_append_next = False
+        events = self._store.apply_call_log(resp, append=append)
+        self._apply_store_events(events)
+        return False
+
+    def _format_call_action_error(self, reason: str) -> str:
+        if reason == "permission_denied":
+            return "Call permission required on phone"
+        if reason == "no_active_call":
+            return "No active call"
+        if reason == "unsupported":
+            return "Call action not supported"
+        return f"Call action failed ({reason})"
+
+    def _on_call_action_from_ui(
+        self,
+        action: str,
+        number: str = "",
+        digit: str = "",
+        sub_id: int = -1,
+    ) -> None:
+        if action == "dtmf":
+            self._on_send_dtmf_from_ui(digit)
+            return
+        try:
+            msg = build_call_action(
+                action=action,
+                number=number,
+                digit=digit,
+                sub_id=sub_id,
+            )
+        except ProtocolError as exc:
+            logger.warning("Rejecting invalid call_action %r: %s", action, exc)
+            if self._main_window is not None:
+                self._main_window.show_toast("Invalid call action")
+            return
+        if action == "dial":
+            dial_events = self._store.set_transient_dialing(number)
+            self._apply_store_events(dial_events)
+        sent = self.send_control_safe(msg)
+        if not sent:
+            if action == "dial" and self._store.call_state.call_id == "pending-dial":
+                revert_events = self._store.clear_transient_dialing()
+                self._apply_store_events(revert_events)
+            if self._main_window is not None:
+                self._main_window.show_toast("Connect to phone first")
+
+    def _handle_call_action_result_on_main(self, message: dict) -> bool:
+        try:
+            result = parse_call_action_result(message.get("payload"))
+        except ProtocolError as exc:
+            logger.warning("Ignoring invalid call_action_result: %s", exc)
+            return False
+        if not result.accepted:
+            if result.action == "dial" and self._store.call_state.call_id == "pending-dial":
+                events = self._store.clear_transient_dialing()
+                self._apply_store_events(events)
+            if self._main_window is not None:
+                self._main_window.show_toast(self._format_call_action_error(result.reason))
+        return False
+
+    def _on_send_dtmf_from_ui(self, digit: str) -> None:
+        notified = [False]
+
+        def _show_dtmf_error(reason: str) -> bool:
+            if self._main_window is not None:
+                if reason == "hfp_unavailable":
+                    self._main_window.show_toast(
+                        "Connect Bluetooth call audio to send keypad tones"
+                    )
+                elif reason == "invalid_digit":
+                    self._main_window.show_toast("Invalid keypad tone")
+                else:
+                    self._main_window.show_toast(f"Could not send keypad tone ({reason})")
+            return False
+
+        def _on_dtmf_result(ok: bool, reason: str) -> None:
+            notified[0] = True
+            if not ok:
+                GLib.idle_add(_show_dtmf_error, reason)
+
+        dispatched = self._bt_hfp.send_dtmf(digit, on_result=_on_dtmf_result)
+        if not dispatched and not notified[0]:
+            GLib.idle_add(_show_dtmf_error, "hfp_unavailable")
 
     async def _on_connection_change(self, connected: bool, device_id: str | None) -> None:
         self._connected = connected
@@ -1888,6 +2156,13 @@ class PhoneLinkApp(Adw.Application):
         self._clipboard_manager.cleanup()
         self._reset_photos_state()
         self._reset_sms_state()
+        self._reset_calls_state()
+        try:
+            self._bt_hfp.stop()
+        except Exception:
+            logger.exception("Error stopping BluetoothHfpMonitor")
+        if self._main_window is not None and hasattr(self._main_window, "stop_timers"):
+            self._main_window.stop_timers()
         Adw.Application.do_shutdown(self)
 
 
