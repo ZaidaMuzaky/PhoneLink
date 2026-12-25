@@ -224,6 +224,11 @@ class _FakeMainWindow:
         self.lightbox_opens: list[tuple] = []
         self.photo_ready: list[tuple] = []
         self.photo_failed: list[tuple[str, str]] = []
+        self.active_sms_thread_id: str | None = None
+        self.sms_threads_updates: list[tuple] = []
+        self.sms_messages_updates: list[tuple] = []
+        self.contacts_updates: list[tuple] = []
+        self.selected_focused_sms_threads: list[str] = []
 
     def is_active(self) -> bool:
         return self.active
@@ -287,6 +292,19 @@ class _FakeMainWindow:
 
     def on_photo_download_failed(self, photo_id: str, error: str) -> None:
         self.photo_failed.append((photo_id, error))
+
+    def set_sms_threads(self, threads, *, sims, permission_granted: bool, has_more: bool) -> None:
+        self.sms_threads_updates.append((list(threads), list(sims), permission_granted, has_more))
+
+    def set_sms_messages(self, thread_id: str, messages, *, has_more: bool) -> None:
+        self.sms_messages_updates.append((thread_id, list(messages), has_more))
+
+    def set_contacts(self, contacts, *, permission_granted: bool) -> None:
+        self.contacts_updates.append((list(contacts), permission_granted))
+
+    def select_and_focus_sms_thread(self, thread_id: str) -> None:
+        self.active_sms_thread_id = thread_id
+        self.selected_focused_sms_threads.append(thread_id)
 
 
 class _FakeLoop:

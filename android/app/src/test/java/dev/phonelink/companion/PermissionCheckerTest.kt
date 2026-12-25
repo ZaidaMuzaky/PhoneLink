@@ -259,4 +259,24 @@ class PermissionCheckerTest {
             ),
         )
     }
+
+    @Test
+    fun shouldNotifySmsPermissionChangeDetectsTransitionsOnly() {
+        assertTrue(PermissionChecker.shouldNotifySmsPermissionChange(previous = false, current = true))
+        assertTrue(PermissionChecker.shouldNotifySmsPermissionChange(previous = true, current = false))
+        assertFalse(PermissionChecker.shouldNotifySmsPermissionChange(previous = true, current = true))
+        assertFalse(PermissionChecker.shouldNotifySmsPermissionChange(previous = false, current = false))
+
+        val status = OnboardingStatus(
+            postNotifications = true,
+            dndAccess = true,
+            batteryUnrestricted = true,
+            paired = true,
+            notificationAccess = true,
+            accessibilityEnabled = true,
+        )
+        assertFalse(status.smsPermissionGranted)
+        assertFalse(status.contactsPermissionGranted)
+        assertTrue(status.missingSteps().isEmpty())
+    }
 }

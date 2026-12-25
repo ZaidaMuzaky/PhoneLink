@@ -13,6 +13,8 @@ from phonelink.state.models import (
     PHOTO_THUMB_MAX_B64_CHARS,
     PHOTO_THUMB_MAX_BYTES,
     AppFilterEntry,
+    ContactEntry,
+    ContactsSearchResponse,
     DeviceStatus,
     LockState,
     MediaMetadata,
@@ -22,6 +24,12 @@ from phonelink.state.models import (
     PhotosListResponse,
     PhotoThumbnailResponse,
     ScreenConfig,
+    SmsMessage,
+    SmsMessagesResponse,
+    SmsSendResult,
+    SmsSimInfo,
+    SmsThread,
+    SmsThreadsResponse,
     parse_device_status,
     parse_lock_state,
     parse_media_metadata,
@@ -34,6 +42,7 @@ from phonelink.state.models import (
     parse_quick_toggle_state,
     parse_screen_config,
     parse_screen_stop,
+    parse_sms_changed,
 )
 from phonelink.transfer.manager import TERMINAL_STATES, TransferRecord
 
@@ -41,6 +50,34 @@ PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 JPEG_MAGIC = b"\xff\xd8\xff"
 MAX_ICON_CACHE_ENTRIES = 256
 MAX_PHOTO_THUMBS = 240
+SMS_RECONCILE_WINDOW_MS = 120_000
+_RECONCILABLE_SMS_STATUSES = frozenset({"sending", "sent", "delivered"})
+
+
+def _normalize_sms_address(address: str) -> str:
+    """Normalize an SMS address for synthetic `new:<address>` thread keys."""
+    stripped = address.strip()
+    if not stripped:
+        return ""
+    cleaned = "".join(ch for ch in stripped if ch not in " \t-().")
+    return cleaned or stripped
+
+
+def _sms_message_sort_key(msg: SmsMessage, *, is_pending: bool = False) -> tuple[int, int, int, str]:
+    """Order messages oldest -> newest with confirmed before pending and numeric ID tie-break."""
+    msg_id = msg.msg_id
+    numeric_id = -1
+    if msg_id.startswith("sms:") or msg_id.startswith("mms:"):
+        prefix, raw_digits = msg_id.split(":", 1)
+        if raw_digits and raw_digits.isascii() and raw_digits.isdigit():
+            norm = raw_digits.lstrip("0") or "0"
+            if len(norm) <= 19:
+                numeric_id = int(norm) * 2 + (1 if prefix == "mms" else 0)
+    elif msg_id and msg_id.isascii() and msg_id.isdigit():
+        norm = msg_id.lstrip("0") or "0"
+        if len(norm) <= 19:
+            numeric_id = int(norm)
+    return (msg.timestamp_ms, 1 if is_pending else 0, numeric_id, msg_id)
 
 
 def _default_device_status() -> DeviceStatus:
@@ -110,6 +147,16 @@ class ClipboardState:
 
 
 @dataclass(frozen=True)
+class IncomingSmsAlert:
+    """Alert payload emitted when Android reports an incoming SMS."""
+
+    thread_id: str
+    sender: str
+    display_name: str
+    body_preview: str
+
+
+@dataclass(frozen=True)
 class StoreEvents:
     """Change summary emitted by `PhoneStateStore` after processing an event."""
 
@@ -127,6 +174,11 @@ class StoreEvents:
     photos_changed: bool = False
     photo_thumbnail_ready: str | None = None
     photos_refresh_needed: bool = False
+    sms_threads_changed: bool = False
+    sms_messages_changed: str | None = None
+    contacts_changed: bool = False
+    sms_refresh_needed: bool = False
+    incoming_sms: IncomingSmsAlert | None = None
 
 
 class PhoneStateStore:
@@ -158,6 +210,20 @@ class PhoneStateStore:
         self._photos_has_more: bool = False
         self._photos_loaded: bool = False
         self._photo_thumbs: OrderedDict[str, bytes] = OrderedDict()
+        self._sms_permission_granted: bool = False
+        self._sms_loaded: bool = False
+        self._sms_sims: list[SmsSimInfo] = []
+        self._sms_threads: list[SmsThread] = []
+        self._sms_threads_next_cursor: str = ""
+        self._sms_threads_has_more: bool = False
+        self._sms_read_timestamps: dict[str, int] = {}
+        self._sms_messages: dict[str, list[SmsMessage]] = {}
+        self._sms_messages_meta: dict[str, tuple[str, bool]] = {}
+        self._pending_sms: OrderedDict[str, SmsMessage] = OrderedDict()
+        self._reconciled_sms_ids: dict[str, set[str]] = {}
+        self._pending_sms_excluded_ids: dict[str, frozenset[str]] = {}
+        self._contacts_permission_granted: bool = False
+        self._contacts: list[ContactEntry] = []
         self._subscribers: list[Callable[[StoreEvents], None]] = []
 
     @property
@@ -234,6 +300,278 @@ class PhoneStateStore:
     def photos_loaded(self) -> bool:
         """Whether at least one `photos_list_response` has been applied since connect/reset."""
         return self._photos_loaded
+
+    @property
+    def sms_permission_granted(self) -> bool:
+        """Whether Android has granted SMS read permission."""
+        return self._sms_permission_granted
+
+    @property
+    def sms_loaded(self) -> bool:
+        """Whether at least one `sms_threads_response` has been applied since connect/reset."""
+        return self._sms_loaded
+
+    @property
+    def sms_sims(self) -> list[SmsSimInfo]:
+        """Snapshot copy of active SIM subscription descriptors reported by Android."""
+        return list(self._sms_sims)
+
+    @property
+    def sms_threads(self) -> list[SmsThread]:
+        """Snapshot copy of loaded SMS/MMS thread summary rows."""
+        return list(self._sms_threads)
+
+    @property
+    def sms_threads_next_cursor(self) -> str:
+        """Pagination cursor for the next page of SMS threads, or empty string."""
+        return self._sms_threads_next_cursor
+
+    @property
+    def sms_threads_has_more(self) -> bool:
+        """Whether more SMS thread pages are available from Android."""
+        return self._sms_threads_has_more
+
+    @property
+    def contacts_permission_granted(self) -> bool:
+        """Whether Android has granted contacts read permission."""
+        return self._contacts_permission_granted
+
+    @property
+    def contacts(self) -> list[ContactEntry]:
+        """Snapshot copy of the latest contacts search results."""
+        return list(self._contacts)
+
+    def _clear_sms_state(self) -> None:
+        self._sms_permission_granted = False
+        self._sms_sims = []
+        self._sms_threads = []
+        self._sms_threads_next_cursor = ""
+        self._sms_threads_has_more = False
+        self._sms_read_timestamps.clear()
+        self._sms_messages.clear()
+        self._sms_messages_meta.clear()
+        self._pending_sms.clear()
+        self._reconciled_sms_ids.clear()
+        self._pending_sms_excluded_ids.clear()
+
+    def _reconcile_pending_sms(self, thread_id: str) -> None:
+        """Drop optimistic outgoing SMS entries matching confirmed messages within ±120s (1-to-1)."""
+        confirmed = self._sms_messages.get(thread_id)
+        if not confirmed:
+            return
+        eligible_pending = [
+            (req_id, msg)
+            for req_id, msg in self._pending_sms.items()
+            if msg.thread_id == thread_id and msg.status in _RECONCILABLE_SMS_STATUSES
+        ]
+        if not eligible_pending:
+            return
+        consumed = self._reconciled_sms_ids.setdefault(thread_id, set())
+        candidates: list[tuple[int, str, str]] = []
+        for req_id, pending in eligible_pending:
+            excluded = self._pending_sms_excluded_ids.get(req_id, frozenset())
+            for msg in confirmed:
+                if msg.direction != "outgoing" or msg.body != pending.body:
+                    continue
+                if msg.msg_id in consumed or msg.msg_id in excluded:
+                    continue
+                delta = abs(msg.timestamp_ms - pending.timestamp_ms)
+                if delta <= SMS_RECONCILE_WINDOW_MS:
+                    candidates.append((delta, req_id, msg.msg_id))
+        candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+        matched_reqs: set[str] = set()
+        matched_msg_ids: set[str] = set()
+        for _delta, req_id, msg_id in candidates:
+            if req_id in matched_reqs or msg_id in matched_msg_ids:
+                continue
+            matched_reqs.add(req_id)
+            matched_msg_ids.add(msg_id)
+        for req_id in matched_reqs:
+            self._pending_sms.pop(req_id, None)
+            self._pending_sms_excluded_ids.pop(req_id, None)
+        if matched_msg_ids:
+            consumed.update(matched_msg_ids)
+
+    def apply_sms_threads(self, resp: SmsThreadsResponse, *, append: bool = False) -> StoreEvents:
+        """Apply an `SmsThreadsResponse`, preserving local unread clears and deduplicating."""
+        if not resp.permission_granted:
+            self._clear_sms_state()
+            self._sms_loaded = True
+        else:
+            if not append or resp.sims:
+                self._sms_sims = list(resp.sims)
+            merged: list[SmsThread] = list(self._sms_threads) if append else []
+            index_by_id: dict[str, int] = {t.thread_id: idx for idx, t in enumerate(merged)}
+            for thread in resp.threads:
+                read_ts = self._sms_read_timestamps.get(thread.thread_id)
+                if read_ts is not None:
+                    if thread.timestamp_ms <= read_ts:
+                        if thread.unread_hint:
+                            thread = replace(thread, unread_hint=False)
+                    else:
+                        del self._sms_read_timestamps[thread.thread_id]
+                existing_idx = index_by_id.get(thread.thread_id)
+                if existing_idx is None:
+                    index_by_id[thread.thread_id] = len(merged)
+                    merged.append(thread)
+                else:
+                    merged[existing_idx] = thread
+            self._sms_permission_granted = True
+            self._sms_threads = merged
+            self._sms_threads_next_cursor = resp.next_cursor
+            self._sms_threads_has_more = bool(resp.has_more)
+            self._sms_loaded = True
+        events = StoreEvents(sms_threads_changed=True)
+        self._notify(events)
+        return events
+
+    def get_sms_messages(self, thread_id: str) -> list[SmsMessage]:
+        """Return confirmed + unresolved optimistic outgoing messages ordered oldest -> newest."""
+        confirmed = self._sms_messages.get(thread_id, [])
+        pending = [msg for msg in self._pending_sms.values() if msg.thread_id == thread_id]
+        tagged = [(msg, False) for msg in confirmed] + [(msg, True) for msg in pending]
+        tagged.sort(key=lambda pair: _sms_message_sort_key(pair[0], is_pending=pair[1]))
+        return [msg for msg, _ in tagged]
+
+    def get_sms_messages_meta(self, thread_id: str) -> tuple[str, bool]:
+        """Return `(next_cursor, has_more)` pagination metadata for `thread_id`."""
+        return self._sms_messages_meta.get(thread_id, ("", False))
+
+    def apply_sms_messages(self, resp: SmsMessagesResponse, *, append: bool = False) -> StoreEvents:
+        """Apply an `SmsMessagesResponse`, deduplicating by `msg_id` and reconciling optimistics."""
+        if not resp.permission_granted:
+            self._sms_messages.pop(resp.thread_id, None)
+            self._sms_messages_meta.pop(resp.thread_id, None)
+            self._reconciled_sms_ids.pop(resp.thread_id, None)
+            for req_id in [
+                rid for rid, msg in self._pending_sms.items() if msg.thread_id == resp.thread_id
+            ]:
+                del self._pending_sms[req_id]
+                self._pending_sms_excluded_ids.pop(req_id, None)
+            events = StoreEvents(sms_messages_changed=resp.thread_id)
+            self._notify(events)
+            return events
+
+        by_id: dict[str, SmsMessage] = {}
+        if append:
+            for existing in self._sms_messages.get(resp.thread_id, []):
+                by_id[existing.msg_id] = existing
+        for item in resp.messages:
+            by_id[item.msg_id] = item
+        merged = sorted(by_id.values(), key=_sms_message_sort_key)
+        self._sms_messages[resp.thread_id] = merged
+        self._sms_messages_meta[resp.thread_id] = (resp.next_cursor, bool(resp.has_more))
+        self._reconcile_pending_sms(resp.thread_id)
+        events = StoreEvents(sms_messages_changed=resp.thread_id)
+        self._notify(events)
+        return events
+
+    def mark_sms_thread_read(self, thread_id: str) -> StoreEvents:
+        """Clear the local unread indicator for `thread_id` until a newer `timestamp_ms` arrives."""
+        for idx, thread in enumerate(self._sms_threads):
+            if thread.thread_id != thread_id:
+                continue
+            prev_ts = self._sms_read_timestamps.get(thread_id, 0)
+            self._sms_read_timestamps[thread_id] = max(prev_ts, thread.timestamp_ms)
+            if not thread.unread_hint:
+                return StoreEvents()
+            self._sms_threads[idx] = replace(thread, unread_hint=False)
+            events = StoreEvents(sms_threads_changed=True)
+            self._notify(events)
+            return events
+        return StoreEvents()
+
+    def add_pending_sms(
+        self,
+        request_id: str,
+        thread_id: str,
+        address: str,
+        body: str,
+        sub_id: int,
+        timestamp_ms: int,
+    ) -> StoreEvents:
+        """Insert an optimistic outgoing SMS bubble (`status="sending"`) keyed by `request_id`."""
+        target_thread_id = thread_id if thread_id else f"new:{_normalize_sms_address(address)}"
+        existing_outgoing = frozenset(
+            msg.msg_id
+            for msg in self._sms_messages.get(target_thread_id, [])
+            if msg.direction == "outgoing"
+        )
+        self._pending_sms_excluded_ids[request_id] = existing_outgoing
+        self._pending_sms[request_id] = SmsMessage(
+            msg_id=request_id,
+            thread_id=target_thread_id,
+            direction="outgoing",
+            body=body,
+            timestamp_ms=timestamp_ms,
+            is_mms=False,
+            status="sending",
+            sub_id=sub_id,
+            error="",
+        )
+        events = StoreEvents(sms_messages_changed=target_thread_id)
+        self._notify(events)
+        return events
+
+    def find_pending_sms_thread_id(self, request_id: str) -> str | None:
+        """Return the current thread_id of a pending optimistic outgoing SMS, or None."""
+        pending = self._pending_sms.get(request_id)
+        return pending.thread_id if pending is not None else None
+
+    def apply_sms_send_result(self, result: SmsSendResult) -> StoreEvents:
+        """Update an optimistic outgoing SMS status/error and migrate its `thread_id` if resolved."""
+        pending = self._pending_sms.get(result.request_id)
+        if pending is None:
+            return StoreEvents()
+        new_status = pending.status
+        new_error = pending.error
+        if result.status == "delivered":
+            new_status = "delivered"
+            new_error = ""
+        elif result.status == "sent":
+            if pending.status != "delivered":
+                new_status = "sent"
+                new_error = ""
+        elif result.status == "failed":
+            if pending.status != "delivered":
+                new_status = "failed"
+                new_error = result.error
+        new_thread_id = result.thread_id if result.thread_id else pending.thread_id
+        if (
+            new_status == pending.status
+            and new_error == pending.error
+            and new_thread_id == pending.thread_id
+        ):
+            return StoreEvents()
+        old_thread_id = pending.thread_id
+        migrated = new_thread_id != old_thread_id
+        self._pending_sms[result.request_id] = replace(
+            pending,
+            thread_id=new_thread_id,
+            status=new_status,
+            error=new_error,
+        )
+        if migrated and old_thread_id.startswith("new:"):
+            for req_id, msg in list(self._pending_sms.items()):
+                if req_id != result.request_id and msg.thread_id == old_thread_id:
+                    self._pending_sms[req_id] = replace(msg, thread_id=new_thread_id)
+        if migrated and new_status in _RECONCILABLE_SMS_STATUSES:
+            self._reconcile_pending_sms(new_thread_id)
+        events = StoreEvents(sms_messages_changed=new_thread_id)
+        self._notify(events)
+        return events
+
+    def apply_contacts_search(self, resp: ContactsSearchResponse) -> StoreEvents:
+        """Apply a `ContactsSearchResponse`, clearing results if permission is not granted."""
+        if not resp.permission_granted:
+            self._contacts_permission_granted = False
+            self._contacts = []
+        else:
+            self._contacts_permission_granted = True
+            self._contacts = list(resp.contacts)
+        events = StoreEvents(contacts_changed=True)
+        self._notify(events)
+        return events
 
     def apply_photos_list(self, resp: PhotosListResponse, *, append: bool = False) -> StoreEvents:
         """Apply a `PhotosListResponse`, deduplicating by `photo_id` on pagination."""
@@ -518,6 +856,19 @@ class PhoneStateStore:
         elif msg_type == "photos_changed":
             parse_photos_changed(payload)
             events = StoreEvents(photos_refresh_needed=True)
+        elif msg_type == "sms_changed":
+            notice = parse_sms_changed(payload)
+            alert = (
+                IncomingSmsAlert(
+                    thread_id=notice.thread_id,
+                    sender=notice.sender,
+                    display_name=notice.display_name,
+                    body_preview=notice.body_preview,
+                )
+                if notice.reason == "sms_received"
+                else None
+            )
+            events = StoreEvents(sms_refresh_needed=True, incoming_sms=alert)
         else:
             return StoreEvents()
 
@@ -585,6 +936,23 @@ class PhoneStateStore:
         self._photos_has_more = False
         self._photos_loaded = False
         self._photo_thumbs.clear()
+        had_sms = bool(
+            self._sms_permission_granted
+            or self._sms_loaded
+            or self._sms_sims
+            or self._sms_threads
+            or self._sms_threads_next_cursor
+            or self._sms_threads_has_more
+            or self._sms_read_timestamps
+            or self._sms_messages
+            or self._sms_messages_meta
+            or self._pending_sms
+        )
+        self._clear_sms_state()
+        self._sms_loaded = False
+        had_contacts = bool(self._contacts_permission_granted or self._contacts)
+        self._contacts_permission_granted = False
+        self._contacts = []
         events = StoreEvents(
             withdrawn_keys=cleared_keys,
             notifications_changed=bool(cleared_keys),
@@ -593,6 +961,8 @@ class PhoneStateStore:
             media_changed=True,
             screen_changed=True,
             photos_changed=had_photos,
+            sms_threads_changed=had_sms,
+            contacts_changed=had_contacts,
         )
         self._notify(events)
         return events

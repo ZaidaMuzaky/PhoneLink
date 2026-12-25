@@ -47,6 +47,16 @@ object MessageTypes {
     const val PHOTO_THUMBNAIL_RESPONSE = "photo_thumbnail_response"
     const val PHOTO_DOWNLOAD_REQUEST = "photo_download_request"
     const val PHOTOS_CHANGED = "photos_changed"
+
+    const val SMS_THREADS_REQUEST = "sms_threads_request"
+    const val SMS_THREADS_RESPONSE = "sms_threads_response"
+    const val SMS_MESSAGES_REQUEST = "sms_messages_request"
+    const val SMS_MESSAGES_RESPONSE = "sms_messages_response"
+    const val SMS_SEND_REQUEST = "sms_send_request"
+    const val SMS_SEND_RESULT = "sms_send_result"
+    const val CONTACTS_SEARCH_REQUEST = "contacts_search_request"
+    const val CONTACTS_SEARCH_RESPONSE = "contacts_search_response"
+    const val SMS_CHANGED = "sms_changed"
 }
 
 @Serializable
@@ -103,6 +113,7 @@ fun makeHello(
         "files",
         "clipboard",
         "photos",
+        "sms",
     ),
 ): Envelope = makeEnvelope(
     type = MessageTypes.HELLO,

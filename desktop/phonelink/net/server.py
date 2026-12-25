@@ -30,6 +30,7 @@ DEFAULT_CAPABILITIES = [
     "files",
     "clipboard",
     "photos",
+    "sms",
 ]
 
 

@@ -5,10 +5,12 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.content.res.AssetFileDescriptor
 import android.net.Network
@@ -18,6 +20,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.provider.OpenableColumns
+import android.provider.Telephony
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -46,6 +49,7 @@ import dev.phonelink.companion.notifications.PhoneLinkNotificationListener
 import dev.phonelink.companion.photos.PhotoRepository
 import dev.phonelink.companion.photos.PhotoSourceResult
 import dev.phonelink.companion.protocol.ClipboardSyncPayload
+import dev.phonelink.companion.protocol.ContactsSearchRequestPayload
 import dev.phonelink.companion.protocol.Envelope
 import dev.phonelink.companion.protocol.InputEventPayload
 import dev.phonelink.companion.protocol.MediaActionPayload
@@ -57,6 +61,7 @@ import dev.phonelink.companion.protocol.NotificationReplyPayload
 import dev.phonelink.companion.protocol.NotificationSyncPayload
 import dev.phonelink.companion.protocol.Phase2Plan1Limits
 import dev.phonelink.companion.protocol.Phase2Plan2Limits
+import dev.phonelink.companion.protocol.Phase3Plan1Limits
 import dev.phonelink.companion.protocol.PhotoDownloadRequestPayload
 import dev.phonelink.companion.protocol.PhotoThumbnailRequestPayload
 import dev.phonelink.companion.protocol.PhotoThumbnailResponsePayload
@@ -66,6 +71,10 @@ import dev.phonelink.companion.protocol.QuickTogglePayload
 import dev.phonelink.companion.protocol.ScreenConfigPayload
 import dev.phonelink.companion.protocol.ScreenStartPayload
 import dev.phonelink.companion.protocol.ScreenStopPayload
+import dev.phonelink.companion.protocol.SmsChangedPayload
+import dev.phonelink.companion.protocol.SmsMessagesRequestPayload
+import dev.phonelink.companion.protocol.SmsSendRequestPayload
+import dev.phonelink.companion.protocol.SmsThreadsRequestPayload
 import dev.phonelink.companion.protocol.TransferAcceptPayload
 import dev.phonelink.companion.protocol.TransferOfferPayload
 import dev.phonelink.companion.screen.ScreenCaptureActivity
@@ -73,6 +82,8 @@ import dev.phonelink.companion.screen.ScreenCaptureForegroundService
 import dev.phonelink.companion.screen.ScreenSessionBridge
 import dev.phonelink.companion.screen.ScreenSessionEvent
 import dev.phonelink.companion.security.IdentityStore
+import dev.phonelink.companion.sms.SmsRepository
+import dev.phonelink.companion.sms.SmsSender
 import dev.phonelink.companion.transfer.AndroidMediaStoreStorage
 import dev.phonelink.companion.transfer.TransferBridge
 import dev.phonelink.companion.transfer.TransferConnector
@@ -81,6 +92,7 @@ import dev.phonelink.companion.transfer.TransferNaming
 import dev.phonelink.companion.transfer.TransferRecord
 import dev.phonelink.companion.transfer.TransferSource
 import dev.phonelink.companion.transfer.TransferTarget
+import dev.phonelink.companion.ui.PermissionChecker
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -132,8 +144,12 @@ class ConnectionForegroundService : Service() {
     private lateinit var clipboardIncomingDir: File
     private lateinit var clipboardOutgoingDir: File
     private lateinit var photoRepository: PhotoRepository
+    private lateinit var smsRepository: SmsRepository
+    private lateinit var smsSender: SmsSender
+    private var smsReceivedReceiver: BroadcastReceiver? = null
     private val outgoingClipboardFiles = ConcurrentHashMap<String, File>()
     private val activePhotoJobs: MutableSet<Job> = ConcurrentHashMap.newKeySet()
+    private val activeSmsJobs: MutableSet<Job> = ConcurrentHashMap.newKeySet()
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val snapshotPushMutex = Mutex()
@@ -223,6 +239,14 @@ class ConnectionForegroundService : Service() {
         runCatching {
             photoRepository.startObserving { reason -> emitPhotosChanged(reason) }
         }
+        smsRepository = SmsRepository(applicationContext)
+        smsSender = SmsSender(applicationContext)
+        runCatching {
+            smsRepository.startObserving { reason, threadId ->
+                emitSmsChanged(reason = reason, threadId = threadId)
+            }
+        }
+        registerSmsReceivedReceiver()
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         createNotificationChannel()
         NotificationBridge.requestRebindIfNeeded(applicationContext)
@@ -329,6 +353,11 @@ class ConnectionForegroundService : Service() {
                 return START_STICKY
             }
 
+            ACTION_SMS_PERMISSION_CHANGED -> {
+                emitSmsChanged(reason = "permission_changed")
+                return START_STICKY
+            }
+
             ACTION_START, null -> {
                 promoteToForeground("Waiting for paired desktop…")
                 if (!identityStore.isPaired()) {
@@ -350,8 +379,17 @@ class ConnectionForegroundService : Service() {
 
     override fun onDestroy() {
         currentActiveNetwork = null
+        NotificationBridge.setSmsSyncActive(false)
+        NotificationBridge.smsDeduper.clear()
+        unregisterSmsReceivedReceiver()
         if (::photoRepository.isInitialized) {
             photoRepository.stopObserving()
+        }
+        if (::smsRepository.isInitialized) {
+            smsRepository.stopObserving()
+        }
+        if (::smsSender.isInitialized) {
+            smsSender.unregisterAll()
         }
         stopActiveSession()
         stopConnectionLoop()
@@ -482,6 +520,7 @@ class ConnectionForegroundService : Service() {
 
     private fun startActiveSession() {
         stopActiveSession()
+        NotificationBridge.setSmsSyncActive(true)
         activeSessionJob = serviceScope.launch {
             deviceStatusMonitor.refreshNow()
             mediaSessionBridge.refresh()
@@ -841,6 +880,63 @@ class ConnectionForegroundService : Service() {
                                 )
                             }
                         }
+                    }
+                }
+
+                MessageTypes.SMS_THREADS_REQUEST -> {
+                    val req = SmsThreadsRequestPayload.fromJsonObject(envelope.payload)
+                    launchTrackedSmsJob {
+                        val response = runCatching {
+                            smsRepository.listThreads(req.limit, req.cursor)
+                        }.getOrElse { err ->
+                            if (err is CancellationException) throw err
+                            return@launchTrackedSmsJob
+                        }
+                        sendSafely(response.toEnvelope())
+                    }
+                }
+
+                MessageTypes.SMS_MESSAGES_REQUEST -> {
+                    val req = SmsMessagesRequestPayload.fromJsonObject(envelope.payload)
+                    launchTrackedSmsJob {
+                        val response = runCatching {
+                            smsRepository.listMessages(req.threadId, req.limit, req.cursor)
+                        }.getOrElse { err ->
+                            if (err is CancellationException) throw err
+                            return@launchTrackedSmsJob
+                        }
+                        sendSafely(response.toEnvelope())
+                    }
+                }
+
+                MessageTypes.SMS_SEND_REQUEST -> {
+                    val req = SmsSendRequestPayload.fromJsonObject(envelope.payload)
+                    launchTrackedSmsJob {
+                        smsSender.send(req) { result ->
+                            if (_connectionState.value is ConnectionState.Connected) {
+                                serviceScope.launch {
+                                    val resolvedThreadId = if (result.threadId.isEmpty() && result.status != "failed") {
+                                        resolveThreadIdSafely(req.address)
+                                    } else {
+                                        result.threadId
+                                    }
+                                    sendSafely(result.copy(threadId = resolvedThreadId).toEnvelope())
+                                }
+                            }
+                        }
+                    }
+                }
+
+                MessageTypes.CONTACTS_SEARCH_REQUEST -> {
+                    val req = ContactsSearchRequestPayload.fromJsonObject(envelope.payload)
+                    launchTrackedSmsJob {
+                        val response = runCatching {
+                            smsRepository.searchContacts(req.query, req.limit)
+                        }.getOrElse { err ->
+                            if (err is CancellationException) throw err
+                            return@launchTrackedSmsJob
+                        }
+                        sendSafely(response.toEnvelope())
                     }
                 }
             }
@@ -1236,10 +1332,119 @@ class ConnectionForegroundService : Service() {
         }
     }
 
+    private fun launchTrackedSmsJob(block: suspend () -> Unit) {
+        val job = serviceScope.launch(start = CoroutineStart.LAZY) {
+            block()
+        }
+        activeSmsJobs.add(job)
+        job.invokeOnCompletion { activeSmsJobs.remove(job) }
+        job.start()
+    }
+
+    private fun cancelActiveSmsJobs() {
+        val jobs = activeSmsJobs.toList()
+        activeSmsJobs.clear()
+        for (job in jobs) {
+            job.cancel()
+        }
+    }
+
+    private fun emitSmsChanged(
+        reason: String,
+        threadId: String = "",
+        sender: String = "",
+        displayName: String = "",
+        bodyPreview: String = "",
+    ) {
+        if (_connectionState.value !is ConnectionState.Connected) return
+        val boundedPreview = bodyPreview.take(Phase3Plan1Limits.SMS_BODY_PREVIEW_MAX_CHARS)
+        serviceScope.launch {
+            sendSafely(
+                SmsChangedPayload(
+                    reason = reason,
+                    threadId = threadId,
+                    sender = sender,
+                    displayName = displayName,
+                    bodyPreview = boundedPreview,
+                ).toEnvelope(),
+            )
+        }
+    }
+
+    private fun registerSmsReceivedReceiver() {
+        if (smsReceivedReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action != Telephony.Sms.Intents.SMS_RECEIVED_ACTION) return
+                handleSmsReceivedBroadcast(intent)
+            }
+        }
+        // Ruling 5: API 34+ requires RECEIVER_EXPORTED for system SMS_RECEIVED broadcasts.
+        ContextCompat.registerReceiver(
+            this,
+            receiver,
+            IntentFilter(Telephony.Sms.Intents.SMS_RECEIVED_ACTION),
+            ContextCompat.RECEIVER_EXPORTED,
+        )
+        smsReceivedReceiver = receiver
+    }
+
+    private fun unregisterSmsReceivedReceiver() {
+        val receiver = smsReceivedReceiver ?: return
+        smsReceivedReceiver = null
+        runCatching { unregisterReceiver(receiver) }
+    }
+
+    private fun handleSmsReceivedBroadcast(intent: Intent) {
+        val parts = Telephony.Sms.Intents.getMessagesFromIntent(intent)
+        if (parts.isNullOrEmpty()) return
+        val sender = parts.firstNotNullOfOrNull {
+            it.originatingAddress?.takeIf(String::isNotBlank)
+                ?: it.displayOriginatingAddress?.takeIf(String::isNotBlank)
+        }.orEmpty()
+        val body = buildString {
+            for (part in parts) {
+                append(part.messageBody.orEmpty())
+            }
+        }
+        if (NotificationBridge.isSmsSyncActive() && PermissionChecker.checkSmsPermission(applicationContext)) {
+            NotificationBridge.smsDeduper.recordIncomingSms(sender, body)
+        }
+        if (_connectionState.value !is ConnectionState.Connected) return
+        launchTrackedSmsJob {
+            val displayName = if (sender.isNotBlank()) {
+                runCatching { smsRepository.lookupDisplayName(sender) }.getOrDefault("")
+            } else {
+                ""
+            }
+            val threadId = resolveThreadIdSafely(sender)
+            emitSmsChanged(
+                reason = "sms_received",
+                threadId = threadId,
+                sender = sender,
+                displayName = displayName,
+                bodyPreview = body,
+            )
+        }
+    }
+
+    private fun resolveThreadIdSafely(address: String): String {
+        if (address.isBlank()) return ""
+        return runCatching {
+            Telephony.Threads.getOrCreateThreadId(applicationContext, address)
+                .takeIf { it >= 0L }
+                ?.toString()
+                .orEmpty()
+        }.getOrDefault("")
+    }
+
     private fun stopActiveSession() {
+        NotificationBridge.setSmsSyncActive(false)
+        NotificationBridge.smsDeduper.clear()
         activeSessionJob?.cancel()
         activeSessionJob = null
         cancelActivePhotoJobs()
+        cancelActiveSmsJobs()
         cancelCapturePromptNotification()
         if (::transferManager.isInitialized) {
             transferManager.cancelAll("disconnected")
@@ -1564,6 +1769,7 @@ class ConnectionForegroundService : Service() {
         const val ACTION_SEND_CLIPBOARD_TEXT = "dev.phonelink.companion.action.SEND_CLIPBOARD_TEXT"
         const val ACTION_SEND_CLIPBOARD_IMAGE = "dev.phonelink.companion.action.SEND_CLIPBOARD_IMAGE"
         const val ACTION_PHOTO_PERMISSION_CHANGED = "dev.phonelink.companion.action.PHOTO_PERMISSION_CHANGED"
+        const val ACTION_SMS_PERMISSION_CHANGED = "dev.phonelink.companion.action.SMS_PERMISSION_CHANGED"
         const val EXTRA_TRANSFER_ID = "transfer_id"
         const val EXTRA_CLIPBOARD_TEXT = "clipboard_text"
         const val EXTRA_CLIPBOARD_FORCE = "clipboard_force"
@@ -1654,6 +1860,14 @@ class ConnectionForegroundService : Service() {
             if (_connectionState.value !is ConnectionState.Connected) return
             val intent = Intent(context, ConnectionForegroundService::class.java).apply {
                 action = ACTION_PHOTO_PERMISSION_CHANGED
+            }
+            runCatching { context.startService(intent) }
+        }
+
+        fun notifySmsPermissionChanged(context: Context) {
+            if (_connectionState.value !is ConnectionState.Connected) return
+            val intent = Intent(context, ConnectionForegroundService::class.java).apply {
+                action = ACTION_SMS_PERMISSION_CHANGED
             }
             runCatching { context.startService(intent) }
         }

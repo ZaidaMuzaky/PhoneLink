@@ -7,10 +7,13 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
+import android.provider.Telephony
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import androidx.core.app.NotificationManagerCompat
 import dev.phonelink.companion.protocol.NotificationItemPayload
+import dev.phonelink.companion.sms.SmsNotificationDeduper
+import dev.phonelink.companion.ui.PermissionChecker
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -19,6 +22,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 sealed interface NotificationBridgeEvent {
@@ -38,10 +42,37 @@ internal fun shouldRequestNotificationRebind(
     hasNotificationAccess: Boolean,
 ): Boolean = !listenerConnected && hasNotificationAccess
 
+internal fun shouldSuppressPostedSmsNotification(
+    raw: RawNotificationData,
+    policy: NotificationFilterPolicy,
+    smsSyncActive: Boolean,
+    hasSmsPermission: Boolean,
+    defaultSmsPackage: String?,
+    smsDeduper: SmsNotificationDeduper,
+): Boolean {
+    if (!NotificationMapper.shouldInclude(raw, policy)) return false
+    if (!smsSyncActive || !hasSmsPermission) return false
+    return smsDeduper.shouldSuppressNotification(
+        raw.packageName,
+        defaultSmsPackage,
+        raw.title,
+        raw.body,
+    )
+}
+
 object NotificationBridge {
 
     private val _isConnected = MutableStateFlow(false)
     val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
+
+    val smsDeduper = SmsNotificationDeduper()
+    private val smsSyncActive = AtomicBoolean(false)
+
+    fun setSmsSyncActive(active: Boolean) {
+        smsSyncActive.set(active)
+    }
+
+    fun isSmsSyncActive(): Boolean = smsSyncActive.get()
 
     fun requestRebindIfNeeded(context: Context): Boolean {
         val appContext = context.applicationContext ?: context
@@ -93,6 +124,7 @@ object NotificationBridge {
         sbn: StatusBarNotification?,
         filterStore: NotificationFilterStore,
         appCatalog: AppCatalogProvider,
+        context: Context? = null,
     ) {
         if (sbn == null) return
         val extracted = extractNotification(sbn, appCatalog)
@@ -106,6 +138,24 @@ object NotificationBridge {
                 _events.tryEmit(NotificationBridgeEvent.Removed(raw.key))
             }
             return
+        }
+
+        if (context != null &&
+            smsSyncActive.get() &&
+            PermissionChecker.checkSmsPermission(context)
+        ) {
+            val defaultSmsPkg = runCatching { Telephony.Sms.getDefaultSmsPackage(context) }.getOrNull()
+            if (shouldSuppressPostedSmsNotification(
+                    raw = raw,
+                    policy = policy,
+                    smsSyncActive = true,
+                    hasSmsPermission = true,
+                    defaultSmsPackage = defaultSmsPkg,
+                    smsDeduper = smsDeduper,
+                )
+            ) {
+                return
+            }
         }
 
         if (extracted.replyAction != null) {
@@ -305,7 +355,7 @@ class PhoneLinkNotificationListener : NotificationListenerService() {
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
-        NotificationBridge.handleNotificationPosted(sbn, filterStore, appCatalog)
+        NotificationBridge.handleNotificationPosted(sbn, filterStore, appCatalog, applicationContext)
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {

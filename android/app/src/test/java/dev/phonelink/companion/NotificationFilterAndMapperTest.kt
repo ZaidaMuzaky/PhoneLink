@@ -6,6 +6,8 @@ import dev.phonelink.companion.notifications.RawNotificationData
 import dev.phonelink.companion.notifications.SELF_PACKAGE
 import dev.phonelink.companion.notifications.buildBoundedNotificationAppsPayload
 import dev.phonelink.companion.notifications.shouldRequestNotificationRebind
+import dev.phonelink.companion.notifications.shouldSuppressPostedSmsNotification
+import dev.phonelink.companion.sms.SmsNotificationDeduper
 import dev.phonelink.companion.protocol.AppFilterEntryPayload
 import dev.phonelink.companion.protocol.FrameCodec
 import dev.phonelink.companion.protocol.NotificationItemPayload
@@ -219,5 +221,82 @@ class NotificationFilterAndMapperTest {
         assertFalse(shouldRequestNotificationRebind(listenerConnected = true, hasNotificationAccess = true))
         assertFalse(shouldRequestNotificationRebind(listenerConnected = false, hasNotificationAccess = false))
         assertFalse(shouldRequestNotificationRebind(listenerConnected = true, hasNotificationAccess = false))
+    }
+
+    @Test
+    fun groupSummaryAndNonClearableOngoingDoNotConsumeSmsDeduperToken() {
+        val policy = NotificationFilterPolicy(defaultAllow = true)
+        val deduper = SmsNotificationDeduper(windowMs = 10_000L, clock = { 1_000L })
+        val smsPkg = "com.google.android.apps.messaging"
+        deduper.recordIncomingSms("+15551234567", "Dinner at 7?")
+
+        val summary = sampleRaw(
+            key = "0|$smsPkg|1|summary|1001",
+            packageName = smsPkg,
+            title = "+15551234567",
+            body = "Dinner at 7?",
+            isGroupSummary = true,
+        )
+        assertFalse(
+            shouldSuppressPostedSmsNotification(
+                raw = summary,
+                policy = policy,
+                smsSyncActive = true,
+                hasSmsPermission = true,
+                defaultSmsPackage = smsPkg,
+                smsDeduper = deduper,
+            ),
+        )
+
+        val ongoing = sampleRaw(
+            key = "0|$smsPkg|2|ongoing|1001",
+            packageName = smsPkg,
+            title = "+15551234567",
+            body = "Dinner at 7?",
+            ongoing = true,
+            clearable = false,
+        )
+        assertFalse(
+            shouldSuppressPostedSmsNotification(
+                raw = ongoing,
+                policy = policy,
+                smsSyncActive = true,
+                hasSmsPermission = true,
+                defaultSmsPackage = smsPkg,
+                smsDeduper = deduper,
+            ),
+        )
+
+        val childSms = sampleRaw(
+            key = "0|$smsPkg|3|null|1001",
+            packageName = smsPkg,
+            title = "+15551234567",
+            body = "Dinner at 7?",
+            isGroupSummary = false,
+            ongoing = false,
+            clearable = true,
+        )
+        assertTrue(
+            shouldSuppressPostedSmsNotification(
+                raw = childSms,
+                policy = policy,
+                smsSyncActive = true,
+                hasSmsPermission = true,
+                defaultSmsPackage = smsPkg,
+                smsDeduper = deduper,
+            ),
+        )
+
+        // One-shot token is now consumed by the real child notification.
+        assertFalse(
+            shouldSuppressPostedSmsNotification(
+                raw = childSms,
+                policy = policy,
+                smsSyncActive = true,
+                hasSmsPermission = true,
+                defaultSmsPackage = smsPkg,
+                smsDeduper = deduper,
+            ),
+        )
     }
 }

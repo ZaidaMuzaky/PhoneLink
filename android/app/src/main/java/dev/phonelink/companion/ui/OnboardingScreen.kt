@@ -42,6 +42,8 @@ fun OnboardingScreen(
     onRequestPostNotifications: () -> Unit,
     onContinueToPairing: () -> Unit,
     onRequestPhotoPermission: () -> Unit = {},
+    onRequestSmsPermission: () -> Unit = {},
+    onRequestContactsPermission: () -> Unit = {},
     onBackToDashboard: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
@@ -133,6 +135,24 @@ fun OnboardingScreen(
             isPositive = photoPositive,
             actionLabel = photoAction,
             onAction = onRequestPhotoPermission,
+        )
+
+        PermissionStatusCard(
+            title = "SMS Access",
+            description = "Allows reading SMS threads, receiving live SMS alerts, and sending texts from your Fedora desktop. On HyperOS 3 / sideloaded APKs, complete Allow restricted settings & Enable Send SMS in Other Permissions.",
+            badgeText = if (status.smsPermissionGranted) "Granted" else "Not granted",
+            isPositive = status.smsPermissionGranted,
+            actionLabel = if (status.smsPermissionGranted) null else "Grant",
+            onAction = onRequestSmsPermission,
+        )
+
+        PermissionStatusCard(
+            title = "Contacts Access",
+            description = "Resolves sender names and lets you search contacts when starting a new SMS conversation on your Fedora desktop.",
+            badgeText = if (status.contactsPermissionGranted) "Granted" else "Not granted",
+            isPositive = status.contactsPermissionGranted,
+            actionLabel = if (status.contactsPermissionGranted) null else "Grant",
+            onAction = onRequestContactsPermission,
         )
 
         PermissionStatusCard(

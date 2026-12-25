@@ -75,6 +75,7 @@ private enum class AppScreen {
 
 class MainActivity : ComponentActivity() {
     private var lastPhotoPermissionState: PhotoPermissionState? = null
+    private var lastSmsPermissionGranted: Boolean? = null
 
     internal fun syncPhotoPermissionState(forceNotify: Boolean = false) {
         val current = PermissionChecker.checkPhotoPermission(applicationContext)
@@ -87,9 +88,26 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    internal fun syncSmsPermissionState(
+        forceNotify: Boolean = false,
+        onChanged: () -> Unit = {
+            ConnectionForegroundService.notifySmsPermissionChanged(applicationContext)
+        },
+    ) {
+        val current = PermissionChecker.checkSmsPermission(applicationContext)
+        val previous = lastSmsPermissionGranted
+        lastSmsPermissionGranted = current
+        if (forceNotify ||
+            (previous != null && PermissionChecker.shouldNotifySmsPermissionChange(previous, current))
+        ) {
+            onChanged()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         lastPhotoPermissionState = PermissionChecker.checkPhotoPermission(applicationContext)
+        lastSmsPermissionGranted = PermissionChecker.checkSmsPermission(applicationContext)
         val identityStore = IdentityStore(applicationContext)
         runCatching { identityStore.getOrCreateClientIdentity() }
         val controlClient = ControlClient(identityStore)
@@ -101,6 +119,7 @@ class MainActivity : ComponentActivity() {
                         identityStore = identityStore,
                         controlClient = controlClient,
                         onPhotoPermissionDialogResult = { syncPhotoPermissionState(forceNotify = true) },
+                        onSmsPermissionDialogResult = { syncSmsPermissionState(forceNotify = true) },
                     )
                 }
             }
@@ -111,6 +130,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         NotificationBridge.requestRebindIfNeeded(applicationContext)
         syncPhotoPermissionState(forceNotify = false)
+        syncSmsPermissionState(forceNotify = false)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -151,6 +171,7 @@ private fun PhoneLinkApp(
     identityStore: IdentityStore,
     controlClient: ControlClient,
     onPhotoPermissionDialogResult: () -> Unit,
+    onSmsPermissionDialogResult: () -> Unit,
 ) {
     val context = LocalContext.current
     var onboardingStatus by remember {
@@ -184,6 +205,19 @@ private fun PhoneLinkApp(
     ) { _ ->
         refreshAll()
         onPhotoPermissionDialogResult()
+    }
+
+    val smsPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions(),
+    ) { _ ->
+        refreshAll()
+        onSmsPermissionDialogResult()
+    }
+
+    val contactsPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions(),
+    ) { _ ->
+        refreshAll()
     }
 
     LaunchedEffect(Unit) {
@@ -231,6 +265,20 @@ private fun PhoneLinkApp(
                             )
                         }
                         photoPermissionLauncher.launch(permissions)
+                    },
+                    onRequestSmsPermission = {
+                        smsPermissionLauncher.launch(
+                            arrayOf(
+                                Manifest.permission.READ_SMS,
+                                Manifest.permission.RECEIVE_SMS,
+                                Manifest.permission.SEND_SMS,
+                            ),
+                        )
+                    },
+                    onRequestContactsPermission = {
+                        contactsPermissionLauncher.launch(
+                            arrayOf(Manifest.permission.READ_CONTACTS),
+                        )
                     },
                     onBackToDashboard = if (onboardingStatus.paired) {
                         { currentScreen = AppScreen.DASHBOARD }

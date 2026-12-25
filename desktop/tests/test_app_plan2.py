@@ -72,6 +72,11 @@ class FakeMainWindow:
         self.lightbox_opens: list[tuple] = []
         self.photo_ready: list[tuple] = []
         self.photo_failed: list[tuple[str, str]] = []
+        self.active_sms_thread_id: str | None = None
+        self.sms_threads_updates: list[tuple] = []
+        self.sms_messages_updates: list[tuple] = []
+        self.contacts_updates: list[tuple] = []
+        self.selected_focused_sms_threads: list[str] = []
 
     def present(self) -> None:
         self.presented += 1
@@ -151,6 +156,19 @@ class FakeMainWindow:
     def on_photo_download_failed(self, photo_id: str, error: str) -> None:
         self.photo_failed.append((photo_id, error))
 
+    def set_sms_threads(self, threads, *, sims, permission_granted: bool, has_more: bool) -> None:
+        self.sms_threads_updates.append((list(threads), list(sims), permission_granted, has_more))
+
+    def set_sms_messages(self, thread_id: str, messages, *, has_more: bool) -> None:
+        self.sms_messages_updates.append((thread_id, list(messages), has_more))
+
+    def set_contacts(self, contacts, *, permission_granted: bool) -> None:
+        self.contacts_updates.append((list(contacts), permission_granted))
+
+    def select_and_focus_sms_thread(self, thread_id: str) -> None:
+        self.active_sms_thread_id = thread_id
+        self.selected_focused_sms_threads.append(thread_id)
+
 
 class SpyNotifications:
     """Records GNOME GNotification sends and withdrawals."""
@@ -158,6 +176,8 @@ class SpyNotifications:
     def __init__(self) -> None:
         self.sent: list[tuple[NotificationItem, bytes | None]] = []
         self.withdrawn: list[str] = []
+        self.sent_sms: list[object] = []
+        self.withdrawn_sms: list[str] = []
 
     def send(self, item: NotificationItem, icon_png: bytes | None = None) -> str:
         self.sent.append((item, icon_png))
@@ -169,6 +189,13 @@ class SpyNotifications:
     def withdraw_many(self, keys) -> None:
         for key in keys:
             self.withdraw(key)
+
+    def send_sms(self, alert) -> str:
+        self.sent_sms.append(alert)
+        return alert.thread_id or alert.sender
+
+    def withdraw_sms(self, thread_id: str) -> None:
+        self.withdrawn_sms.append(thread_id)
 
 
 def _make_client_ssl_ctx(
@@ -199,6 +226,7 @@ def test_control_server_default_capabilities_include_plan2():
         "files",
         "clipboard",
         "photos",
+        "sms",
     ]
 
 

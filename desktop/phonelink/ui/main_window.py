@@ -13,6 +13,7 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gio, Gtk, Pango
 
 from phonelink.state.models import (
+    ContactEntry,
     DeviceStatus,
     LockState,
     MediaMetadata,
@@ -20,6 +21,9 @@ from phonelink.state.models import (
     NotificationItem,
     PhotoItem,
     ScreenConfig,
+    SmsMessage,
+    SmsSimInfo,
+    SmsThread,
 )
 from phonelink.state.store import ClipboardState
 from phonelink.transfer.manager import TransferRecord
@@ -32,6 +36,7 @@ from phonelink.ui.helpers import (
     ringer_label,
     wifi_icon_name,
 )
+from phonelink.ui.messages_view import MessagesView
 from phonelink.ui.notification_list import NotificationList
 from phonelink.ui.now_playing import NowPlayingBar
 from phonelink.ui.photos_view import PhotoLightboxDialog, PhotosView
@@ -68,7 +73,7 @@ def _format_clipboard_preview(state: ClipboardState) -> str:
 
 
 class MainWindow(Adw.ApplicationWindow):
-    """Primary PhoneLink window with status header, notification sidebar, and screen/photos/files/device tabs."""
+    """Primary PhoneLink window with status header, notification sidebar, and screen/photos/messages/files/device tabs."""
 
     def __init__(
         self,
@@ -103,6 +108,12 @@ class MainWindow(Adw.ApplicationWindow):
         on_save_photo: Callable[[PhotoItem], None] | None = None,
         on_drag_unready_photo: Callable[[PhotoItem], None] | None = None,
         cached_photo_path_lookup: Callable[[str], Path | None] | None = None,
+        on_sms_refresh: Callable[[], None] | None = None,
+        on_sms_load_more_threads: Callable[[], None] | None = None,
+        on_sms_select_thread: Callable[[str], None] | None = None,
+        on_sms_load_more_messages: Callable[[str], None] | None = None,
+        on_send_sms: Callable[[str, str, int], None] | None = None,
+        on_search_contacts: Callable[[str], None] | None = None,
     ) -> None:
         super().__init__(application=application)
         self._on_quick_toggle = on_quick_toggle
@@ -202,6 +213,18 @@ class MainWindow(Adw.ApplicationWindow):
         photos_page = self._view_stack.add_titled(self._photos_view, "photos", "Photos")
         photos_page.set_icon_name("folder-pictures-symbolic")
 
+        # Messages tab
+        self._messages_view = MessagesView(
+            on_refresh=on_sms_refresh,
+            on_load_more_threads=on_sms_load_more_threads,
+            on_select_thread=on_sms_select_thread,
+            on_load_more_messages=on_sms_load_more_messages,
+            on_send_sms=on_send_sms,
+            on_search_contacts=on_search_contacts,
+        )
+        messages_page = self._view_stack.add_titled(self._messages_view, "messages", "Messages")
+        messages_page.set_icon_name("mail-unread-symbolic")
+
         # Files tab
         self._files_view = FilesView(
             on_send_files=self._on_send_files,
@@ -280,7 +303,8 @@ class MainWindow(Adw.ApplicationWindow):
         # Center view switcher
         switcher = Adw.ViewSwitcher()
         switcher.set_stack(self._view_stack)
-        switcher.set_policy(Adw.ViewSwitcherPolicy.WIDE)
+        switcher.set_policy(Adw.ViewSwitcherPolicy.NARROW)
+        self._view_switcher = switcher
         header.set_title_widget(switcher)
 
         # Right quick toggles & main menu
@@ -498,6 +522,54 @@ class MainWindow(Adw.ApplicationWindow):
         """Report a failed full-resolution photo download to an open lightbox."""
         self._photos_view.on_photo_download_failed(photo_id, error)
 
+    @property
+    def active_sms_thread_id(self) -> str | None:
+        """Return the currently selected SMS thread ID on the Messages tab."""
+        return self._messages_view.active_thread_id
+
+    def set_sms_threads(
+        self,
+        threads: list[SmsThread],
+        *,
+        sims: list[SmsSimInfo],
+        permission_granted: bool,
+        has_more: bool,
+    ) -> None:
+        """Update the Messages tab thread list, SIM selector, and permission state."""
+        self._messages_view.set_threads(
+            threads,
+            sims=sims,
+            permission_granted=permission_granted,
+            has_more=has_more,
+        )
+
+    def set_sms_messages(
+        self,
+        thread_id: str,
+        messages: list[SmsMessage],
+        *,
+        has_more: bool,
+    ) -> None:
+        """Update displayed messages for `thread_id` on the Messages tab."""
+        self._messages_view.set_messages(thread_id, messages, has_more=has_more)
+
+    def set_contacts(
+        self,
+        contacts: list[ContactEntry],
+        *,
+        permission_granted: bool,
+    ) -> None:
+        """Update contact search results on the Messages tab."""
+        self._messages_view.set_contacts(contacts, permission_granted=permission_granted)
+
+    def select_and_focus_sms_thread(self, thread_id: str) -> None:
+        """Select `thread_id` on the Messages tab and focus the composer if editable."""
+        self._messages_view.select_and_focus_thread(thread_id)
+
+    def migrate_active_sms_thread(self, old_thread_id: str, new_thread_id: str) -> bool:
+        """Re-key the active synthetic SMS thread to its resolved thread ID."""
+        return self._messages_view.migrate_active_thread(old_thread_id, new_thread_id)
+
     def set_transfers(self, records: list[TransferRecord]) -> None:
         """Update the Files tab transfer list."""
         self._files_view.set_transfers(records)
@@ -551,6 +623,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._ringer_button.set_sensitive(self._connected)
         self._send_clipboard_button.set_sensitive(self._connected)
         self._photos_view.set_connection_status(self._connected, self._device_label)
+        self._messages_view.set_connection_status(self._connected, self._device_label)
         self._files_view.set_connection_status(self._connected, self._device_label)
         self._refresh_screen_status_page()
 
