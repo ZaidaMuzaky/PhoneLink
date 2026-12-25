@@ -47,6 +47,7 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -65,7 +66,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -415,6 +418,7 @@ fun HomeScreen(
                         subLabel = "Remote control",
                         badgeText = if (status.accessibilityEnabled) "On" else "Off",
                         isOn = status.accessibilityEnabled,
+                        icon = { tint -> ScreenPhoneGlyph(color = tint) },
                         onClick = { PermissionChecker.openAccessibilitySettings(context) },
                         modifier = Modifier.weight(1f),
                     )
@@ -429,6 +433,7 @@ fun HomeScreen(
                         subLabel = photoSub,
                         badgeText = photoBadge,
                         isOn = photoOn,
+                        icon = { tint -> PhotosGalleryGlyph(color = tint) },
                         onClick = onRequestPhotoPermission,
                         modifier = Modifier.weight(1f),
                     )
@@ -445,6 +450,7 @@ fun HomeScreen(
                         subLabel = smsTileState.subLabel,
                         badgeText = smsTileState.badgeText,
                         isOn = smsTileState.isOn,
+                        icon = { tint -> SmsChatGlyph(color = tint) },
                         onClick = {
                             when (smsTileState.action) {
                                 SmsTileAction.REQUEST_SMS -> onRequestSmsPermission()
@@ -460,6 +466,7 @@ fun HomeScreen(
                         subLabel = "Dial, log & dual-SIM",
                         badgeText = if (status.callsPermissionGranted) "On" else "Off",
                         isOn = status.callsPermissionGranted,
+                        icon = { tint -> CallsHandsetGlyph(color = tint) },
                         onClick = onRequestCallsPermission,
                         modifier = Modifier.weight(1f),
                     )
@@ -546,9 +553,9 @@ fun HomeScreen(
                 .padding(horizontal = PhoneLinkSpacing.lg, vertical = PhoneLinkSpacing.md)
                 .fillMaxWidth(),
             shape = RoundedCornerShape(percent = 50),
-            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.96f),
             tonalElevation = 6.dp,
-            shadowElevation = 8.dp,
+            shadowElevation = 10.dp,
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         ) {
             Row(
@@ -566,9 +573,11 @@ fun HomeScreen(
                         .weight(1f)
                         .height(48.dp),
                 ) {
+                    UploadFilesGlyph(color = LocalContentColor.current)
+                    Spacer(modifier = Modifier.width(6.dp))
                     Text(
                         text = "Send Files",
-                        fontWeight = FontWeight.SemiBold,
+                        fontWeight = FontWeight.Bold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -581,16 +590,18 @@ fun HomeScreen(
                     enabled = isConnected,
                     shape = RoundedCornerShape(percent = 50),
                     colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                        containerColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.11f),
+                        contentColor = MaterialTheme.colorScheme.onSurface,
                     ),
                     modifier = Modifier
                         .weight(1f)
                         .height(48.dp),
                 ) {
+                    ClipboardGlyph(color = LocalContentColor.current)
+                    Spacer(modifier = Modifier.width(6.dp))
                     Text(
                         text = "Clipboard",
-                        fontWeight = FontWeight.SemiBold,
+                        fontWeight = FontWeight.Bold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -660,58 +671,69 @@ private fun HeroConnectionCard(
             ) {
                 Column(
                     modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    val pillColor = when {
+                        isConnected -> Color.White.copy(alpha = 0.18f)
+                        isConnecting -> MaterialTheme.colorScheme.surfaceVariant
+                        else -> statusColors.dangerContainer
+                    }
+                    val pillTextColor = when {
+                        isConnected -> Color.White
+                        isConnecting -> MaterialTheme.colorScheme.onSurfaceVariant
+                        else -> statusColors.danger
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(percent = 50),
+                        color = pillColor,
                     ) {
-                        when {
-                            isConnected -> PulsingConnectedDot(
-                                dotColor = Color(0xFF4ADE80),
-                                ringColor = Color.White.copy(alpha = 0.92f),
-                            )
-                            isConnecting -> CircularProgressIndicator(
-                                modifier = Modifier.size(14.dp),
-                                strokeWidth = 2.dp,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
-                            connectionState is ConnectionState.Error -> Box(
-                                modifier = Modifier
-                                    .size(10.dp)
-                                    .clip(CircleShape)
-                                    .background(statusColors.danger),
-                            )
-                            else -> Box(
-                                modifier = Modifier
-                                    .size(10.dp)
-                                    .clip(CircleShape)
-                                    .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)),
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            when {
+                                isConnected -> PulsingConnectedDot(
+                                    dotColor = Color(0xFF4ADE80),
+                                    ringColor = Color.White.copy(alpha = 0.92f),
+                                )
+                                isConnecting -> CircularProgressIndicator(
+                                    modifier = Modifier.size(12.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                                else -> Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(statusColors.danger),
+                                )
+                            }
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = pillTextColor,
                             )
                         }
-                        Text(
-                            text = label,
-                            style = MaterialTheme.typography.headlineSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = contentColor,
-                        )
                     }
 
-                    if (!desktopName.isNullOrBlank()) {
-                        Text(
-                            text = desktopName,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = secondaryTextColor,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+                    Text(
+                        text = desktopName?.takeIf { it.isNotBlank() } ?: "Desktop",
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = contentColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
 
                     if (isConnected) {
                         Text(
-                            text = "$activeCount/6 active",
+                            text = "Local encrypted Wi-Fi · $activeCount/6 active",
                             style = MaterialTheme.typography.labelMedium,
                             color = secondaryTextColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     } else if (connectionState is ConnectionState.Error && connectionState.message.isNotBlank()) {
                         Text(
@@ -721,24 +743,46 @@ private fun HeroConnectionCard(
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
+                    } else {
+                        Text(
+                            text = "Local encrypted Wi-Fi",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = secondaryTextColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
 
                 when {
-                    isConnected -> OutlinedButton(
+                    isConnected -> Button(
                         onClick = onDisconnect,
-                        shape = RoundedCornerShape(percent = 50),
-                        border = BorderStroke(1.dp, contentColor.copy(alpha = 0.45f)),
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = contentColor),
+                        shape = RoundedCornerShape(16.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Color.Black.copy(alpha = 0.22f),
+                            contentColor = Color.White,
+                        ),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
                     ) {
-                        Text("Disconnect")
+                        Text(
+                            text = "Disconnect",
+                            fontWeight = FontWeight.Bold,
+                        )
                     }
 
                     !isConnecting -> Button(
                         onClick = onReconnect,
-                        shape = RoundedCornerShape(percent = 50),
+                        shape = RoundedCornerShape(16.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            contentColor = MaterialTheme.colorScheme.onPrimary,
+                        ),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
                     ) {
-                        Text("Reconnect")
+                        Text(
+                            text = "Reconnect",
+                            fontWeight = FontWeight.Bold,
+                        )
                     }
                 }
             }
@@ -866,20 +910,20 @@ private fun NotificationsMediaCard(
         targetValue = if (notificationAccess) 20.dp else 24.dp,
         label = "notifCardCorner",
     )
+    val badgeCornerRadius by animateDpAsState(
+        targetValue = if (notificationAccess) 14.dp else 20.dp,
+        label = "notifBadgeCorner",
+    )
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(cornerRadius),
         color = if (notificationAccess) {
-            MaterialTheme.colorScheme.surface
-        } else {
             MaterialTheme.colorScheme.surfaceVariant
-        },
-        border = if (notificationAccess) {
-            BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
         } else {
-            BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+            MaterialTheme.colorScheme.surface
         },
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
     ) {
         Row(
             modifier = Modifier
@@ -887,11 +931,31 @@ private fun NotificationsMediaCard(
                 .clickable(onClick = onOpenNotificationListener)
                 .padding(horizontal = 16.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            Surface(
+                modifier = Modifier.size(40.dp),
+                shape = RoundedCornerShape(badgeCornerRadius),
+                color = if (notificationAccess) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.09f)
+                },
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    NotificationsBellGlyph(
+                        color = if (notificationAccess) {
+                            MaterialTheme.colorScheme.onPrimary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                    )
+                }
+            }
+
             Column(
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(3.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -900,7 +964,7 @@ private fun NotificationsMediaCard(
                     Text(
                         text = "Notifications & Media",
                         style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
+                        fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -912,9 +976,15 @@ private fun NotificationsMediaCard(
                     )
                 }
                 Text(
-                    text = "Mirror alerts & Now Playing",
+                    text = if (notificationAccess) {
+                        "Live alerts & Now Playing on"
+                    } else {
+                        "Tap to enable live sync"
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
 
@@ -970,9 +1040,11 @@ private fun BentoToggleTile(
     subLabel: String,
     badgeText: String,
     isOn: Boolean,
+    icon: @Composable (Color) -> Unit,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val statusColors = LocalPhoneLinkStatusColors.current
     val cornerRadius by animateDpAsState(
         targetValue = if (isOn) 20.dp else 26.dp,
         label = "bentoTileCorner",
@@ -980,12 +1052,12 @@ private fun BentoToggleTile(
 
     Surface(
         onClick = onClick,
-        modifier = modifier.height(112.dp),
+        modifier = modifier.height(118.dp),
         shape = RoundedCornerShape(cornerRadius),
         color = if (isOn) {
-            MaterialTheme.colorScheme.surface
-        } else {
             MaterialTheme.colorScheme.surfaceVariant
+        } else {
+            MaterialTheme.colorScheme.surface
         },
         border = if (isOn) {
             BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
@@ -1001,17 +1073,52 @@ private fun BentoToggleTile(
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
+                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                StatusPill(text = badgeText, isPositive = isOn)
+                Surface(
+                    modifier = Modifier.size(36.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    color = if (isOn) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.09f)
+                    },
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        icon(
+                            if (isOn) {
+                                MaterialTheme.colorScheme.onPrimary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                    }
+                }
+
+                if (badgeText == "On" || badgeText == "Off" || badgeText == "All") {
+                    Box(
+                        modifier = Modifier
+                            .size(10.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (isOn) {
+                                    statusColors.connected
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
+                                },
+                            ),
+                    )
+                } else {
+                    StatusPill(text = badgeText, isPositive = isOn)
+                }
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
                     text = title,
                     style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
+                    fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -1440,5 +1547,203 @@ private fun ChevronVerticalGlyph(expanded: Boolean, color: Color) {
             color = color,
             style = Stroke(width = stroke, cap = StrokeCap.Round, join = StrokeJoin.Round),
         )
+    }
+}
+
+@Composable
+private fun NotificationsBellGlyph(
+    color: Color,
+    modifier: Modifier = Modifier.size(18.dp),
+) {
+    Canvas(modifier = modifier) {
+        val u = size.minDimension / 24f
+        val stroke = Stroke(width = 1.9f * u, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val bell = Path().apply {
+            moveTo(18f * u, 8f * u)
+            cubicTo(18f * u, 4.7f * u, 15.3f * u, 2f * u, 12f * u, 2f * u)
+            cubicTo(8.7f * u, 2f * u, 6f * u, 4.7f * u, 6f * u, 8f * u)
+            cubicTo(6f * u, 15f * u, 3f * u, 17f * u, 3f * u, 17f * u)
+            lineTo(21f * u, 17f * u)
+            cubicTo(21f * u, 17f * u, 18f * u, 15f * u, 18f * u, 8f * u)
+        }
+        drawPath(path = bell, color = color, style = stroke)
+        val clapper = Path().apply {
+            moveTo(13.73f * u, 21f * u)
+            cubicTo(13.36f * u, 21.62f * u, 12.71f * u, 22f * u, 12f * u, 22f * u)
+            cubicTo(11.29f * u, 22f * u, 10.64f * u, 21.62f * u, 10.27f * u, 21f * u)
+        }
+        drawPath(path = clapper, color = color, style = stroke)
+    }
+}
+
+@Composable
+private fun ScreenPhoneGlyph(
+    color: Color,
+    modifier: Modifier = Modifier.size(17.dp),
+) {
+    Canvas(modifier = modifier) {
+        val u = size.minDimension / 24f
+        val stroke = Stroke(width = 1.9f * u, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        drawRoundRect(
+            color = color,
+            topLeft = Offset(5f * u, 2f * u),
+            size = Size(14f * u, 20f * u),
+            cornerRadius = CornerRadius(2.5f * u, 2.5f * u),
+            style = stroke,
+        )
+        drawCircle(
+            color = color,
+            radius = 1.0f * u,
+            center = Offset(12f * u, 18f * u),
+        )
+    }
+}
+
+@Composable
+private fun PhotosGalleryGlyph(
+    color: Color,
+    modifier: Modifier = Modifier.size(17.dp),
+) {
+    Canvas(modifier = modifier) {
+        val u = size.minDimension / 24f
+        val stroke = Stroke(width = 1.9f * u, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        drawRoundRect(
+            color = color,
+            topLeft = Offset(3f * u, 3f * u),
+            size = Size(18f * u, 18f * u),
+            cornerRadius = CornerRadius(3f * u, 3f * u),
+            style = stroke,
+        )
+        drawCircle(
+            color = color,
+            radius = 1.6f * u,
+            center = Offset(8.5f * u, 8.5f * u),
+            style = stroke,
+        )
+        val mountain = Path().apply {
+            moveTo(21f * u, 15f * u)
+            lineTo(16f * u, 10f * u)
+            lineTo(5f * u, 21f * u)
+        }
+        drawPath(path = mountain, color = color, style = stroke)
+    }
+}
+
+@Composable
+private fun SmsChatGlyph(
+    color: Color,
+    modifier: Modifier = Modifier.size(17.dp),
+) {
+    Canvas(modifier = modifier) {
+        val u = size.minDimension / 24f
+        val stroke = Stroke(width = 1.9f * u, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val bubble = Path().apply {
+            moveTo(21f * u, 15f * u)
+            cubicTo(21f * u, 16.1f * u, 20.1f * u, 17f * u, 19f * u, 17f * u)
+            lineTo(7f * u, 17f * u)
+            lineTo(3f * u, 21f * u)
+            lineTo(3f * u, 5f * u)
+            cubicTo(3f * u, 3.9f * u, 3.9f * u, 3f * u, 5f * u, 3f * u)
+            lineTo(19f * u, 3f * u)
+            cubicTo(20.1f * u, 3f * u, 21f * u, 3.9f * u, 21f * u, 5f * u)
+            close()
+        }
+        drawPath(path = bubble, color = color, style = stroke)
+    }
+}
+
+@Composable
+private fun CallsHandsetGlyph(
+    color: Color,
+    modifier: Modifier = Modifier.size(17.dp),
+) {
+    Canvas(modifier = modifier) {
+        val u = size.minDimension / 24f
+        val stroke = Stroke(width = 1.9f * u, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val handset = Path().apply {
+            moveTo(22f * u, 16.92f * u)
+            lineTo(22f * u, 19.92f * u)
+            cubicTo(22f * u, 21.02f * u, 21.11f * u, 21.92f * u, 20f * u, 21.92f * u)
+            cubicTo(19.94f * u, 21.92f * u, 19.88f * u, 21.92f * u, 19.82f * u, 21.92f * u)
+            cubicTo(16.74f * u, 21.58f * u, 13.78f * u, 20.53f * u, 11.19f * u, 18.85f * u)
+            cubicTo(8.78f * u, 17.32f * u, 6.73f * u, 15.27f * u, 5.19f * u, 12.85f * u)
+            cubicTo(3.5f * u, 10.25f * u, 2.45f * u, 7.28f * u, 2.12f * u, 4.18f * u)
+            cubicTo(2.01f * u, 3.08f * u, 2.82f * u, 2.11f * u, 3.92f * u, 2f * u)
+            cubicTo(3.98f * u, 2f * u, 4.05f * u, 2f * u, 4.11f * u, 2f * u)
+            lineTo(7.11f * u, 2f * u)
+            cubicTo(8.12f * u, 1.99f * u, 8.97f * u, 2.72f * u, 9.11f * u, 3.72f * u)
+            cubicTo(9.23f * u, 4.61f * u, 9.44f * u, 5.48f * u, 9.73f * u, 6.32f * u)
+            cubicTo(10.01f * u, 7.06f * u, 9.83f * u, 7.89f * u, 9.28f * u, 8.43f * u)
+            lineTo(8.09f * u, 9.91f * u)
+            cubicTo(9.52f * u, 12.42f * u, 11.6f * u, 14.5f * u, 14.11f * u, 15.93f * u)
+            lineTo(15.57f * u, 14.74f * u)
+            cubicTo(16.11f * u, 14.19f * u, 16.94f * u, 14.01f * u, 17.68f * u, 14.29f * u)
+            cubicTo(18.52f * u, 14.58f * u, 19.39f * u, 14.79f * u, 20.28f * u, 14.91f * u)
+            cubicTo(21.29f * u, 15.05f * u, 22.02f * u, 15.91f * u, 22f * u, 16.92f * u)
+            close()
+        }
+        drawPath(path = handset, color = color, style = stroke)
+    }
+}
+
+@Composable
+private fun UploadFilesGlyph(
+    color: Color,
+    modifier: Modifier = Modifier.size(16.dp),
+) {
+    Canvas(modifier = modifier) {
+        val u = size.minDimension / 24f
+        val stroke = Stroke(width = 2.0f * u, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val tray = Path().apply {
+            moveTo(21f * u, 15f * u)
+            lineTo(21f * u, 19f * u)
+            cubicTo(21f * u, 20.1f * u, 20.1f * u, 21f * u, 19f * u, 21f * u)
+            lineTo(5f * u, 21f * u)
+            cubicTo(3.9f * u, 21f * u, 3f * u, 20.1f * u, 3f * u, 19f * u)
+            lineTo(3f * u, 15f * u)
+        }
+        drawPath(path = tray, color = color, style = stroke)
+        val arrowHead = Path().apply {
+            moveTo(17f * u, 8f * u)
+            lineTo(12f * u, 3f * u)
+            lineTo(7f * u, 8f * u)
+        }
+        drawPath(path = arrowHead, color = color, style = stroke)
+        drawLine(
+            color = color,
+            start = Offset(12f * u, 3f * u),
+            end = Offset(12f * u, 15f * u),
+            strokeWidth = 2.0f * u,
+            cap = StrokeCap.Round,
+        )
+    }
+}
+
+@Composable
+private fun ClipboardGlyph(
+    color: Color,
+    modifier: Modifier = Modifier.size(16.dp),
+) {
+    Canvas(modifier = modifier) {
+        val u = size.minDimension / 24f
+        val stroke = Stroke(width = 2.0f * u, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        drawRoundRect(
+            color = color,
+            topLeft = Offset(9f * u, 9f * u),
+            size = Size(13f * u, 13f * u),
+            cornerRadius = CornerRadius(2f * u, 2f * u),
+            style = stroke,
+        )
+        val back = Path().apply {
+            moveTo(5f * u, 15f * u)
+            lineTo(4f * u, 15f * u)
+            cubicTo(2.9f * u, 15f * u, 2f * u, 14.1f * u, 2f * u, 13f * u)
+            lineTo(2f * u, 4f * u)
+            cubicTo(2f * u, 2.9f * u, 2.9f * u, 2f * u, 4f * u, 2f * u)
+            lineTo(13f * u, 2f * u)
+            cubicTo(14.1f * u, 2f * u, 15f * u, 2.9f * u, 15f * u, 4f * u)
+            lineTo(15f * u, 5f * u)
+        }
+        drawPath(path = back, color = color, style = stroke)
     }
 }
