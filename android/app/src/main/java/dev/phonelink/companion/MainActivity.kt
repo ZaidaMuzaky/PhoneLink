@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -327,7 +328,9 @@ private fun PhoneLinkApp(
                             val wasFromHome = pairingFromHome
                             pairingFromHome = false
                             refreshAll()
-                            if (wasFromHome) {
+                            if (wasFromHome &&
+                                ConnectionForegroundService.connectionState.value !is ConnectionState.Disconnected
+                            ) {
                                 ConnectionForegroundService.disconnect(context)
                             }
                             runCatching { ConnectionForegroundService.start(context) }
@@ -445,6 +448,7 @@ private fun PhoneLinkApp(
             }
 
             AppScreen.NOTIFICATION_FILTER -> {
+                BackHandler { currentScreen = AppScreen.HOME }
                 NotificationFilterScreen(
                     onBack = { currentScreen = AppScreen.HOME },
                     modifier = safeModifier,

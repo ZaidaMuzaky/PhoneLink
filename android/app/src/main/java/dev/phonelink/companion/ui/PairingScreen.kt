@@ -2,6 +2,7 @@ package dev.phonelink.companion.ui
 
 import android.Manifest
 import android.content.pm.PackageManager
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
@@ -113,6 +114,8 @@ fun PairingScreen(
     }
 
     val isProcessingQr = remember { AtomicBoolean(false) }
+
+    BackHandler(enabled = !isPairing) { onBackToOnboarding() }
 
     // Manual pairing state
     var ipInput by rememberSaveable { mutableStateOf("") }

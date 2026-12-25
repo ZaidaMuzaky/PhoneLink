@@ -667,7 +667,10 @@ private fun HeroConnectionCard(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         when {
-                            isConnected -> PulsingConnectedDot(dotColor = statusColors.connected)
+                            isConnected -> PulsingConnectedDot(
+                                dotColor = Color(0xFF4ADE80),
+                                ringColor = Color.White.copy(alpha = 0.92f),
+                            )
                             isConnecting -> CircularProgressIndicator(
                                 modifier = Modifier.size(14.dp),
                                 strokeWidth = 2.dp,
@@ -801,7 +804,10 @@ private fun HeroConnectionCard(
 }
 
 @Composable
-private fun PulsingConnectedDot(dotColor: Color) {
+private fun PulsingConnectedDot(
+    dotColor: Color = Color(0xFF4ADE80),
+    ringColor: Color = Color.White.copy(alpha = 0.92f),
+) {
     val transition = rememberInfiniteTransition(label = "connectedPulse")
     val pulseScale by transition.animateFloat(
         initialValue = 1f,
@@ -832,14 +838,19 @@ private fun PulsingConnectedDot(dotColor: Color) {
                 .scale(pulseScale)
                 .alpha(pulseAlpha)
                 .clip(CircleShape)
-                .background(dotColor),
+                .background(ringColor),
         )
-        Box(
-            modifier = Modifier
-                .size(10.dp)
-                .clip(CircleShape)
-                .background(dotColor),
-        )
+        Canvas(modifier = Modifier.size(13.dp)) {
+            val ringWidth = 1.5.dp.toPx()
+            drawCircle(
+                color = ringColor,
+                radius = size.minDimension / 2f,
+            )
+            drawCircle(
+                color = dotColor,
+                radius = (size.minDimension / 2f) - ringWidth,
+            )
+        }
     }
 }
 
@@ -893,6 +904,7 @@ private fun NotificationsMediaCard(
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
                     )
                     StatusPill(
                         text = if (notificationAccess) "On" else "Off",

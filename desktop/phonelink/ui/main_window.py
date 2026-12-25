@@ -491,6 +491,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._device_badge_label.set_use_markup(False)
         self._device_badge_label.add_css_class("caption-heading")
         self._device_badge_label.set_ellipsize(Pango.EllipsizeMode.END)
+        self._device_badge_label.set_max_width_chars(14)
         self._device_badge_label.set_xalign(0.0)
         self._device_badge_label.set_hexpand(True)
         status_row.append(self._device_badge_label)
@@ -1080,6 +1081,7 @@ class MainWindow(Adw.ApplicationWindow):
 
     def select_and_focus_sms_thread(self, thread_id: str) -> None:
         """Select `thread_id` on the Messages tab and focus the composer if editable."""
+        self.set_visible_tab("messages")
         self._messages_view.select_and_focus_thread(thread_id)
 
     def migrate_active_sms_thread(self, old_thread_id: str, new_thread_id: str) -> bool:
