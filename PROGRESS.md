@@ -1,7 +1,7 @@
 # PhoneLink Progress Tracker
 
-**Active Phase:** Phase 3 (Plans 1 & 2: SMS Messages, Contacts, Phone Calls + Bluetooth HFP) — Complete & Merged into `main`  
-**Branch:** `main` (merged `feat/phase3-plan2` after Task 6 host & live non-call hardware verification)
+**Active Phase:** Phases 1–3 & UI/UX Refresh (Unified Branding, Minimizable Desktop Sidebar, Android M3 Expressive Bento) — Complete & Merged into `main`  
+**Branch:** `main` (merged `feat/ui-ux-refresh` after Task 5 host & live hardware verification)
 
 ## Plan 1 Tasks Checklist (Tasks 0–7 — Complete)
 
@@ -418,7 +418,7 @@
   - **Host GLib `Gio.ThemedIcon.get_names()` Fallbacks (`0eb31fc`):** Real Fedora 45 GLib `Gio.ThemedIcon.new("call-start-symbolic").get_names()` returns `["call-start-symbolic", "call-start"]` rather than a 1-element list; assert `isinstance(..., Gio.ThemedIcon)` and `get_names()[0] == "call-start-symbolic"`.
   - **Dual-SIM Identical Carrier Display Names on Xiaomi 12:** On Telkomsel (`sub_id=1`, `slot_index=0`) + by.U (`sub_id=2`, `slot_index=1`), Android `SubscriptionInfo.displayName` reports `"TELKOMSEL"` for both SIMs (`carrierId=787`). Both slots populate cleanly in `MessagesView` and `CallsView` dropdowns once `READ_PHONE_STATE` is granted (optional future polish: prefix `SIM 1 ·` / `SIM 2 ·` when duplicate display names occur).
 
-## UI/UX Refresh & Unified Branding (`feat/ui-ux-refresh` — Tasks 1–5 Complete, Awaiting Merge Approval)
+## UI/UX Refresh & Unified Branding (Complete & Merged into `main`)
 
 **Spec:** `docs/superpowers/specs/2026-12-25-ui-ux-refresh-design.md` (Approved 2026-12-26)  
 **Plan:** `docs/superpowers/plans/2026-12-26-ui-ux-refresh.md` (committed on `main` @ `69dbb2c`)  
@@ -473,5 +473,9 @@
 - **No Nested `Gtk.ScrolledWindow` (`405d9ba`):** `NotificationList` already owns an internal `Gtk.ScrolledWindow` (`vexpand=True`), so `Adw.Clamp(760)` mounts directly in `_view_stack` under `"notifications"`. Note: `NotificationList`'s internal `"Notifications"` heading still appears beneath `_page_title_label` alongside the Filter / `Clear All` action bar (clean visually on Wayland, optional future polish to drop the repeated title word).
 
 ## Next Task
-- **Awaiting user approval to merge `feat/ui-ux-refresh` into `main`** (all Tasks 1–5 complete, host suites `288` desktop / `189` Android passing, and live Fedora 45 + Xiaomi 12 verification complete with zero warnings/crashes).
+- **Phases 1–3 & UI/UX Refresh are complete and merged into `main`.** Optional next milestones (nothing blocking daily use):
+  1. **Push to remote / GitHub** (if you want backup or CI).
+  2. **Release Packaging & `v1.0.0` Tag:** Signed Android release APK (keystore + versioning), Fedora packaging/RPM or clean installer doc, and `README.md` screenshots & quick-start guide.
+  3. **Optional Live Carrier Call / IVR Spot-Check:** Place/receive one live call to verify bidirectional Bluetooth HFP SCO audio (`mSBC`/`CVSD`), `SendTones` IVR DTMF, and `CATEGORY_CALL` notification suppression.
+  4. **Optional Small Polish Items:** Prefix `SIM 1 ·` / `SIM 2 ·` when dual-SIM carriers share the same display name (e.g. Telkomsel + by.U both reporting `"TELKOMSEL"`), drop `NotificationList`'s repeated `"Notifications"` title word beneath `_page_title_label`, and generalize the 3 remaining `"Fedora desktop"` strings in `PairingScreen.kt` (or leave as-is).
 
