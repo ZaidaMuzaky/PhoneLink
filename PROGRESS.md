@@ -1,7 +1,7 @@
 # PhoneLink Progress Tracker
 
-**Active Phase:** Phase 3, Plan 1 (SMS Messages & Contacts) Complete & Merged into `main` — Running Pre-Plan-2 Host BlueZ / PipeWire / WirePlumber `hfp_hf` Spike  
-**Branch:** `main` (Phase 3 Plan 1 merged from `feat/phase3-plan1`)
+**Active Phase:** Phase 3, Plan 1 Complete & Merged into `main` + Pre-Plan-2 Host `hfp_hf` Spike Complete (Ready to write Phase 3, Plan 2: Phone Calls + Bluetooth HFP implementation plan)  
+**Branch:** `main` (Phase 3 Plan 1 merged @ `7fa7bfa`)
 
 ## Plan 1 Tasks Checklist (Tasks 0–7 — Complete)
 
@@ -274,6 +274,38 @@
     - **Stability:** Zero desktop GTK/Pango/Python warnings/errors on final clean exit (`exit 0`) and zero crashes in `adb -s c8c4e99c logcat -b crash -d`.
     - **Skipped by user request:** Paid carrier self-SMS send (`sending` → `sent` → `delivered`) and live `SMS_RECEIVED` selective dedup vs `com.android.mms` (covered by unit tests: `SmsNotificationDeduperTest`, `SmsRepositoryTest`, `PermissionCheckerTest`, `test_ui_widgets.py`, `test_app_phase3_plan1.py`).
 
+## Pre-Plan-2 Host BlueZ / PipeWire / WirePlumber `hfp_hf` Spike (Complete — Provisional Go)
+
+- **Decision:** **Provisional Go for native PipeWire/WirePlumber HFP audio + native D-Bus DTMF (`AT+VTS`)** (zero `ofono`). Config, Bluetooth pairing, `audio-gateway` profile activation, BlueZ `Gio.DBus` inspection, and PipeWire native `org.pipewire.Telephony` D-Bus discovery all succeeded; live bidirectional SCO call audio & post-hangup audio restoration were skipped by user request and are deferred to Phase 3 Plan 2 live hardware verification (preserving Plan 2's `"Audio on phone"` graceful fallback).
+- **Host Stack Versions (Fedora Workstation 45):**
+  - `pipewire`: **`1.6.12`**
+  - `wireplumber`: **`0.5.19`**
+  - `bluez` (`bluetoothctl`): **`5.88`**
+- **Exact WirePlumber 0.5+ User Drop-In (`~/.config/wireplumber/wireplumber.conf.d/51-phonelink-hfp.conf`):**
+  ```spa
+  monitor.bluez.properties = {
+    bluez5.roles = [ a2dp_sink a2dp_source bap_sink bap_source hsp_hs hsp_ag hfp_hf hfp_ag ]
+    bluez5.hfphsp-backend = "native"
+    bluez5.enable-msbc = true
+    bluez5.telephony-dbus-service = true
+  }
+  ```
+  - Verified `systemctl --user restart wireplumber` → `active` with zero config parse warnings; `bluetoothctl show` confirmed local controller `C8:94:02:AA:77:64` advertises `UUID: Handsfree (0000111e-0000-1000-8000-00805f9b34fb)` and `UUID: Handsfree Audio Gateway (0000111f-0000-1000-8000-00805f9b34fb)`. *(Note: Fedora 45's PipeWire 1.6.12 + WirePlumber 0.5.19 enable `0000111e` and `org.pipewire.Telephony` out of the box once Bluetooth is powered on; the drop-in pins `hfp_hf`, `native`, `msbc`, and the telephony D-Bus service explicitly.)*
+- **BlueZ Pairing & `Gio.DBus` Properties (`Xiaomi 12`, `FC:D9:08:74:6D:8C`):**
+  - Object path: `/org/bluez/hci0/dev_FC_D9_08_74_6D_8C` (`org.bluez.Device1`, system bus).
+  - Verified via `Gio.DBusProxy`: `Name="Xiaomi 12"`, `Alias="Xiaomi 12"`, `Address="FC:D9:08:74:6D:8C"`, `Paired=True`, `Bonded=True`, `Trusted=True`, `Connected=True`, and `UUIDs` includes HFP AG **`0000111f-0000-1000-8000-00805f9b34fb`** (plus Headset AG `00001112-...` and A2DP Source `0000110a-...`).
+- **PipeWire / PulseAudio Card Status (`wpctl status` & `pactl list cards`):**
+  - `wpctl status` listed `115. Xiaomi 12 [bluez5]`.
+  - `pactl list cards` showed `bluez_card.FC_D9_08_74_6D_8C` (`device.form_factor = "phone"`, `api.bluez5.connection = "connected"`) with `Active Profile: audio-gateway` (`Audio Gateway (A2DP Source & HSP/HFP AG)`, `available: yes`).
+- **In-Call DTMF (`AT+VTS`) Availability — CONFIRMED via Native `org.pipewire.Telephony` (Session D-Bus, Zero `ofono`):**
+  - PipeWire 1.6.12's `libspa-bluez5` natively publishes `org.pipewire.Telephony` on the user session bus (`/org/pipewire/Telephony`, `org.freedesktop.DBus.ObjectManager.GetManagedObjects`).
+  - With Xiaomi 12 connected, WirePlumber created **`/org/pipewire/Telephony/ag1`** implementing:
+    - `org.pipewire.Telephony.AudioGateway1`: **`SendTones(s)`** (maps directly to `AT+VTS=%s` in `libspa-bluez5`), `Dial(s)`, `HangupAll()`, `SwapCalls()`, `HoldAndAnswer()`, `ReleaseAndAnswer()`, `ReleaseAndSwap()`, `CreateMultiparty()`, `Address="FC:D9:08:74:6D:8C"`, `SpeakerVolume=15`, `MicrophoneVolume=15`.
+    - `org.pipewire.Telephony.AudioGatewayTransport1`: `State="idle"`, `Codec=0`, `RejectSCO=false`, `Activate()`.
+    - `org.pipewire.Telephony.Call1` (per-call child objects): `Answer()`, `Hangup()`, `LineIdentification`, `IncomingLine`, `Name`, `Multiparty`, `State`.
+  - **Plan 2 Implication:** Desktop can invoke in-call DTMF directly over the session D-Bus via `org.pipewire.Telephony.AudioGateway1.SendTones(digit)` when the phone's `AudioGateway1` object is present (falling back cleanly to disabled/unsupported when Bluetooth HFP is disconnected).
+- **Deferred to Plan 2 Live Hardware Verification:** Live bidirectional laptop mic/speaker SCO audio during an active call, `Codec` negotiation (mSBC vs CVSD), live `SendTones` test on an IVR, and clean return to normal desktop audio after hang-up.
+
 ## Real-Hardware Verification Status
 - **Fedora Workstation 45:** Phase 1 (Plans 1–3), Phase 2 (Plans 1–3), and Phase 3 Plan 1 **verified live** (`247 passed, 0 skipped` host Wayland pytest, `desktop-file-validate` exit `0`, live SMS/MMS thread & message browsing, Contacts search, `app.focus-sms-thread`, `sms_send_request`/`sms_send_result`, `sms_changed("permission_changed")` live sync, and disconnect/reconnect auto-reload verified).
 - **Xiaomi 12 (HyperOS 3):** Phase 1 (Plans 1–3), Phase 2 (Plans 1–3), and Phase 3 Plan 1 **verified live** (`161 passed, 0 skipped` Android unit tests, host-signed `app-debug.apk` sideloaded, unlocked `OnboardingScreen` SMS/Contacts cards + `MainActivity.onResume()` live permission sync, live `Telephony.Sms`/`Telephony.Mms`/`ContactsContract` queries across `2,401` SMS / `14` MMS / `1,377` contacts, Ruling 6 `READ_PHONE_STATE` fallback, and zero crashes; carrier self-SMS skipped by user).
@@ -327,4 +359,4 @@
   - **PyGObject `Gio.Notification` & Reconnect Tab Reload (`90b7600`):** GLib's `g_notification_serialize()` is private and absent from PyGObject GIR, so notification unit tests smoke-test real `Gio.Notification` construction and assert builder arguments with a recording spy. `PhoneLinkApp._handle_connection_change_on_main(True)` re-invokes `_on_tab_changed(visible_tab)` so reconnects while sitting on `"messages"` or `"photos"` reload automatically instead of sticking on the permission status page.
 
 ## Next Task
-- **Optional live carrier self-SMS / incoming SMS dedup check (once Xiaomi 12 is unlocked), merge `feat/phase3-plan1` into `main`, and run the Pre-Plan-2 Host BlueZ / PipeWire / WirePlumber `hfp_hf` Spike** before writing the Phase 3 Plan 2 (Phone Calls) implementation plan.
+- **Write and execute Phase 3, Plan 2 (Phone Calls + Bluetooth HFP)** on a dedicated `feat/phase3-plan2` branch — covering `docs/protocol.md` §3h (`"calls"` capability, `call_state`, `call_action`, `call_action_result`, `call_log_request`, `call_log_response`, `calls_changed`), Android `READ_PHONE_STATE` (also unlocking live dual-SIM enumeration for Plan 1) + `CallLog` + `TelecomManager` + `CATEGORY_CALL` dedup, Desktop `CallsView` + BlueZ `org.bluez.Device1` + native PipeWire `org.pipewire.Telephony.AudioGateway1` (including `SendTones` DTMF when HFP is connected), and live SCO bidirectional call audio verification in Plan 2 Task 6.
