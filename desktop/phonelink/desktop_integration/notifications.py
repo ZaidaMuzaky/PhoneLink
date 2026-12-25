@@ -11,8 +11,10 @@ gi.require_version("Gio", "2.0")
 
 from gi.repository import Gio, GLib
 
-from phonelink.state.models import NotificationItem
+from phonelink.state.models import CallState, NotificationItem
 from phonelink.state.store import IncomingSmsAlert
+
+INCOMING_CALL_NOTIF_ID = "phonelink-incoming-call"
 
 
 def notification_dbus_id(key: str) -> str:
@@ -42,6 +44,16 @@ def _format_sms_notification_text(alert: IncomingSmsAlert) -> tuple[str, str]:
     title = alert.display_name or alert.sender or "New SMS Message"
     body = alert.body_preview or "Open PhoneLink to view message"
     return title, body
+
+
+def _format_incoming_call_text(call: CallState) -> tuple[str, str]:
+    name = call.display_name.strip()
+    number = call.number.strip()
+    if name and number and name != number:
+        body = f"{name} ({number})"
+    else:
+        body = name or number or "Unknown Caller"
+    return "Incoming Call", body
 
 
 class GnomeNotificationBridge:
@@ -108,3 +120,21 @@ class GnomeNotificationBridge:
     def withdraw_sms(self, thread_id: str) -> None:
         """Withdraw a previously published SMS notification by its thread ID."""
         self._app.withdraw_notification(sms_notification_dbus_id(thread_id))
+
+    def send_incoming_call(self, call: CallState) -> str:
+        """Send or replace an urgent GNOME notification for an incoming phone call."""
+        title, body = _format_incoming_call_text(call)
+        notif = Gio.Notification.new(title)
+        notif.set_body(body)
+        notif.set_icon(Gio.ThemedIcon.new("call-start-symbolic"))
+        notif.set_priority(Gio.NotificationPriority.URGENT)
+        notif.set_default_action("app.focus-calls")
+        notif.add_button("Answer", "app.call-answer")
+        notif.add_button("Decline", "app.call-decline")
+
+        self._app.send_notification(INCOMING_CALL_NOTIF_ID, notif)
+        return INCOMING_CALL_NOTIF_ID
+
+    def withdraw_incoming_call(self) -> None:
+        """Withdraw any active incoming call notification."""
+        self._app.withdraw_notification(INCOMING_CALL_NOTIF_ID)

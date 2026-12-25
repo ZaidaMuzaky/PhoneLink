@@ -10,9 +10,12 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 
-from gi.repository import Adw, Gio, Gtk, Pango
+from gi.repository import Adw, Gio, GLib, Gtk, Pango
 
+from phonelink.calls.bluetooth_hfp import HfpAudioStatus
 from phonelink.state.models import (
+    CallLogEntry,
+    CallState,
     ContactEntry,
     DeviceStatus,
     LockState,
@@ -27,6 +30,12 @@ from phonelink.state.models import (
 )
 from phonelink.state.store import ClipboardState
 from phonelink.transfer.manager import TransferRecord
+from phonelink.ui.calls_view import (
+    CallsView,
+    format_bt_audio_detail,
+    format_call_display_name,
+    format_call_elapsed_label,
+)
 from phonelink.ui.files_view import FilesView
 from phonelink.ui.filter_dialog import NotificationFilterDialog
 from phonelink.ui.helpers import (
@@ -73,7 +82,7 @@ def _format_clipboard_preview(state: ClipboardState) -> str:
 
 
 class MainWindow(Adw.ApplicationWindow):
-    """Primary PhoneLink window with status header, notification sidebar, and screen/photos/messages/files/device tabs."""
+    """Primary PhoneLink window with status header, notification sidebar, and screen/photos/messages/calls/files/device tabs."""
 
     def __init__(
         self,
@@ -114,6 +123,11 @@ class MainWindow(Adw.ApplicationWindow):
         on_sms_load_more_messages: Callable[[str], None] | None = None,
         on_send_sms: Callable[[str, str, int], None] | None = None,
         on_search_contacts: Callable[[str], None] | None = None,
+        on_calls_refresh: Callable[[], None] | None = None,
+        on_load_more_call_log: Callable[[], None] | None = None,
+        on_call_action: Callable[[str, str, str, int], None] | None = None,
+        on_send_dtmf: Callable[[str], None] | None = None,
+        on_search_calls_contacts: Callable[[str], None] | None = None,
     ) -> None:
         super().__init__(application=application)
         self._on_quick_toggle = on_quick_toggle
@@ -131,6 +145,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._on_toggle_auto_clipboard_sync = on_toggle_auto_clipboard_sync or (lambda _enabled: None)
         self._on_window_focused = on_window_focused
         self._on_tab_changed = on_tab_changed
+        self._on_call_action = on_call_action or (lambda _a, _n, _d, _s: None)
 
         self._updating = False
         self._connected = False
@@ -139,6 +154,9 @@ class MainWindow(Adw.ApplicationWindow):
         self._device_status: DeviceStatus | None = None
         self._lock_state: LockState | None = None
         self._ringer_mode = "normal"
+        self._call_state = CallState.idle()
+        self._bt_hfp_status = HfpAudioStatus()
+        self._call_duration_timer_id: int | None = None
         self._filter_dialog: NotificationFilterDialog | None = None
 
         self.set_title("PhoneLink")
@@ -146,6 +164,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.set_hide_on_close(True)
         self.connect("close-request", self._on_close_request)
         self.connect("notify::is-active", self._on_is_active_changed)
+        self.connect("destroy", lambda _w: self.stop_timers())
 
         self._toast_overlay = Adw.ToastOverlay()
         self.set_content(self._toast_overlay)
@@ -165,6 +184,11 @@ class MainWindow(Adw.ApplicationWindow):
         self._error_banner.set_revealed(False)
         self._error_banner.connect("button-clicked", lambda _b: self.clear_banner_error())
         root_box.append(self._error_banner)
+
+        root_box.append(self._build_global_call_bar())
+        self._global_call_separator = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
+        self._global_call_separator.set_visible(False)
+        root_box.append(self._global_call_separator)
 
         self._split_view = Adw.OverlaySplitView()
         self._split_view.set_vexpand(True)
@@ -224,6 +248,17 @@ class MainWindow(Adw.ApplicationWindow):
         )
         messages_page = self._view_stack.add_titled(self._messages_view, "messages", "Messages")
         messages_page.set_icon_name("mail-unread-symbolic")
+
+        # Calls tab
+        self._calls_view = CallsView(
+            on_refresh=on_calls_refresh,
+            on_load_more_call_log=on_load_more_call_log,
+            on_call_action=self._on_call_action,
+            on_send_dtmf=on_send_dtmf,
+            on_search_contacts=on_search_calls_contacts,
+        )
+        calls_page = self._view_stack.add_titled(self._calls_view, "calls", "Calls")
+        calls_page.set_icon_name("call-start-symbolic")
 
         # Files tab
         self._files_view = FilesView(
@@ -374,6 +409,13 @@ class MainWindow(Adw.ApplicationWindow):
 
         self._summary_sound_row = Adw.ActionRow(title="Sound & Do Not Disturb", subtitle="Unknown", use_markup=False)
         summary_group.add(self._summary_sound_row)
+
+        self._summary_bt_audio_row = Adw.ActionRow(
+            title="Bluetooth Call Audio",
+            subtitle="Audio on phone",
+            use_markup=False,
+        )
+        summary_group.add(self._summary_bt_audio_row)
         page.add(summary_group)
 
         clipboard_group = Adw.PreferencesGroup(title="Clipboard")
@@ -570,6 +612,173 @@ class MainWindow(Adw.ApplicationWindow):
         """Re-key the active synthetic SMS thread to its resolved thread ID."""
         return self._messages_view.migrate_active_thread(old_thread_id, new_thread_id)
 
+    def _build_global_call_bar(self) -> Gtk.Box:
+        self._global_call_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self._global_call_bar.set_margin_top(6)
+        self._global_call_bar.set_margin_bottom(6)
+        self._global_call_bar.set_margin_start(12)
+        self._global_call_bar.set_margin_end(12)
+        self._global_call_bar.set_visible(False)
+
+        icon = Gtk.Image.new_from_icon_name("call-start-symbolic")
+        icon.set_pixel_size(16)
+        icon.set_valign(Gtk.Align.CENTER)
+        self._global_call_bar.append(icon)
+
+        self._global_call_caller_label = Gtk.Label(label="")
+        self._global_call_caller_label.set_use_markup(False)
+        self._global_call_caller_label.add_css_class("heading")
+        self._global_call_caller_label.set_ellipsize(Pango.EllipsizeMode.END)
+        self._global_call_bar.append(self._global_call_caller_label)
+
+        self._global_call_state_label = Gtk.Label(label="")
+        self._global_call_state_label.set_use_markup(False)
+        self._global_call_state_label.add_css_class("caption")
+        self._global_call_state_label.add_css_class("dim-label")
+        self._global_call_state_label.set_hexpand(True)
+        self._global_call_state_label.set_xalign(0.0)
+        self._global_call_bar.append(self._global_call_state_label)
+
+        self._global_call_bt_pill = Gtk.Label(label=self._bt_hfp_status.status_label)
+        self._global_call_bt_pill.set_use_markup(False)
+        self._global_call_bt_pill.add_css_class("caption")
+        self._global_call_bt_pill.add_css_class("dim-label")
+        self._global_call_bt_pill.set_valign(Gtk.Align.CENTER)
+        self._global_call_bar.append(self._global_call_bt_pill)
+
+        self._global_call_ringing_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self._global_call_ringing_box.set_valign(Gtk.Align.CENTER)
+
+        self._global_call_answer_button = Gtk.Button(label="Answer")
+        self._global_call_answer_button.add_css_class("suggested-action")
+        self._global_call_answer_button.connect(
+            "clicked", lambda _b: self._on_call_action("answer", "", "", -1)
+        )
+        self._global_call_ringing_box.append(self._global_call_answer_button)
+
+        self._global_call_decline_button = Gtk.Button(label="Decline")
+        self._global_call_decline_button.add_css_class("destructive-action")
+        self._global_call_decline_button.connect(
+            "clicked", lambda _b: self._on_call_action("decline", "", "", -1)
+        )
+        self._global_call_ringing_box.append(self._global_call_decline_button)
+        self._global_call_bar.append(self._global_call_ringing_box)
+
+        self._global_call_active_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self._global_call_active_box.set_valign(Gtk.Align.CENTER)
+        self._global_call_active_box.set_visible(False)
+
+        self._global_call_mute_button = Gtk.Button(label="Mute")
+        self._global_call_mute_button.connect("clicked", self._on_global_call_mute_clicked)
+        self._global_call_active_box.append(self._global_call_mute_button)
+
+        self._global_call_hangup_button = Gtk.Button(label="Hang Up")
+        self._global_call_hangup_button.add_css_class("destructive-action")
+        self._global_call_hangup_button.connect(
+            "clicked", lambda _b: self._on_call_action("hangup", "", "", -1)
+        )
+        self._global_call_active_box.append(self._global_call_hangup_button)
+        self._global_call_bar.append(self._global_call_active_box)
+
+        self._global_call_open_button = Gtk.Button(label="Open Calls")
+        self._global_call_open_button.set_valign(Gtk.Align.CENTER)
+        self._global_call_open_button.connect("clicked", lambda _b: self.focus_calls_tab())
+        self._global_call_bar.append(self._global_call_open_button)
+
+        return self._global_call_bar
+
+    def _on_global_call_mute_clicked(self, _button: Gtk.Button) -> None:
+        action = "unmute" if self._call_state.muted else "mute"
+        self._on_call_action(action, "", "", -1)
+
+    def _update_global_call_bar(self) -> None:
+        visible = self._call_state.state != "idle"
+        self._global_call_bar.set_visible(visible)
+        self._global_call_separator.set_visible(visible)
+        if not visible:
+            return
+
+        self._global_call_caller_label.set_label(format_call_display_name(self._call_state))
+        self._global_call_state_label.set_label(format_call_elapsed_label(self._call_state))
+        self._global_call_bt_pill.set_label(self._bt_hfp_status.status_label)
+
+        is_ringing = self._call_state.state == "ringing"
+        self._global_call_ringing_box.set_visible(is_ringing)
+        self._global_call_active_box.set_visible(not is_ringing)
+        self._global_call_mute_button.set_label("Unmute" if self._call_state.muted else "Mute")
+
+    def _sync_global_call_timer(self) -> None:
+        should_run = self._call_state.state == "active" and self._call_state.started_at_ms > 0
+        if should_run:
+            if self._call_duration_timer_id is None:
+                self._call_duration_timer_id = GLib.timeout_add_seconds(
+                    1, self._on_global_call_duration_tick
+                )
+        else:
+            self._stop_global_call_timer()
+
+    def _on_global_call_duration_tick(self) -> bool:
+        if self._call_state.state != "active" or self._call_state.started_at_ms <= 0:
+            self._call_duration_timer_id = None
+            return False
+        self._global_call_state_label.set_label(format_call_elapsed_label(self._call_state))
+        return True
+
+    def _stop_global_call_timer(self) -> None:
+        if self._call_duration_timer_id is not None:
+            GLib.source_remove(self._call_duration_timer_id)
+            self._call_duration_timer_id = None
+
+    def set_call_state(self, call_state: CallState) -> None:
+        """Update the global call bar and Calls tab with live call state."""
+        self._call_state = call_state
+        self._update_global_call_bar()
+        self._sync_global_call_timer()
+        self._calls_view.set_call_state(call_state)
+
+    def set_bt_hfp_status(self, status: HfpAudioStatus) -> None:
+        """Update Bluetooth HFP audio routing across global bar, Calls tab, and Device tab."""
+        self._bt_hfp_status = status
+        self._global_call_bt_pill.set_label(status.status_label)
+        self._summary_bt_audio_row.set_subtitle(format_bt_audio_detail(status))
+        self._calls_view.set_bt_hfp_status(status)
+
+    def set_call_log(
+        self,
+        entries: list[CallLogEntry],
+        *,
+        permission_granted: bool,
+        has_more: bool,
+    ) -> None:
+        """Update recent call log entries on the Calls tab."""
+        self._calls_view.set_call_log(
+            entries,
+            permission_granted=permission_granted,
+            has_more=has_more,
+        )
+
+    def set_calls_sims(self, sims: list[SmsSimInfo]) -> None:
+        """Update adaptive SIM dropdown entries on the Calls tab."""
+        self._calls_view.set_sims(sims)
+
+    def set_calls_contacts(
+        self,
+        contacts: list[ContactEntry],
+        *,
+        permission_granted: bool,
+    ) -> None:
+        """Update contact search results on the Calls tab."""
+        self._calls_view.set_contacts(contacts, permission_granted=permission_granted)
+
+    def focus_calls_tab(self) -> None:
+        """Switch the main ViewStack to the Calls tab."""
+        self._view_stack.set_visible_child_name("calls")
+
+    def stop_timers(self) -> None:
+        """Stop all active GLib timers owned by the window and its child views."""
+        self._stop_global_call_timer()
+        self._calls_view.stop_timers()
+
     def set_transfers(self, records: list[TransferRecord]) -> None:
         """Update the Files tab transfer list."""
         self._files_view.set_transfers(records)
@@ -624,6 +833,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._send_clipboard_button.set_sensitive(self._connected)
         self._photos_view.set_connection_status(self._connected, self._device_label)
         self._messages_view.set_connection_status(self._connected, self._device_label)
+        self._calls_view.set_connection_status(self._connected, self._device_label)
         self._files_view.set_connection_status(self._connected, self._device_label)
         self._refresh_screen_status_page()
 

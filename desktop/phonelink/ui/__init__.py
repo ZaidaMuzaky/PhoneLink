@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from phonelink.ui.calls_view import CallsView
     from phonelink.ui.files_view import FilesView
     from phonelink.ui.messages_view import MessagesView
     from phonelink.ui.pairing_window import (
@@ -29,6 +30,7 @@ _PHOTOS_EXPORTS = frozenset(
 )
 
 __all__ = [
+    "CallsView",
     "FilesView",
     "MessagesView",
     "PairingWindow",
@@ -44,6 +46,10 @@ def __getattr__(name: str) -> object:
         from phonelink.ui import pairing_window
 
         return getattr(pairing_window, name)
+    if name == "CallsView":
+        from phonelink.ui import calls_view
+
+        return getattr(calls_view, name)
     if name == "FilesView":
         from phonelink.ui import files_view
 

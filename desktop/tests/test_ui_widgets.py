@@ -861,7 +861,7 @@ def test_main_window_files_tab_and_callbacks():
 
     pages = win._view_stack.get_pages()
     page_names = [pages.get_item(i).get_name() for i in range(pages.get_n_items())]
-    assert page_names == ["screen", "photos", "messages", "files", "device"]
+    assert page_names == ["screen", "photos", "messages", "calls", "files", "device"]
 
     files_page = win._view_stack.get_page(win._files_view)
     assert files_page.get_name() == "files"
@@ -1337,7 +1337,7 @@ def test_main_window_photos_tab_order_and_on_tab_changed(tmp_path):
 
     pages = win._view_stack.get_pages()
     page_names = [pages.get_item(i).get_name() for i in range(pages.get_n_items())]
-    assert page_names == ["screen", "photos", "messages", "files", "device"]
+    assert page_names == ["screen", "photos", "messages", "calls", "files", "device"]
 
     photos_page = win._view_stack.get_page(win._photos_view)
     assert photos_page.get_name() == "photos"
@@ -1636,7 +1636,7 @@ def test_main_window_messages_tab_order_and_forwarding():
 
     pages = win._view_stack.get_pages()
     page_names = [pages.get_item(i).get_name() for i in range(pages.get_n_items())]
-    assert page_names == ["screen", "photos", "messages", "files", "device"]
+    assert page_names == ["screen", "photos", "messages", "calls", "files", "device"]
 
     messages_page = win._view_stack.get_page(win._messages_view)
     assert messages_page.get_name() == "messages"
@@ -1677,6 +1677,312 @@ def test_main_window_messages_tab_order_and_forwarding():
 
     win.set_connection_status(False, "Xiaomi 12", has_paired_devices=True)
     assert win._messages_view._stack.get_visible_child_name() == "disconnected"
+
+    win.destroy()
+
+
+@pytest.mark.skipif(not _gtk_available(), reason="GTK4 display unavailable")
+def test_calls_view_states_markup_dtmf_gating_bt_pill_and_sim_selector():
+    from phonelink.calls.bluetooth_hfp import HfpAudioStatus
+    from phonelink.state.models import (
+        CallLogEntry,
+        CallState,
+        ContactEntry,
+        SmsSimInfo,
+    )
+    from phonelink.ui.calls_view import (
+        DTMF_HINT_SUPPORTED,
+        DTMF_HINT_UNAVAILABLE,
+        CallsView,
+        format_bt_audio_detail,
+        format_call_display_name,
+        format_call_duration,
+    )
+
+    assert format_call_duration(0) == "00:00"
+    assert format_call_duration(65) == "01:05"
+    assert format_call_duration(3723) == "1:02:03"
+    assert format_call_display_name(
+        CallState("active", "c1", "", "", "incoming", 1000, False, False)
+    ) == "Ongoing Call"
+    assert format_call_display_name(
+        CallState("ringing", "c2", "", "", "incoming", 0, False, False)
+    ) == "Unknown Caller"
+    assert format_call_display_name(
+        CallState("ringing", "c3", "+15551234567", "Alice & <Bob>", "incoming", 0, False, False)
+    ) == "Alice & <Bob>"
+    assert format_bt_audio_detail(HfpAudioStatus()) == "Audio on phone"
+    assert (
+        format_bt_audio_detail(
+            HfpAudioStatus(bt_connected=True, hfp_available=True, sco_active=True, device_name="Xiaomi 12")
+        )
+        == "BT Audio Active (Xiaomi 12)"
+    )
+
+    refreshed: list[bool] = []
+    loaded_more: list[bool] = []
+    call_actions: list[tuple[str, str, str, int]] = []
+    dtmf_sent: list[str] = []
+    searched_contacts: list[str] = []
+
+    view = CallsView(
+        on_refresh=lambda: refreshed.append(True),
+        on_load_more_call_log=lambda: loaded_more.append(True),
+        on_call_action=lambda a, n, d, s: call_actions.append((a, n, d, s)),
+        on_send_dtmf=dtmf_sent.append,
+        on_search_contacts=searched_contacts.append,
+    )
+
+    # Disconnected state initially.
+    assert view._stack.get_visible_child_name() == "disconnected"
+    assert view._call_banner.get_visible() is False
+
+    # Connected without Call Log permission shows HyperOS 3 Restricted Settings guidance.
+    view.set_connection_status(True, "Xiaomi 12")
+    assert view._stack.get_visible_child_name() == "calls"
+    view.set_call_log([], permission_granted=False, has_more=False)
+    assert view._log_stack.get_visible_child_name() == "permission"
+    perm_desc = view._permission_page.get_description()
+    assert "HyperOS 3" in perm_desc
+    assert "Restricted settings" in perm_desc
+
+    # Empty call log state.
+    view.set_call_log([], permission_granted=True, has_more=False)
+    assert view._log_stack.get_visible_child_name() == "empty"
+    assert view._load_more_button.get_visible() is False
+
+    # Populated call log with markup-unsafe caller name + Load More.
+    entries = [
+        CallLogEntry("1", "+15551234567", "Alice & <Bob>", "incoming", 1_733_068_700_000, 125, 1),
+        CallLogEntry("2", "+15559876543", "", "missed", 1_733_068_600_000, 0, 2),
+    ]
+    view.set_call_log(entries, permission_granted=True, has_more=True)
+    assert view._log_stack.get_visible_child_name() == "list"
+    assert view._load_more_button.get_visible() is True
+    row1 = view._call_log_rows["1"]
+    assert row1.get_use_markup() is False
+    assert row1.get_title() == "Alice & <Bob>"
+    assert "Incoming" in row1.get_subtitle()
+    assert "02:05" in row1.get_subtitle()
+    view._load_more_button.emit("clicked")
+    assert loaded_more == [True]
+
+    # SearchEntry max length must be set via get_delegate().
+    search_delegate = view._search_entry.get_delegate()
+    assert search_delegate is not None
+    assert search_delegate.get_max_length() == 128
+
+    # Contact search markup safety.
+    view._search_entry.set_text("Alice")
+    view._search_entry.emit("search-changed")
+    _drain_events()
+    assert "Alice" in searched_contacts
+    view.set_contacts(
+        [ContactEntry("c-1", "Alice & <Work>", "+15551112222", "Mobile")],
+        permission_granted=True,
+    )
+    assert view._contacts_box.get_visible() is True
+    contact_row = view._contacts_list.get_first_child()
+    assert contact_row is not None
+    assert contact_row.get_use_markup() is False
+
+    # Adaptive SIM selector: hidden with <= 1 SIM, visible with 2 SIMs.
+    sim1 = SmsSimInfo(sub_id=1, display_name="Work SIM", slot_index=0, is_default=True)
+    sim2 = SmsSimInfo(sub_id=2, display_name="Personal SIM", slot_index=1, is_default=False)
+    view.set_sims([])
+    assert view._sim_dropdown.get_visible() is False
+    view.set_sims([sim1])
+    assert view._sim_dropdown.get_visible() is False
+    view.set_sims([sim1, sim2])
+    assert view._sim_dropdown.get_visible() is True
+    view._sim_dropdown.set_selected(1)
+
+    # Idle dialpad mode appends digits and Call button emits dial with selected SIM sub_id.
+    view._keypad_buttons["5"].emit("clicked")
+    view._keypad_buttons["*"].emit("clicked")
+    view._keypad_buttons["#"].emit("clicked")
+    assert view._dial_entry.get_text() == "5*#"
+    assert dtmf_sent == []
+    view._call_button.emit("clicked")
+    assert call_actions[-1] == ("dial", "5*#", "", 2)
+
+    # Call back from call log row.
+    view._call_log_buttons["1"].emit("clicked")
+    assert call_actions[-1] == ("dial", "+15551234567", "", 2)
+
+    # BT Audio pill transitions: Audio on phone -> BT Audio Connected -> BT Audio Active.
+    view.set_bt_hfp_status(HfpAudioStatus())
+    assert view._bt_audio_pill.get_label() == "Audio on phone"
+    assert view._bt_audio_pill.get_use_markup() is False
+    hfp_connected = HfpAudioStatus(
+        bt_connected=True,
+        hfp_available=True,
+        sco_active=False,
+        dtmf_supported=True,
+        device_name="Xiaomi 12",
+    )
+    view.set_bt_hfp_status(hfp_connected)
+    assert view._bt_audio_pill.get_label() == "BT Audio Connected"
+    hfp_active = HfpAudioStatus(
+        bt_connected=True,
+        hfp_available=True,
+        sco_active=True,
+        dtmf_supported=True,
+        device_name="Xiaomi 12",
+    )
+    view.set_bt_hfp_status(hfp_active)
+    assert view._bt_audio_pill.get_label() == "BT Audio Active"
+
+    # Ringing banner shows Answer/Decline and markup-safe caller name.
+    view.set_call_state(
+        CallState("ringing", "c-r", "+15551234567", "Alice & <Bob>", "incoming", 0, False, True)
+    )
+    assert view._call_banner.get_visible() is True
+    assert view._banner_caller_label.get_use_markup() is False
+    assert view._banner_caller_label.get_label() == "Alice & <Bob>"
+    assert view._banner_ringing_actions.get_visible() is True
+    assert view._banner_active_actions.get_visible() is False
+    view._banner_answer_button.emit("clicked")
+    view._banner_decline_button.emit("clicked")
+    assert call_actions[-2:] == [
+        ("answer", "", "", -1),
+        ("decline", "", "", -1),
+    ]
+
+    # Active call with hidden number & name shows "Ongoing Call".
+    # With dtmf_supported=True, keypad stays sensitive and fires on_send_dtmf.
+    now_ms = int(time.time() * 1000) - 5_000
+    view.set_call_state(
+        CallState("active", "c-a", "", "", "incoming", now_ms, False, True)
+    )
+    assert view._banner_caller_label.get_label() == "Ongoing Call"
+    assert view._banner_ringing_actions.get_visible() is False
+    assert view._banner_active_actions.get_visible() is True
+    assert view._banner_mute_button.get_label() == "Mute"
+    assert view._keypad_hint_label.get_label() == DTMF_HINT_SUPPORTED
+    assert view._keypad_buttons["7"].get_sensitive() is True
+    view._keypad_buttons["7"].emit("clicked")
+    assert dtmf_sent == ["7"]
+
+    # Active call with dtmf_supported=False disables keypad and shows HFP hint.
+    view.set_bt_hfp_status(HfpAudioStatus())
+    assert view._bt_audio_pill.get_label() == "Audio on phone"
+    assert view._keypad_hint_label.get_label() == DTMF_HINT_UNAVAILABLE
+    assert all(not btn.get_sensitive() for btn in view._keypad_buttons.values())
+
+    # Muted state toggles button label to Unmute and emits unmute action.
+    view.set_call_state(
+        CallState("active", "c-a", "", "", "incoming", now_ms, True, False)
+    )
+    assert view._banner_mute_button.get_label() == "Unmute"
+    view._banner_mute_button.emit("clicked")
+    view._banner_hangup_button.emit("clicked")
+    assert call_actions[-2:] == [
+        ("unmute", "", "", -1),
+        ("hangup", "", "", -1),
+    ]
+
+    # Refresh button callback and timer cleanup.
+    view._refresh_button.emit("clicked")
+    assert refreshed == [True]
+    view.stop_timers()
+    assert view._duration_timer_id is None
+
+
+@pytest.mark.skipif(not _gtk_available(), reason="GTK4 display unavailable")
+def test_main_window_calls_tab_global_call_bar_and_bt_audio_row():
+    from phonelink.calls.bluetooth_hfp import HfpAudioStatus
+    from phonelink.state.models import CallLogEntry, CallState, ContactEntry, SmsSimInfo
+    from phonelink.ui.main_window import MainWindow
+
+    app = Adw.Application(application_id="dev.phonelink.TestUiCalls")
+    call_actions: list[tuple[str, str, str, int]] = []
+    dtmf_sent: list[str] = []
+
+    win = MainWindow(
+        application=app,
+        on_quick_toggle=lambda _t, _v: None,
+        on_media_action=lambda _a, _p: None,
+        on_dismiss_notification=lambda _k: None,
+        on_reply_notification=lambda _k, _t: None,
+        on_clear_all_notifications=lambda: None,
+        on_open_filter=lambda: None,
+        on_open_pairing=lambda: None,
+        on_call_action=lambda a, n, d, s: call_actions.append((a, n, d, s)),
+        on_send_dtmf=dtmf_sent.append,
+    )
+
+    pages = win._view_stack.get_pages()
+    page_names = [pages.get_item(i).get_name() for i in range(pages.get_n_items())]
+    assert page_names == ["screen", "photos", "messages", "calls", "files", "device"]
+
+    calls_page = win._view_stack.get_page(win._calls_view)
+    assert calls_page.get_name() == "calls"
+    assert calls_page.get_title() == "Calls"
+    assert calls_page.get_icon_name() == "call-start-symbolic"
+    assert win._view_switcher.get_policy() == Adw.ViewSwitcherPolicy.NARROW
+
+    # Device tab Bluetooth Call Audio row disables markup.
+    assert win._summary_bt_audio_row.get_title() == "Bluetooth Call Audio"
+    assert win._summary_bt_audio_row.get_use_markup() is False
+    assert win._summary_bt_audio_row.get_subtitle() == "Audio on phone"
+
+    # Global call bar hidden while idle.
+    assert win._global_call_bar.get_visible() is False
+
+    # Switch to a different tab and trigger ringing call -> global bar visible across all tabs.
+    win._view_stack.set_visible_child_name("files")
+    win.set_connection_status(True, "Xiaomi 12")
+    win.set_bt_hfp_status(
+        HfpAudioStatus(
+            bt_connected=True,
+            hfp_available=True,
+            sco_active=True,
+            dtmf_supported=True,
+            device_name="Xiaomi 12 & <BT>",
+        )
+    )
+    assert win._summary_bt_audio_row.get_subtitle() == "BT Audio Active (Xiaomi 12 & <BT>)"
+
+    win.set_call_state(
+        CallState("ringing", "c-1", "+15551234567", "Alice & <Bob>", "incoming", 0, False, True)
+    )
+    assert win._global_call_bar.get_visible() is True
+    assert win._global_call_caller_label.get_use_markup() is False
+    assert win._global_call_caller_label.get_label() == "Alice & <Bob>"
+    assert win._global_call_bt_pill.get_label() == "BT Audio Active"
+    assert win._global_call_ringing_box.get_visible() is True
+    assert win._global_call_active_box.get_visible() is False
+
+    # Open Calls button switches to calls tab.
+    win._global_call_open_button.emit("clicked")
+    assert win.visible_tab_name == "calls"
+
+    win._global_call_answer_button.emit("clicked")
+    win._global_call_decline_button.emit("clicked")
+    assert call_actions == [
+        ("answer", "", "", -1),
+        ("decline", "", "", -1),
+    ]
+
+    # Forwarding setters work cleanly.
+    win.set_calls_sims([SmsSimInfo(1, "SIM 1", 0, True)])
+    win.set_call_log(
+        [CallLogEntry("1", "+15551234567", "Alice", "incoming", 1_733_068_700_000, 60, 1)],
+        permission_granted=True,
+        has_more=False,
+    )
+    win.set_calls_contacts(
+        [ContactEntry("c1", "Carol", "+15552223333", "Home")],
+        permission_granted=True,
+    )
+
+    # Idle hides global call bar and stops timers.
+    win.set_call_state(CallState.idle())
+    assert win._global_call_bar.get_visible() is False
+    win.stop_timers()
+    assert win._call_duration_timer_id is None
+    assert win._calls_view._duration_timer_id is None
 
     win.destroy()
 
