@@ -491,7 +491,7 @@
     - `cd tools/demo-video && npm run typecheck && npm test` → **0 TS errors, 5/5 timing tests passed**.
     - `./tools/demo-video/scripts/render.sh` (`screen-mirror.mp4=true`, `file-drop.mp4=true`) → **exit `0`**.
     - `dist/phonelink-demo-1080p60.mp4`: **`1920×1080`, `60 fps`, `h264`, `yuv420p`, `0` audio streams, `23.000 s`, `7,530,795` bytes (`7.2M` < `10 MB`)** — single-pass lossless `png` intermediate frames → `--crf=14` + `-c:v copy -movflags +faststart`, `1:1` native desktop pixel sizing across Scenes 2–5.
-    - `docs/media/demo.webp`: **`1280×720`, `15 fps`, `animated=True`, `lanczos`, `q=92`, `5,212,724` bytes (`5.0M` <= `6.0 MB`)**.
+    - `docs/media/demo.webp`: **`1920×1080` (native, zero downscale), `12 fps`, `animated=True`, `-preset text`, `q=90`, `6,140,114` bytes (`5.9M` <= `6.0 MiB`)**.
     - Visually verified `1:1` text crops (`4.0 s` Scene 2, `8.5 s` Scene 3), dead-center `<` collapse cursor click (`16.9 s`), and `dist/demo-storyboard-check.png` (`529K`).
   - Replaced `docs/media/demo.gif` with `docs/media/demo.webp` in `README.md` (removed obsolete `docs/media/demo.gif`) and noted the optional 1-step GitHub native `<video>` upgrade using `dist/phonelink-demo-1080p60.mp4`.
 

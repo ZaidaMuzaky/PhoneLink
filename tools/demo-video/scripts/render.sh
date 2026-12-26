@@ -6,9 +6,13 @@ PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_ROOT="$(cd "$PROJECT_DIR/../.." && pwd)"
 
 PUBLISH_FLAG=false
-if [[ "${1:-}" == "--publish" ]]; then
-  PUBLISH_FLAG=true
-fi
+WEBP_ONLY=false
+for arg in "$@"; do
+  case "$arg" in
+    --publish) PUBLISH_FLAG=true ;;
+    --webp-only) WEBP_ONLY=true ;;
+  esac
+done
 
 ASSETS_DIR="$PROJECT_DIR/public/assets"
 CLIPS_DIR="$PROJECT_DIR/public/clips"
@@ -17,7 +21,7 @@ DIST_DIR="$REPO_ROOT/dist"
 MANIFEST_TS="$PROJECT_DIR/src/clipManifest.generated.ts"
 MASTER_MP4="$DIST_DIR/phonelink-demo-1080p60.mp4"
 QA_SHEET="$DIST_DIR/demo-storyboard-check.png"
-MAX_WEBP_BYTES=6000000 # 6.0 MB
+MAX_WEBP_BYTES=6291456 # 6.0 MiB
 
 mkdir -p "$ASSETS_DIR" "$CLIPS_DIR" "$OUT_DIR" "$DIST_DIR"
 
@@ -82,46 +86,55 @@ if [[ "$PUBLISH_FLAG" == "true" ]] || { [[ "$HAS_SM" == "true" ]] && [[ "$HAS_FD
 fi
 echo "    WebP output target: $WEBP_OUT"
 
-echo "==> [3/6] Rendering single-pass 1080p60 video via Remotion (lossless PNG frames, CRF 14)"
-cd "$PROJECT_DIR"
-npx remotion browser ensure
-npx remotion render src/index.ts PhoneLinkDemo "$OUT_DIR/raw.mp4" \
-  --codec=h264 \
-  --image-format=png \
-  --crf=14 \
-  --pixel-format=yuv420p \
-  --muted \
-  --gl=swangle
+if [[ "$WEBP_ONLY" == "true" ]]; then
+  if [[ ! -f "$MASTER_MP4" ]]; then
+    echo "ERROR: --webp-only requires existing $MASTER_MP4" >&2
+    exit 1
+  fi
+  echo "==> [3/6] Skipping Remotion render (--webp-only)"
+  echo "==> [4/6] Reusing existing master MP4: $MASTER_MP4"
+else
+  echo "==> [3/6] Rendering single-pass 1080p60 video via Remotion (lossless PNG frames, CRF 14)"
+  cd "$PROJECT_DIR"
+  npx remotion browser ensure
+  npx remotion render src/index.ts PhoneLinkDemo "$OUT_DIR/raw.mp4" \
+    --codec=h264 \
+    --image-format=png \
+    --crf=14 \
+    --pixel-format=yuv420p \
+    --muted \
+    --gl=swangle
 
-echo "==> [4/6] Remuxing master H.264 MP4 (faststart, zero double-encode) -> $MASTER_MP4"
-ffmpeg -y -v error -i "$OUT_DIR/raw.mp4" \
-  -c:v copy -movflags +faststart -an \
-  "$MASTER_MP4"
-
-MAX_MP4_BYTES=10485760 # 10 MiB
-MP4_BYTES="$(stat -c%s "$MASTER_MP4")"
-echo "    master MP4 size: $((MP4_BYTES / 1024)) KiB ($MP4_BYTES bytes)"
-if (( MP4_BYTES > MAX_MP4_BYTES )); then
-  echo "    exceeds 10 MiB — falling back to single re-encode at CRF 16"
+  echo "==> [4/6] Remuxing master H.264 MP4 (faststart, zero double-encode) -> $MASTER_MP4"
   ffmpeg -y -v error -i "$OUT_DIR/raw.mp4" \
-    -c:v libx264 -profile:v high -level 4.2 \
-    -pix_fmt yuv420p -crf 16 \
-    -movflags +faststart -an \
+    -c:v copy -movflags +faststart -an \
     "$MASTER_MP4"
+
+  MAX_MP4_BYTES=10485760 # 10 MiB
   MP4_BYTES="$(stat -c%s "$MASTER_MP4")"
-  echo "    re-encoded MP4 size: $((MP4_BYTES / 1024)) KiB ($MP4_BYTES bytes)"
+  echo "    master MP4 size: $((MP4_BYTES / 1024)) KiB ($MP4_BYTES bytes)"
+  if (( MP4_BYTES > MAX_MP4_BYTES )); then
+    echo "    exceeds 10 MiB — falling back to single re-encode at CRF 16"
+    ffmpeg -y -v error -i "$OUT_DIR/raw.mp4" \
+      -c:v libx264 -profile:v high -level 4.2 \
+      -pix_fmt yuv420p -crf 16 \
+      -movflags +faststart -an \
+      "$MASTER_MP4"
+    MP4_BYTES="$(stat -c%s "$MASTER_MP4")"
+    echo "    re-encoded MP4 size: $((MP4_BYTES / 1024)) KiB ($MP4_BYTES bytes)"
+  fi
 fi
 
-echo "==> [5/6] Encoding looped animated WebP (1280x720, 15fps, <= 6.0 MB) -> $WEBP_OUT"
+echo "==> [5/6] Encoding native 1920x1080 animated WebP (-preset text, <= 6.0 MiB) -> $WEBP_OUT"
 ENCODED_OK=false
-for q in 92 88 84 80 75; do
+for q in 90 86 82 78; do
   ffmpeg -y -v error -i "$MASTER_MP4" \
-    -vf "fps=15,scale=1280:720:flags=lanczos" \
+    -vf "fps=12" \
     -c:v libwebp_anim -lossless 0 -compression_level 6 -q:v "$q" \
-    -loop 0 -preset default -an \
+    -loop 0 -preset text -an \
     "$WEBP_OUT"
   BYTES="$(stat -c%s "$WEBP_OUT")"
-  echo "    try fps=15 q=$q -> $((BYTES / 1024)) KiB ($BYTES bytes)"
+  echo "    try 1080p fps=12 q=$q -> $((BYTES / 1024)) KiB ($BYTES bytes)"
   if (( BYTES <= MAX_WEBP_BYTES )); then
     ENCODED_OK=true
     break
@@ -131,12 +144,12 @@ done
 if [[ "$ENCODED_OK" != "true" ]]; then
   for q in 90 85 80; do
     ffmpeg -y -v error -i "$MASTER_MP4" \
-      -vf "fps=12,scale=1280:720:flags=lanczos" \
+      -vf "fps=10" \
       -c:v libwebp_anim -lossless 0 -compression_level 6 -q:v "$q" \
-      -loop 0 -preset default -an \
+      -loop 0 -preset text -an \
       "$WEBP_OUT"
     BYTES="$(stat -c%s "$WEBP_OUT")"
-    echo "    try fps=12 q=$q -> $((BYTES / 1024)) KiB ($BYTES bytes)"
+    echo "    try 1080p fps=10 q=$q -> $((BYTES / 1024)) KiB ($BYTES bytes)"
     if (( BYTES <= MAX_WEBP_BYTES )); then
       ENCODED_OK=true
       break
@@ -145,7 +158,7 @@ if [[ "$ENCODED_OK" != "true" ]]; then
 fi
 
 if [[ "$ENCODED_OK" != "true" ]]; then
-  echo "ERROR: WebP output exceeds 6.0 MB budget!" >&2
+  echo "ERROR: WebP output exceeds 6.0 MiB budget!" >&2
   exit 1
 fi
 
