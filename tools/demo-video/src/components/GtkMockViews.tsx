@@ -319,8 +319,8 @@ const GtkSidebarShell: React.FC<{ active: NavKey; collapsed?: boolean }> = ({
 
 export const ScreenTabFallback: React.FC = () => {
   const frame = useCurrentFrame();
-  // Smooth vertical scroll preview inside the mirrored phone canvas
-  const scrollY = interpolate(frame, [0, 150, 300], [0, -140, -10], {
+  // Subtle full-bleed scroll inside zoomed mirrored phone canvas (zero blank gap)
+  const scrollY = interpolate(frame, [0, 150, 300], [0, -28, -4], {
     extrapolateLeft: "clamp",
     extrapolateRight: "clamp",
   });
@@ -420,7 +420,9 @@ export const ScreenTabFallback: React.FC = () => {
               src={staticFile("assets/android-home-dark.png")}
               style={{
                 width: "100%",
-                height: "auto",
+                height: "108%",
+                objectFit: "cover",
+                objectPosition: "top center",
                 transform: `translateY(${scrollY}px)`,
               }}
             />

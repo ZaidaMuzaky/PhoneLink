@@ -35,8 +35,8 @@ export const ScreenMirrorScene: React.FC<ScreenMirrorSceneProps> = ({
     config: { damping: 18, stiffness: 150 },
   });
 
-  // Smooth cinematic camera push-in across 5s
-  const pushScale = interpolate(frame, [0, 300], [0.95, 1.03], {
+  // Smooth cinematic camera push-in across 5s (bounded so bottom callout never collides)
+  const pushScale = interpolate(frame, [0, 300], [0.96, 1.02], {
     extrapolateLeft: "clamp",
     extrapolateRight: "clamp",
   });
@@ -57,7 +57,7 @@ export const ScreenMirrorScene: React.FC<ScreenMirrorSceneProps> = ({
     extrapolateRight: "clamp",
   });
 
-  const frameScale = 1.24;
+  const frameScale = 1.12;
 
   return (
     <AbsoluteFill
@@ -72,7 +72,7 @@ export const ScreenMirrorScene: React.FC<ScreenMirrorSceneProps> = ({
       <div
         style={{
           position: "absolute",
-          top: 52,
+          top: 40,
           display: "flex",
           alignItems: "center",
           gap: 14,
@@ -88,7 +88,7 @@ export const ScreenMirrorScene: React.FC<ScreenMirrorSceneProps> = ({
       {/* Prominent Fedora desktop frame */}
       <div
         style={{
-          marginTop: 48,
+          marginTop: -10,
           transform: `scale(${pushScale * (0.94 + enter * 0.06)})`,
           position: "relative",
         }}
@@ -127,8 +127,8 @@ export const ScreenMirrorScene: React.FC<ScreenMirrorSceneProps> = ({
           <div
             style={{
               position: "absolute",
-              left: 795,
-              top: 410,
+              left: 720,
+              top: 375,
               width: 54,
               height: 54,
               borderRadius: "50%",
@@ -142,12 +142,11 @@ export const ScreenMirrorScene: React.FC<ScreenMirrorSceneProps> = ({
         )}
       </div>
 
-      {/* Bottom-left callout */}
+      {/* Bottom centered callout with generous clearance */}
       <div
         style={{
           position: "absolute",
-          left: 86,
-          bottom: 62,
+          bottom: 34,
           opacity: calloutIn,
           transform: `translateY(${(1 - calloutIn) * 24}px)`,
         }}

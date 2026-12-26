@@ -34,8 +34,8 @@ export const FocusedUiScene: React.FC<FocusedUiSceneProps> = ({ manifest }) => {
     extrapolateRight: "clamp",
   });
   const easedCursor = 1 - Math.pow(1 - cursorT, 3);
-  const cursorX = interpolate(easedCursor, [0, 1], [620, 444]);
-  const cursorY = interpolate(easedCursor, [0, 1], [540, 263]);
+  const cursorX = interpolate(easedCursor, [0, 1], [680, 520]);
+  const cursorY = interpolate(easedCursor, [0, 1], [540, 224]);
   const clickProgress = interpolate(frame, [42, 68], [0, 1], {
     extrapolateLeft: "clamp",
     extrapolateRight: "clamp",
@@ -116,8 +116,8 @@ export const FocusedUiScene: React.FC<FocusedUiSceneProps> = ({ manifest }) => {
           alignItems: "center",
           justifyContent: "center",
           gap: 56,
-          marginTop: 58,
-          transform: `scale(${0.95 + enter * 0.05})`,
+          marginTop: 18,
+          transform: `scale(${0.93 * (0.95 + enter * 0.05)})`,
         }}
       >
         {/* Desktop */}
@@ -227,7 +227,7 @@ export const FocusedUiScene: React.FC<FocusedUiSceneProps> = ({ manifest }) => {
       <div
         style={{
           position: "absolute",
-          bottom: 48,
+          bottom: 32,
         }}
       >
         <GlassCallout

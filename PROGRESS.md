@@ -472,10 +472,26 @@
 - **Atomic Re-Pair While Connected (`2b024bc`):** Never call `ConnectionForegroundService.disconnect(context)` immediately before `start(context)` (unconditional `stopSelf()` races and destroys the service after `ACTION_START`). Use `stopSelf(startId)` for `ACTION_DISCONNECT`/`ACTION_UNPAIR` and `ConnectionForegroundService.start(context, forceReconnect = true)` for in-place re-pairing.
 - **No Nested `Gtk.ScrolledWindow` (`405d9ba`):** `NotificationList` already owns an internal `Gtk.ScrolledWindow` (`vexpand=True`), so `Adw.Clamp(760)` mounts directly in `_view_stack` under `"notifications"`. Note: `NotificationList`'s internal `"Notifications"` heading still appears beneath `_page_title_label` alongside the Filter / `Clear All` action bar (clean visually on Wayland, optional future polish to drop the repeated title word).
 
+## Hybrid Demo Video Pipeline (Phase 1 Complete — Phase 2 Ready)
+
+**Spec:** `docs/superpowers/specs/2026-12-27-demo-video-design.md` (Approved)  
+**Plan:** `docs/superpowers/plans/2026-12-27-hybrid-demo-video.md` (`dc421d5`)  
+**Isolation:** Strictly confined to `tools/demo-video/`; zero edits to `desktop/`, `android/`, `docs/protocol.md`, `shared/test-vectors/`, `README.md`, or `docs/media/demo.gif`.
+
+- [x] **Tasks 1–5 (Phase 1: Isolated Remotion 4.0.551 Pipeline & Animated Fallbacks):**
+  - Added `tools/demo-video/` project (`package.json`, `tsconfig.json`, `remotion.config.ts`, `src/timing.ts`, `tests/timing.test.ts`), Ocean theme/components (`OceanBackdrop`, `DeviceFrames`, `Overlays`, `GtkMockViews`), all 6 storyboard scenes (`HeroScene` `2.0s`, `ConnectScene` `4.0s`, `ScreenMirrorScene` `5.0s` drop-in slot #1, `FileDropScene` `5.0s` drop-in slot #2, `FocusedUiScene` `4.0s` 64px rail collapse + Dark→Light diagonal wipe, `OutroScene` `3.0s` loop fade), and `scripts/render.sh`.
+  - Verified gitignore rules for `dist/` and all generated `tools/demo-video/` directories (`node_modules/`, `public/assets/`, `public/clips/`, `out/`, `src/clipManifest.generated.ts`, `scripts/portal-capture`).
+  - **Tests & Render Verification:**
+    - `cd tools/demo-video && npm run typecheck && npm test` → **0 TS errors, 5/5 timing tests passed**.
+    - `./tools/demo-video/scripts/render.sh` (fallback mode, `screen-mirror.mp4=false`, `file-drop.mp4=false`, `--gl=swangle` on Remotion Chrome Headless Shell) → **exit `0`** (~54s render time).
+    - `dist/phonelink-demo-1080p60.mp4`: **`1920×1080`, `60 fps`, `h264`, `yuv420p`, `0` audio streams, `23.000 s`, `4,954,816` bytes (`4.8M`)**.
+    - `dist/demo-fallback-preview.webp`: **`960×540`, `24 fps`, `animated=True`, `q=78`, `2,902,786` bytes (`2.8M` <= `3.0 MiB`)**.
+    - `dist/demo-storyboard-check.png` (`550K`): visually verified across all 6 scenes + extra frames (File Received toast at `14.2s`, diagonal wipe at `18.6s`, Light mode at `19.3s`). Polish tweak queued for Phase 2 re-render: adjust `FocusedUiScene` leading diagonal seam rotation `20deg → 28.2deg` to align exactly with the `clipPath` polygon slope.
+  - Confirmed `README.md` and `docs/media/demo.gif` remain untouched during Phase 1.
+
 ## Next Task
-- **Phases 1–3 & UI/UX Refresh are complete and merged into `main`.** Optional next milestones (nothing blocking daily use):
-  1. **Push to remote / GitHub** (if you want backup or CI).
-  2. **Release Packaging & `v1.0.0` Tag:** Signed Android release APK (keystore + versioning), Fedora packaging/RPM or clean installer doc, and `README.md` screenshots & quick-start guide.
-  3. **Optional Live Carrier Call / IVR Spot-Check:** Place/receive one live call to verify bidirectional Bluetooth HFP SCO audio (`mSBC`/`CVSD`), `SendTones` IVR DTMF, and `CATEGORY_CALL` notification suppression.
-  4. **Optional Small Polish Items:** Prefix `SIM 1 ·` / `SIM 2 ·` when dual-SIM carriers share the same display name (e.g. Telkomsel + by.U both reporting `"TELKOMSEL"`), drop `NotificationList`'s repeated `"Notifications"` title word beneath `_page_title_label`, and generalize the 3 remaining `"Fedora desktop"` strings in `PairingScreen.kt` (or leave as-is).
+- **Phase 2 — Automated Live Clip Capture & README Publish (`docs/superpowers/plans/2026-12-27-hybrid-demo-video.md`, Tasks 6–8):**
+  1. Write `tools/demo-video/scripts/portal-capture.c` (window-only XDG ScreenCast portal → PipeWire → GStreamer MP4) and `tools/demo-video/scripts/prepare-clip.sh`.
+  2. With PhoneLink open on Fedora and phone connected via `adb`: enable Android Demo Mode (with `trap` exit cleanup), capture `screen-mirror.mp4` (+ optional `desktop-rail-dark.png`), stage two synthetic `24–48 MB` files into Android `MediaStore` (`content://` URIs to avoid `FileUriExposedException`), trigger `dev.phonelink.companion.ShareActivity` (`ACTION_SEND_MULTIPLE`), and capture `file-drop.mp4`.
+  3. Visually inspect `dist/privacy-check-screen-mirror.png` and `dist/privacy-check-file-drop.png`, tweak `FocusedUiScene` diagonal seam angle to `28.2deg`, re-run `./tools/demo-video/scripts/render.sh` (auto-publishing `docs/media/demo.webp`), swap `README.md` from `demo.gif` → `demo.webp`, and remove obsolete `docs/media/demo.gif`.
 

@@ -83,7 +83,7 @@ export const ConnectScene: React.FC = () => {
         </span>
       </div>
 
-      {/* Main horizontal stage */}
+      {/* Main horizontal stage (deskW=1000 + gap=204 + phoneW=304 = 1508 -> left=206, beam x=1206..1410, center=1308) */}
       <div
         style={{
           display: "flex",
@@ -139,15 +139,15 @@ export const ConnectScene: React.FC = () => {
         </PhoneFrame>
       </div>
 
-      {/* Glowing encrypted LAN beam between Fedora & Android */}
+      {/* Glowing encrypted LAN beam strictly centered in the 204px gap (x=1206..1410) */}
       <svg
-        width="260"
+        width="204"
         height="160"
-        viewBox="0 0 260 160"
+        viewBox="0 0 204 160"
         style={{
           position: "absolute",
-          left: 1126,
-          top: 495,
+          left: 1206,
+          top: 496,
           pointerEvents: "none",
           opacity: enter * (1 - exit),
         }}
@@ -157,7 +157,7 @@ export const ConnectScene: React.FC = () => {
             <stop
               offset="0%"
               stopColor={pairedMix > 0.5 ? OCEAN.emerald : OCEAN.oceanCyan}
-              stopOpacity="0.25"
+              stopOpacity="0.3"
             />
             <stop
               offset="50%"
@@ -167,12 +167,12 @@ export const ConnectScene: React.FC = () => {
             <stop
               offset="100%"
               stopColor={pairedMix > 0.5 ? OCEAN.emerald : OCEAN.oceanCyan}
-              stopOpacity="0.25"
+              stopOpacity="0.3"
             />
           </linearGradient>
         </defs>
         <path
-          d="M 10 80 Q 130 28 250 80"
+          d="M 4 80 Q 102 22 200 80"
           fill="none"
           stroke="url(#lanBeam)"
           strokeWidth={4 + beamPulse * 2}
@@ -181,62 +181,61 @@ export const ConnectScene: React.FC = () => {
           strokeLinecap="round"
         />
         <path
-          d="M 10 80 Q 130 132 250 80"
+          d="M 4 80 Q 102 138 200 80"
           fill="none"
           stroke="url(#lanBeam)"
           strokeWidth={3}
           strokeDasharray="8 12"
           strokeDashoffset={frame * 1.2}
           strokeLinecap="round"
-          opacity={0.75}
+          opacity={0.78}
         />
         <circle
-          cx={10 + packetProgress * 240}
-          cy={80 - Math.sin(packetProgress * Math.PI) * 26}
+          cx={4 + packetProgress * 196}
+          cy={80 - Math.sin(packetProgress * Math.PI) * 29}
           r={6}
           fill={pairedMix > 0.5 ? OCEAN.emerald : OCEAN.oceanCyan}
         />
         <circle
-          cx={250 - packetProgress * 240}
-          cy={80 + Math.sin(packetProgress * Math.PI) * 26}
+          cx={200 - packetProgress * 196}
+          cy={80 + Math.sin(packetProgress * Math.PI) * 29}
           r={5}
           fill={pairedMix > 0.5 ? OCEAN.emerald : "#BAE6FD"}
         />
       </svg>
 
-      {/* Center floating protocol / paired badge */}
+      {/* Center floating protocol / paired badge anchored at exact gap midpoint x=1308 */}
       <div
         style={{
           position: "absolute",
-          left: 1104,
-          top: 540,
-          width: 304,
+          left: 1308,
+          top: 552,
           display: "flex",
           flexDirection: "column",
           alignItems: "center",
-          gap: 12,
+          gap: 10,
           transform: "translateX(-50%)",
-          marginLeft: 152,
         }}
       >
         <StatusPill
           label={pairedMix > 0.5 ? "Paired · Connected" : "TLS 1.3 mTLS"}
           tone={pairedMix > 0.5 ? "emerald" : "ocean"}
           style={{
-            fontSize: 18,
-            padding: "9px 18px",
+            fontSize: 16,
+            padding: "8px 16px",
             transform: `scale(${pairedMix > 0.5 ? 0.85 + pairedBadge * 0.15 : 1})`,
           }}
         />
         <span
           style={{
-            fontSize: 15,
+            fontSize: 14,
             fontWeight: 600,
             color: OCEAN.accentLight,
-            backgroundColor: "rgba(12, 18, 25, 0.78)",
+            backgroundColor: "rgba(12, 18, 25, 0.86)",
             padding: "5px 12px",
             borderRadius: 999,
-            border: "1px solid rgba(186,230,253,0.16)",
+            border: "1px solid rgba(186,230,253,0.18)",
+            whiteSpace: "nowrap",
           }}
         >
           Local Wi-Fi · 54870/tcp

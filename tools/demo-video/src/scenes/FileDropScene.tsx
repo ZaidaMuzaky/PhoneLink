@@ -43,7 +43,7 @@ export const FileDropScene: React.FC<FileDropSceneProps> = ({ manifest }) => {
     extrapolateRight: "clamp",
   });
 
-  const frameScale = 1.22;
+  const frameScale = 1.12;
 
   return (
     <AbsoluteFill
@@ -58,7 +58,7 @@ export const FileDropScene: React.FC<FileDropSceneProps> = ({ manifest }) => {
       <div
         style={{
           position: "absolute",
-          top: 52,
+          top: 40,
           display: "flex",
           alignItems: "center",
           gap: 14,
@@ -71,11 +71,11 @@ export const FileDropScene: React.FC<FileDropSceneProps> = ({ manifest }) => {
         </span>
       </div>
 
-      {/* Main Fedora window slightly left-shifted to give toast breathing room */}
+      {/* Main Fedora window slightly left-shifted with clean callout clearance */}
       <div
         style={{
-          marginTop: 48,
-          marginLeft: -80,
+          marginTop: -10,
+          marginLeft: -60,
           transform: `scale(${0.95 + enter * 0.05})`,
         }}
       >
@@ -109,12 +109,11 @@ export const FileDropScene: React.FC<FileDropSceneProps> = ({ manifest }) => {
         </DesktopFrame>
       </div>
 
-      {/* Bottom-left focused verification callout */}
+      {/* Bottom centered focused verification callout */}
       <div
         style={{
           position: "absolute",
-          left: 86,
-          bottom: 62,
+          bottom: 34,
           opacity: calloutIn,
           transform: `translateY(${(1 - calloutIn) * 24}px)`,
         }}
