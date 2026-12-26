@@ -14,3 +14,11 @@ rpmbuild/
 *.rpm
 *.sha256
 .DS_Store
+
+# Demo video generator (tools/demo-video/)
+tools/demo-video/node_modules/
+tools/demo-video/public/assets/
+tools/demo-video/public/clips/
+tools/demo-video/out/
+tools/demo-video/src/clipManifest.generated.ts
+tools/demo-video/scripts/portal-capture

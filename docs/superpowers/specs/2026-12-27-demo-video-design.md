@@ -1,7 +1,7 @@
 # PhoneLink Hybrid Demo Video & Animated Fallback Design
 
 **Date:** 2026-12-27  
-**Status:** Draft — Pending Approval
+**Status:** Approved
 
 ## 1. Intent & Why
 
@@ -135,7 +135,7 @@ tools/demo-video/
 - **Privacy-Safe Capture Protocol:**
   - Window-only capture targeting the PhoneLink Fedora window (user selects PhoneLink once in the GNOME ScreenCast portal dialog). Optionally capture a real `desktop-rail-dark.png` screenshot while the window is open.
   - **Clip 1 (`screen-mirror.mp4`):** Mirror PhoneLink's own Android Bento Home or Android Settings; drive smooth scrolling via `adb shell input swipe` (or manual touch/scroll) with no personal notifications, chats, or photos visible.
-  - **Clip 2 (`file-drop.mp4`):** Fully automated **Phone → Desktop** transfer triggered via `adb` + `dev.phonelink.companion.ShareActivity` (`ACTION_SEND_MULTIPLE`) using 2 synthetic ~`24–48 MB` dummy files (`release-notes.pdf` and `architecture-diagram.png`, staged on device storage so progress bars visibly animate over LAN and trigger a real GNOME `GNotification`), requiring zero edits to `desktop/` and zero manual drag-and-drop.
+  - **Clip 2 (`file-drop.mp4`):** Fully automated **Phone → Desktop** transfer triggered via `adb` + `dev.phonelink.companion.ShareActivity` (`ACTION_SEND_MULTIPLE`) using 2 synthetic ~`24–48 MB` dummy files (`release-notes.pdf` and `architecture-diagram.png`, staged via Android `MediaStore` `content://` URIs to avoid `FileUriExposedException` on modern Android/Xiaomi so progress bars visibly animate over LAN and trigger a real GNOME `GNotification`), requiring zero edits to `desktop/` and zero manual drag-and-drop.
 
 ### 5.4 Repository & README Integration
 
