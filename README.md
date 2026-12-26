@@ -19,10 +19,11 @@
 ## Demo
 
 <div align="center">
-  <img src="docs/media/demo.gif" width="860" alt="PhoneLink demo showing the minimizable Fedora sidebar and live Android Bento companion" />
+  <img src="docs/media/demo.webp" width="860" alt="PhoneLink hybrid demo showing live H.264 screen mirroring, LAN file transfer, minimizable Fedora sidebar, and Dark/Light themes" />
   <br />
-  <sub><em>Connect in seconds, collapse the Fedora sidebar to a 64px rail, and sync notifications, screen, files, messages, and calls over encrypted local Wi-Fi.</em></sub>
+  <sub><em>Connect in seconds, mirror your phone screen and transfer files over encrypted local Wi-Fi, and collapse the Fedora sidebar to a 64px rail.</em></sub>
 </div>
+<!-- Optional HD upgrade: drag dist/phonelink-demo-1080p60.mp4 into the GitHub README web editor to replace the <img> above with a native inline <video> player. -->
 
 ## Screenshots
 

@@ -472,26 +472,31 @@
 - **Atomic Re-Pair While Connected (`2b024bc`):** Never call `ConnectionForegroundService.disconnect(context)` immediately before `start(context)` (unconditional `stopSelf()` races and destroys the service after `ACTION_START`). Use `stopSelf(startId)` for `ACTION_DISCONNECT`/`ACTION_UNPAIR` and `ConnectionForegroundService.start(context, forceReconnect = true)` for in-place re-pairing.
 - **No Nested `Gtk.ScrolledWindow` (`405d9ba`):** `NotificationList` already owns an internal `Gtk.ScrolledWindow` (`vexpand=True`), so `Adw.Clamp(760)` mounts directly in `_view_stack` under `"notifications"`. Note: `NotificationList`'s internal `"Notifications"` heading still appears beneath `_page_title_label` alongside the Filter / `Clear All` action bar (clean visually on Wayland, optional future polish to drop the repeated title word).
 
-## Hybrid Demo Video Pipeline (Phase 1 Complete — Phase 2 Ready)
+## Hybrid Demo Video Pipeline (Phase 1 & Phase 2 Complete)
 
 **Spec:** `docs/superpowers/specs/2026-12-27-demo-video-design.md` (Approved)  
 **Plan:** `docs/superpowers/plans/2026-12-27-hybrid-demo-video.md` (`dc421d5`)  
-**Isolation:** Strictly confined to `tools/demo-video/`; zero edits to `desktop/`, `android/`, `docs/protocol.md`, `shared/test-vectors/`, `README.md`, or `docs/media/demo.gif`.
+**Isolation:** Strictly confined to `tools/demo-video/`, `docs/media/demo.webp`, and `README.md`; zero edits to `desktop/`, `android/`, `docs/protocol.md`, or `shared/test-vectors/`.
 
-- [x] **Tasks 1–5 (Phase 1: Isolated Remotion 4.0.551 Pipeline & Animated Fallbacks):**
-  - Added `tools/demo-video/` project (`package.json`, `tsconfig.json`, `remotion.config.ts`, `src/timing.ts`, `tests/timing.test.ts`), Ocean theme/components (`OceanBackdrop`, `DeviceFrames`, `Overlays`, `GtkMockViews`), all 6 storyboard scenes (`HeroScene` `2.0s`, `ConnectScene` `4.0s`, `ScreenMirrorScene` `5.0s` drop-in slot #1, `FileDropScene` `5.0s` drop-in slot #2, `FocusedUiScene` `4.0s` 64px rail collapse + Dark→Light diagonal wipe, `OutroScene` `3.0s` loop fade), and `scripts/render.sh`.
-  - Verified gitignore rules for `dist/` and all generated `tools/demo-video/` directories (`node_modules/`, `public/assets/`, `public/clips/`, `out/`, `src/clipManifest.generated.ts`, `scripts/portal-capture`).
-  - **Tests & Render Verification:**
+- [x] **Tasks 1–5 (Phase 1: Isolated Remotion 4.0.551 Pipeline & Animated Fallbacks):** (`dc421d5`, `51582a7`, `dd94143`, `714db99`)
+  - Built `tools/demo-video/` project, Ocean components, all 6 storyboard scenes (`23.0 s` / `1380` frames @ `60 fps`), `scripts/render.sh`, and verified `.gitignore` coverage for `dist/` and generated generator artifacts.
+- [x] **Task 6 (Phase 2: Wayland Portal Capture & Clip Helpers):** (`34ed1e8`, `a64a6c8`, `d3b3c1a`)
+  - Added `portal-capture.c` (window-only XDG ScreenCast portal → PipeWire `videorate 60/1` → GStreamer MP4 with clean EOS & zero GLib warnings), `prepare-clip.sh` (auto-crop Mutter black window padding via `cropdetect`, normalize `60 fps` `yuv420p`, `>= 1.0 s` guard, 4-panel privacy check strip), and `adb-demo-helper.sh` (Android Demo Mode with `trap` exit cleanup, `focus-bento`, `scroll-demo`, split `MediaStore` `content://` `stage-files`/`trigger-share`).
+  - Aligned `FocusedUiScene.tsx` diagonal seam rotation to `28.2deg` (matching `clipPath` polygon slope pixel-for-pixel).
+- [x] **Tasks 7–8 (Phase 2: Live Hybrid Capture, Final Render & README Swap):**
+  - **Live Clip #1 (`screen-mirror.mp4`):** Verified `ScreenCaptureForegroundService` active on Xiaomi 12 (`c8c4e99c`); captured live `480×1072` H.264 mirroring scrolling smoothly under Android Demo Mode; auto-cropped to **`1038×698 @ 60 fps`, `5.000 s`, `384,933` bytes**; visually verified privacy-safe in `dist/privacy-check-screen-mirror.png`.
+  - **Live Clip #2 (`file-drop.mp4`):** Triggered automated `MediaStore` `content://` `ShareActivity` transfer (`architecture-diagram.png`, `34.0 MiB`, zero `FileUriExposedException`); captured live progress bar (`Waiting → 8.5 → 19.1 → 30.6 MB / 34.0 MB`); auto-cropped to **`1038×698 @ 60 fps`, `4.983 s`, `76,711` bytes**; visually verified privacy-safe in `dist/privacy-check-file-drop.png`. Updated `FileDropScene.tsx` toast filename to match `architecture-diagram.png`.
+  - **Cleanup:** Removed staged dummy files from `/sdcard/Download/PhoneLinkDemo/`, `/tmp/phonelink-demo-files/`, `/tmp/raw-*.mp4`, and `~/Downloads/PhoneLink/architecture-diagram.png`.
+  - **Final Hybrid Verification:**
     - `cd tools/demo-video && npm run typecheck && npm test` → **0 TS errors, 5/5 timing tests passed**.
-    - `./tools/demo-video/scripts/render.sh` (fallback mode, `screen-mirror.mp4=false`, `file-drop.mp4=false`, `--gl=swangle` on Remotion Chrome Headless Shell) → **exit `0`** (~54s render time).
-    - `dist/phonelink-demo-1080p60.mp4`: **`1920×1080`, `60 fps`, `h264`, `yuv420p`, `0` audio streams, `23.000 s`, `4,954,816` bytes (`4.8M`)**.
-    - `dist/demo-fallback-preview.webp`: **`960×540`, `24 fps`, `animated=True`, `q=78`, `2,902,786` bytes (`2.8M` <= `3.0 MiB`)**.
-    - `dist/demo-storyboard-check.png` (`550K`): visually verified across all 6 scenes + extra frames (File Received toast at `14.2s`, diagonal wipe at `18.6s`, Light mode at `19.3s`). Polish tweak queued for Phase 2 re-render: adjust `FocusedUiScene` leading diagonal seam rotation `20deg → 28.2deg` to align exactly with the `clipPath` polygon slope.
-  - Confirmed `README.md` and `docs/media/demo.gif` remain untouched during Phase 1.
+    - `./tools/demo-video/scripts/render.sh` (`screen-mirror.mp4=true`, `file-drop.mp4=true`) → **exit `0`**.
+    - `dist/phonelink-demo-1080p60.mp4`: **`1920×1080`, `60 fps`, `h264`, `yuv420p`, `0` audio streams, `23.000 s`, `4,676,366` bytes (`4.5M` < `10 MB`)**.
+    - `docs/media/demo.webp`: **`960×540`, `24 fps`, `animated=True`, `q=78`, `2,802,836` bytes (`2.7M` <= `3.0 MiB`)**.
+    - Visually verified `dist/demo-storyboard-check.png` (`542K`), `14.2s` live file toast, and `18.6s` `28.2deg` diagonal Dark→Light wipe seam.
+  - Replaced `docs/media/demo.gif` with `docs/media/demo.webp` in `README.md` (removed obsolete `docs/media/demo.gif`) and noted the optional 1-step GitHub native `<video>` upgrade using `dist/phonelink-demo-1080p60.mp4`.
 
 ## Next Task
-- **Phase 2 — Automated Live Clip Capture & README Publish (`docs/superpowers/plans/2026-12-27-hybrid-demo-video.md`, Tasks 6–8):**
-  1. Write `tools/demo-video/scripts/portal-capture.c` (window-only XDG ScreenCast portal → PipeWire → GStreamer MP4) and `tools/demo-video/scripts/prepare-clip.sh`.
-  2. With PhoneLink open on Fedora and phone connected via `adb`: enable Android Demo Mode (with `trap` exit cleanup), capture `screen-mirror.mp4` (+ optional `desktop-rail-dark.png`), stage two synthetic `24–48 MB` files into Android `MediaStore` (`content://` URIs to avoid `FileUriExposedException`), trigger `dev.phonelink.companion.ShareActivity` (`ACTION_SEND_MULTIPLE`), and capture `file-drop.mp4`.
-  3. Visually inspect `dist/privacy-check-screen-mirror.png` and `dist/privacy-check-file-drop.png`, tweak `FocusedUiScene` diagonal seam angle to `28.2deg`, re-run `./tools/demo-video/scripts/render.sh` (auto-publishing `docs/media/demo.webp`), swap `README.md` from `demo.gif` → `demo.webp`, and remove obsolete `docs/media/demo.gif`.
+- **Hybrid demo video is complete, published to `docs/media/demo.webp`, and wired into `README.md`.** Optional follow-up:
+  1. Push `main` to GitHub (`git push`) so the new `docs/media/demo.webp` README hero goes live.
+  2. *(Optional HD Upgrade)* Drag `dist/phonelink-demo-1080p60.mp4` (`4.5M`, 1080p60) into the GitHub README web editor and/or `v1.0.0` Release notes for GitHub's native inline `<video>` player.
 

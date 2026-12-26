@@ -159,7 +159,7 @@ export const FileDropScene: React.FC<FileDropSceneProps> = ({ manifest }) => {
             PhoneLink · File Received
           </div>
           <div style={{ fontSize: 17, fontWeight: 700, color: "#FFFFFF" }}>
-            release-notes.pdf
+            architecture-diagram.png
           </div>
           <div style={{ fontSize: 13.5, color: OCEAN.textMuted }}>
             Saved to Downloads/PhoneLink
