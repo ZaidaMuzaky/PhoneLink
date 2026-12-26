@@ -15,10 +15,15 @@ rpmbuild/
 *.sha256
 .DS_Store
 
-# Demo video generator (tools/demo-video/)
-tools/demo-video/node_modules/
-tools/demo-video/public/assets/
-tools/demo-video/public/clips/
-tools/demo-video/out/
-tools/demo-video/src/clipManifest.generated.ts
-tools/demo-video/scripts/portal-capture
+# Demo video generator & local media captures (kept local, excluded from repo)
+tools/demo-video/
+*.mp4
+*.mkv
+*.mov
+
+# Local build & editor artifacts
+desktop/build/
+desktop/*.egg-info/
+.idea/
+.vscode/
+*.swp
