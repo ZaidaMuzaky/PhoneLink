@@ -3,7 +3,7 @@ export const WIDTH = 1920;
 export const HEIGHT = 1080;
 export const TOTAL_FRAMES = 1380; // 23.0s @ 60fps
 export const MIN_CLIP_DURATION_SEC = 0.5;
-export const MAX_WEBP_BYTES = 3 * 1024 * 1024; // 3.0 MiB
+export const MAX_WEBP_BYTES = 6_000_000; // 6.0 MB
 
 export type SceneId =
   | "hero"

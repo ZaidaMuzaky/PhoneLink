@@ -490,8 +490,8 @@
   - **Final Hybrid Verification:**
     - `cd tools/demo-video && npm run typecheck && npm test` → **0 TS errors, 5/5 timing tests passed**.
     - `./tools/demo-video/scripts/render.sh` (`screen-mirror.mp4=true`, `file-drop.mp4=true`) → **exit `0`**.
-    - `dist/phonelink-demo-1080p60.mp4`: **`1920×1080`, `60 fps`, `h264`, `yuv420p`, `0` audio streams, `23.000 s`, `4,676,366` bytes (`4.5M` < `10 MB`)**.
-    - `docs/media/demo.webp`: **`960×540`, `24 fps`, `animated=True`, `q=78`, `2,802,836` bytes (`2.7M` <= `3.0 MiB`)**.
+    - `dist/phonelink-demo-1080p60.mp4`: **`1920×1080`, `60 fps`, `h264`, `yuv420p`, `0` audio streams, `23.000 s`, `4,669,661` bytes (`4.5M` < `10 MB`)**.
+    - `docs/media/demo.webp`: **`1280×720`, `24 fps`, `animated=True`, `lanczos`, `q=78` (stepped down from `q=85` at `7.05 MB`), `4,488,428` bytes (`4.3M` <= `6.0 MB`)**.
     - Visually verified `dist/demo-storyboard-check.png` (`542K`), `14.2s` live file toast, and `18.6s` `28.2deg` diagonal Dark→Light wipe seam.
   - Replaced `docs/media/demo.gif` with `docs/media/demo.webp` in `README.md` (removed obsolete `docs/media/demo.gif`) and noted the optional 1-step GitHub native `<video>` upgrade using `dist/phonelink-demo-1080p60.mp4`.
 

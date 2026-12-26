@@ -17,7 +17,7 @@ DIST_DIR="$REPO_ROOT/dist"
 MANIFEST_TS="$PROJECT_DIR/src/clipManifest.generated.ts"
 MASTER_MP4="$DIST_DIR/phonelink-demo-1080p60.mp4"
 QA_SHEET="$DIST_DIR/demo-storyboard-check.png"
-MAX_WEBP_BYTES=3145728 # 3.0 MiB
+MAX_WEBP_BYTES=6000000 # 6.0 MB
 
 mkdir -p "$ASSETS_DIR" "$CLIPS_DIR" "$OUT_DIR" "$DIST_DIR"
 
@@ -97,11 +97,11 @@ ffmpeg -y -v error -i "$OUT_DIR/raw.mp4" \
   -movflags +faststart -an \
   "$MASTER_MP4"
 
-echo "==> [5/6] Encoding looped animated WebP (<= 3.0 MiB) -> $WEBP_OUT"
+echo "==> [5/6] Encoding looped animated WebP (1280x720, <= 6.0 MB) -> $WEBP_OUT"
 ENCODED_OK=false
-for q in 78 68 58 48 40; do
+for q in 85 78 72 65 58; do
   ffmpeg -y -v error -i "$MASTER_MP4" \
-    -vf "fps=24,scale=960:540:flags=lanczos" \
+    -vf "fps=24,scale=1280:720:flags=lanczos" \
     -c:v libwebp_anim -lossless 0 -compression_level 6 -q:v "$q" \
     -loop 0 -preset default -an \
     "$WEBP_OUT"
@@ -114,9 +114,9 @@ for q in 78 68 58 48 40; do
 done
 
 if [[ "$ENCODED_OK" != "true" ]]; then
-  for q in 50 42 35; do
+  for q in 70 62 55; do
     ffmpeg -y -v error -i "$MASTER_MP4" \
-      -vf "fps=20,scale=960:540:flags=lanczos" \
+      -vf "fps=20,scale=1280:720:flags=lanczos" \
       -c:v libwebp_anim -lossless 0 -compression_level 6 -q:v "$q" \
       -loop 0 -preset default -an \
       "$WEBP_OUT"
@@ -130,7 +130,7 @@ if [[ "$ENCODED_OK" != "true" ]]; then
 fi
 
 if [[ "$ENCODED_OK" != "true" ]]; then
-  echo "ERROR: WebP output exceeds 3.0 MiB budget!" >&2
+  echo "ERROR: WebP output exceeds 6.0 MB budget!" >&2
   exit 1
 fi
 
