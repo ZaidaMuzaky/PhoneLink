@@ -36,6 +36,10 @@ if [[ "$HAS_VIDEO" != "video" ]]; then
 fi
 
 RAW_DUR="$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$RAW_IN")"
+if awk -v r="$RAW_DUR" 'BEGIN { exit !(r < 1.0) }'; then
+  echo "ERROR: raw clip too short (${RAW_DUR}s < 1.0s) — window may have been static or closed early." >&2
+  exit 1
+fi
 START_SEC="$(awk -v s="$START_SEC" -v d="$DURATION_SEC" -v r="$RAW_DUR" 'BEGIN {
   if (r <= d) { print "0"; }
   else if (s + d > r) { printf "%.3f", r - d; }

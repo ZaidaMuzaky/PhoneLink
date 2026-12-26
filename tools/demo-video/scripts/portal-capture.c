@@ -387,6 +387,7 @@ int main(int argc, char **argv) {
     {
         char *desc = g_strdup_printf(
             "pipewiresrc fd=%d path=%u do-timestamp=true ! "
+            "videorate ! video/x-raw,framerate=60/1 ! "
             "videoconvert ! video/x-raw,format=I420 ! "
             "x264enc tune=zerolatency speed-preset=veryfast bitrate=12000 key-int-max=60 ! "
             "mp4mux ! filesink name=sink",
