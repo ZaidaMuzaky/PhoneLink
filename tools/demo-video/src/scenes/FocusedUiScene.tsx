@@ -171,7 +171,7 @@ export const FocusedUiScene: React.FC<FocusedUiSceneProps> = ({ manifest }) => {
                 bottom: -80,
                 left: `${wipePct - 17.5}%`,
                 width: 4,
-                transform: "rotate(20deg)",
+                transform: "rotate(28.2deg)",
                 background:
                   "linear-gradient(180deg, transparent 0%, #22D3EE 25%, #FFFFFF 50%, #22D3EE 75%, transparent 100%)",
                 boxShadow: "0 0 28px rgba(34, 211, 238, 0.9)",
