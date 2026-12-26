@@ -82,31 +82,46 @@ if [[ "$PUBLISH_FLAG" == "true" ]] || { [[ "$HAS_SM" == "true" ]] && [[ "$HAS_FD
 fi
 echo "    WebP output target: $WEBP_OUT"
 
-echo "==> [3/6] Rendering raw 1080p60 video via Remotion"
+echo "==> [3/6] Rendering single-pass 1080p60 video via Remotion (lossless PNG frames, CRF 14)"
 cd "$PROJECT_DIR"
 npx remotion browser ensure
 npx remotion render src/index.ts PhoneLinkDemo "$OUT_DIR/raw.mp4" \
   --codec=h264 \
+  --image-format=png \
+  --crf=14 \
+  --pixel-format=yuv420p \
   --muted \
   --gl=swangle
 
-echo "==> [4/6] Normalizing master H.264 MP4 -> $MASTER_MP4"
+echo "==> [4/6] Remuxing master H.264 MP4 (faststart, zero double-encode) -> $MASTER_MP4"
 ffmpeg -y -v error -i "$OUT_DIR/raw.mp4" \
-  -c:v libx264 -profile:v high -level 4.2 \
-  -pix_fmt yuv420p -crf 20 \
-  -movflags +faststart -an \
+  -c:v copy -movflags +faststart -an \
   "$MASTER_MP4"
 
-echo "==> [5/6] Encoding looped animated WebP (1280x720, <= 6.0 MB) -> $WEBP_OUT"
+MAX_MP4_BYTES=10485760 # 10 MiB
+MP4_BYTES="$(stat -c%s "$MASTER_MP4")"
+echo "    master MP4 size: $((MP4_BYTES / 1024)) KiB ($MP4_BYTES bytes)"
+if (( MP4_BYTES > MAX_MP4_BYTES )); then
+  echo "    exceeds 10 MiB — falling back to single re-encode at CRF 16"
+  ffmpeg -y -v error -i "$OUT_DIR/raw.mp4" \
+    -c:v libx264 -profile:v high -level 4.2 \
+    -pix_fmt yuv420p -crf 16 \
+    -movflags +faststart -an \
+    "$MASTER_MP4"
+  MP4_BYTES="$(stat -c%s "$MASTER_MP4")"
+  echo "    re-encoded MP4 size: $((MP4_BYTES / 1024)) KiB ($MP4_BYTES bytes)"
+fi
+
+echo "==> [5/6] Encoding looped animated WebP (1280x720, 15fps, <= 6.0 MB) -> $WEBP_OUT"
 ENCODED_OK=false
-for q in 85 78 72 65 58; do
+for q in 92 88 84 80 75; do
   ffmpeg -y -v error -i "$MASTER_MP4" \
-    -vf "fps=24,scale=1280:720:flags=lanczos" \
+    -vf "fps=15,scale=1280:720:flags=lanczos" \
     -c:v libwebp_anim -lossless 0 -compression_level 6 -q:v "$q" \
     -loop 0 -preset default -an \
     "$WEBP_OUT"
   BYTES="$(stat -c%s "$WEBP_OUT")"
-  echo "    try fps=24 q=$q -> $((BYTES / 1024)) KiB ($BYTES bytes)"
+  echo "    try fps=15 q=$q -> $((BYTES / 1024)) KiB ($BYTES bytes)"
   if (( BYTES <= MAX_WEBP_BYTES )); then
     ENCODED_OK=true
     break
@@ -114,14 +129,14 @@ for q in 85 78 72 65 58; do
 done
 
 if [[ "$ENCODED_OK" != "true" ]]; then
-  for q in 70 62 55; do
+  for q in 90 85 80; do
     ffmpeg -y -v error -i "$MASTER_MP4" \
-      -vf "fps=20,scale=1280:720:flags=lanczos" \
+      -vf "fps=12,scale=1280:720:flags=lanczos" \
       -c:v libwebp_anim -lossless 0 -compression_level 6 -q:v "$q" \
       -loop 0 -preset default -an \
       "$WEBP_OUT"
     BYTES="$(stat -c%s "$WEBP_OUT")"
-    echo "    try fps=20 q=$q -> $((BYTES / 1024)) KiB ($BYTES bytes)"
+    echo "    try fps=12 q=$q -> $((BYTES / 1024)) KiB ($BYTES bytes)"
     if (( BYTES <= MAX_WEBP_BYTES )); then
       ENCODED_OK=true
       break

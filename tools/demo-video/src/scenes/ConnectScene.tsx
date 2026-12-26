@@ -41,10 +41,11 @@ export const ConnectScene: React.FC = () => {
     extrapolateRight: "clamp",
   });
 
-  const deskW = 1000;
-  const deskH = Math.round((deskW * 680) / 1040); // ~654
+  const deskW = 1040;
+  const deskH = 680;
   const phoneW = 304;
   const phoneH = Math.round((phoneW * 2400) / 1080); // ~676
+  const settledScale = enter >= 0.999 ? 1 : 0.96 + enter * 0.04;
 
   return (
     <AbsoluteFill
@@ -83,13 +84,13 @@ export const ConnectScene: React.FC = () => {
         </span>
       </div>
 
-      {/* Main horizontal stage (deskW=1000 + gap=204 + phoneW=304 = 1508 -> left=206, beam x=1206..1410, center=1308) */}
+      {/* Main horizontal stage (deskW=1040 + gap=196 + phoneW=304 = 1540 -> left=190, beam x=1230..1426, center=1328) */}
       <div
         style={{
           display: "flex",
           alignItems: "center",
           justifyContent: "center",
-          gap: 204,
+          gap: 196,
           marginTop: 72,
         }}
       >
@@ -97,7 +98,7 @@ export const ConnectScene: React.FC = () => {
           width={deskW}
           height={deskH}
           style={{
-            transform: `translateX(${(1 - enter) * -70}px) scale(${0.94 + enter * 0.06})`,
+            transform: `translateX(${(1 - enter) * -60}px) scale(${settledScale})`,
           }}
         >
           <Img
@@ -110,7 +111,7 @@ export const ConnectScene: React.FC = () => {
           width={phoneW}
           height={phoneH}
           style={{
-            transform: `translateX(${(1 - enter) * 70}px) scale(${0.94 + enter * 0.06})`,
+            transform: `translateX(${(1 - enter) * 60}px) scale(${settledScale})`,
           }}
         >
           <Img
@@ -139,14 +140,14 @@ export const ConnectScene: React.FC = () => {
         </PhoneFrame>
       </div>
 
-      {/* Glowing encrypted LAN beam strictly centered in the 204px gap (x=1206..1410) */}
+      {/* Glowing encrypted LAN beam strictly centered in the 196px gap (x=1230..1426) */}
       <svg
-        width="204"
+        width="196"
         height="160"
-        viewBox="0 0 204 160"
+        viewBox="0 0 196 160"
         style={{
           position: "absolute",
-          left: 1206,
+          left: 1230,
           top: 496,
           pointerEvents: "none",
           opacity: enter * (1 - exit),
@@ -172,7 +173,7 @@ export const ConnectScene: React.FC = () => {
           </linearGradient>
         </defs>
         <path
-          d="M 4 80 Q 102 22 200 80"
+          d="M 4 80 Q 98 22 192 80"
           fill="none"
           stroke="url(#lanBeam)"
           strokeWidth={4 + beamPulse * 2}
@@ -181,7 +182,7 @@ export const ConnectScene: React.FC = () => {
           strokeLinecap="round"
         />
         <path
-          d="M 4 80 Q 102 138 200 80"
+          d="M 4 80 Q 98 138 192 80"
           fill="none"
           stroke="url(#lanBeam)"
           strokeWidth={3}
@@ -191,24 +192,24 @@ export const ConnectScene: React.FC = () => {
           opacity={0.78}
         />
         <circle
-          cx={4 + packetProgress * 196}
+          cx={4 + packetProgress * 188}
           cy={80 - Math.sin(packetProgress * Math.PI) * 29}
           r={6}
           fill={pairedMix > 0.5 ? OCEAN.emerald : OCEAN.oceanCyan}
         />
         <circle
-          cx={200 - packetProgress * 196}
+          cx={192 - packetProgress * 188}
           cy={80 + Math.sin(packetProgress * Math.PI) * 29}
           r={5}
           fill={pairedMix > 0.5 ? OCEAN.emerald : "#BAE6FD"}
         />
       </svg>
 
-      {/* Center floating protocol / paired badge anchored at exact gap midpoint x=1308 */}
+      {/* Center floating protocol / paired badge anchored at exact gap midpoint x=1328 */}
       <div
         style={{
           position: "absolute",
-          left: 1308,
+          left: 1328,
           top: 552,
           display: "flex",
           flexDirection: "column",

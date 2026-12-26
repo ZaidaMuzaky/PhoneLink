@@ -43,7 +43,9 @@ export const FileDropScene: React.FC<FileDropSceneProps> = ({ manifest }) => {
     extrapolateRight: "clamp",
   });
 
-  const frameScale = 1.12;
+  // Exact 1:1 native pixel sizing eliminates fractional blur on UI text
+  const deskW = manifest.hasFileDropClip ? 1038 : DESKTOP_W;
+  const deskH = manifest.hasFileDropClip ? 698 : DESKTOP_H;
 
   return (
     <AbsoluteFill
@@ -58,7 +60,7 @@ export const FileDropScene: React.FC<FileDropSceneProps> = ({ manifest }) => {
       <div
         style={{
           position: "absolute",
-          top: 40,
+          top: 44,
           display: "flex",
           alignItems: "center",
           gap: 14,
@@ -71,18 +73,15 @@ export const FileDropScene: React.FC<FileDropSceneProps> = ({ manifest }) => {
         </span>
       </div>
 
-      {/* Main Fedora window slightly left-shifted with clean callout clearance */}
+      {/* Main Fedora window at crisp 1:1 native resolution */}
       <div
         style={{
-          marginTop: -10,
-          marginLeft: -60,
-          transform: `scale(${0.95 + enter * 0.05})`,
+          marginTop: 8,
+          marginLeft: -40,
+          transform: `translateY(${(1 - enter) * 18}px)`,
         }}
       >
-        <DesktopFrame
-          width={Math.round(DESKTOP_W * frameScale)}
-          height={Math.round(DESKTOP_H * frameScale)}
-        >
+        <DesktopFrame width={deskW} height={deskH}>
           {manifest.hasFileDropClip ? (
             <OffthreadVideo
               src={staticFile("clips/file-drop.mp4")}
@@ -90,21 +89,12 @@ export const FileDropScene: React.FC<FileDropSceneProps> = ({ manifest }) => {
               style={{
                 width: "100%",
                 height: "100%",
-                objectFit: "contain",
+                display: "block",
                 backgroundColor: OCEAN.gtkWindowBg,
               }}
             />
           ) : (
-            <div
-              style={{
-                width: DESKTOP_W,
-                height: DESKTOP_H,
-                transform: `scale(${frameScale})`,
-                transformOrigin: "top left",
-              }}
-            >
-              <FilesTabFallback />
-            </div>
+            <FilesTabFallback />
           )}
         </DesktopFrame>
       </div>
@@ -113,7 +103,7 @@ export const FileDropScene: React.FC<FileDropSceneProps> = ({ manifest }) => {
       <div
         style={{
           position: "absolute",
-          bottom: 34,
+          bottom: 38,
           opacity: calloutIn,
           transform: `translateY(${(1 - calloutIn) * 24}px)`,
         }}

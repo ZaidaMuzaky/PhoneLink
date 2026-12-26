@@ -35,11 +35,10 @@ export const ScreenMirrorScene: React.FC<ScreenMirrorSceneProps> = ({
     config: { damping: 18, stiffness: 150 },
   });
 
-  // Smooth cinematic camera push-in across 5s (bounded so bottom callout never collides)
-  const pushScale = interpolate(frame, [0, 300], [0.96, 1.02], {
-    extrapolateLeft: "clamp",
-    extrapolateRight: "clamp",
-  });
+  // Exact 1:1 native pixel sizing eliminates fractional blur on 1px UI fonts
+  const deskW = manifest.hasScreenMirrorClip ? 1038 : DESKTOP_W;
+  const deskH = manifest.hasScreenMirrorClip ? 698 : DESKTOP_H;
+
   const exit = interpolate(frame, [278, 299], [0, 1], {
     extrapolateLeft: "clamp",
     extrapolateRight: "clamp",
@@ -57,8 +56,6 @@ export const ScreenMirrorScene: React.FC<ScreenMirrorSceneProps> = ({
     extrapolateRight: "clamp",
   });
 
-  const frameScale = 1.12;
-
   return (
     <AbsoluteFill
       style={{
@@ -72,7 +69,7 @@ export const ScreenMirrorScene: React.FC<ScreenMirrorSceneProps> = ({
       <div
         style={{
           position: "absolute",
-          top: 40,
+          top: 44,
           display: "flex",
           alignItems: "center",
           gap: 14,
@@ -85,18 +82,15 @@ export const ScreenMirrorScene: React.FC<ScreenMirrorSceneProps> = ({
         </span>
       </div>
 
-      {/* Prominent Fedora desktop frame */}
+      {/* Prominent Fedora desktop frame at crisp 1:1 native resolution */}
       <div
         style={{
-          marginTop: -10,
-          transform: `scale(${pushScale * (0.94 + enter * 0.06)})`,
+          marginTop: 8,
+          transform: `translateY(${(1 - enter) * 18}px)`,
           position: "relative",
         }}
       >
-        <DesktopFrame
-          width={Math.round(DESKTOP_W * frameScale)}
-          height={Math.round(DESKTOP_H * frameScale)}
-        >
+        <DesktopFrame width={deskW} height={deskH}>
           {manifest.hasScreenMirrorClip ? (
             <OffthreadVideo
               src={staticFile("clips/screen-mirror.mp4")}
@@ -104,21 +98,12 @@ export const ScreenMirrorScene: React.FC<ScreenMirrorSceneProps> = ({
               style={{
                 width: "100%",
                 height: "100%",
-                objectFit: "contain",
+                display: "block",
                 backgroundColor: OCEAN.gtkWindowBg,
               }}
             />
           ) : (
-            <div
-              style={{
-                width: DESKTOP_W,
-                height: DESKTOP_H,
-                transform: `scale(${frameScale})`,
-                transformOrigin: "top left",
-              }}
-            >
-              <ScreenTabFallback />
-            </div>
+            <ScreenTabFallback />
           )}
         </DesktopFrame>
 
@@ -127,8 +112,8 @@ export const ScreenMirrorScene: React.FC<ScreenMirrorSceneProps> = ({
           <div
             style={{
               position: "absolute",
-              left: 720,
-              top: 375,
+              left: 650,
+              top: 360,
               width: 54,
               height: 54,
               borderRadius: "50%",
@@ -146,7 +131,7 @@ export const ScreenMirrorScene: React.FC<ScreenMirrorSceneProps> = ({
       <div
         style={{
           position: "absolute",
-          bottom: 34,
+          bottom: 38,
           opacity: calloutIn,
           transform: `translateY(${(1 - calloutIn) * 24}px)`,
         }}
