@@ -355,3 +355,39 @@ def test_desktop_ui_symbolic_icons_exist_in_adwaita_theme():
         if not theme.has_icon(icon)
     )
     assert not missing, f"Symbolic icons missing from host Gtk.IconTheme: {missing}"
+
+
+def test_v1_release_metadata_and_packaging_files():
+    license_text = (ROOT / "LICENSE").read_text(encoding="utf-8")
+    assert "MIT License" in license_text
+
+    readme_text = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "dev.phonelink.Desktop.svg" in readme_text
+    assert "1.0.0" in readme_text
+    assert "docs/media/demo.gif" in readme_text
+
+    changelog_text = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert "[1.0.0]" in changelog_text
+
+    pyproject_text = (DESKTOP_DIR / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "1.0.0"' in pyproject_text
+
+    gradle_text = (ROOT / "android/app/build.gradle.kts").read_text(encoding="utf-8")
+    assert 'versionName = "1.0.0"' in gradle_text
+    assert "versionCode = 10000" in gradle_text
+    assert "keystore.properties" in gradle_text
+
+    spec_text = (ROOT / "packaging/phonelink-desktop.spec").read_text(encoding="utf-8")
+    assert "Version:        1.0.0" in spec_text
+    assert "License:        MIT" in spec_text
+    assert "dev.phonelink.Desktop.svg" in spec_text
+
+    gitignore_text = (ROOT / ".gitignore").read_text(encoding="utf-8")
+    for pattern in ("*.jks", "*.keystore", "android/keystore.properties", "dist/", "*.rpm"):
+        assert pattern in gitignore_text, f"Missing .gitignore rule: {pattern}"
+
+    autostart_src = (
+        DESKTOP_DIR / "phonelink/desktop_integration/autostart.py"
+    ).read_text(encoding="utf-8")
+    assert "Icon=dev.phonelink.Desktop" in autostart_src
+    assert 'shutil.which("phonelink-desktop")' in autostart_src

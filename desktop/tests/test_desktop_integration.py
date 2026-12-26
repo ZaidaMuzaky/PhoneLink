@@ -101,6 +101,7 @@ def test_autostart_manager_enable_disable_and_desktop_file_validate(tmp_path: Pa
 
     content = mgr.entry_path.read_text(encoding="utf-8")
     assert f"Exec={exec_path} --gapplication-service" in content
+    assert "Icon=dev.phonelink.Desktop" in content
     assert "X-GNOME-Autostart-enabled=true" in content
     assert "DBusActivatable=true" in content
     assert "StartupWMClass=dev.phonelink.Desktop" in content

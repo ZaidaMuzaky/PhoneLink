@@ -5,3 +5,12 @@ __pycache__/
 android/local.properties
 android/.gradle/
 android/app/build/
+*.jks
+*.keystore
+android/keystore.properties
+android/app/release/
+dist/
+rpmbuild/
+*.rpm
+*.sha256
+.DS_Store

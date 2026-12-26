@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 
 import gi
@@ -27,7 +28,10 @@ class AutostartManager:
         self._exec_path = (
             exec_path
             if exec_path is not None
-            else str(Path.home() / ".local/bin/phonelink-desktop")
+            else (
+                shutil.which("phonelink-desktop")
+                or str(Path.home() / ".local/bin/phonelink-desktop")
+            )
         )
 
     @property
@@ -60,7 +64,7 @@ class AutostartManager:
                 "Name=PhoneLink",
                 "Comment=Connect and mirror your Android phone over local Wi-Fi",
                 f"Exec={self._exec_path} --gapplication-service",
-                "Icon=phone",
+                "Icon=dev.phonelink.Desktop",
                 "Terminal=false",
                 "Categories=Utility;",
                 "DBusActivatable=true",

@@ -1,6 +1,6 @@
 [project]
 name = "phonelink-desktop"
-version = "0.1.0"
+version = "1.0.0"
 description = "PhoneLink desktop companion for Fedora Workstation 45 (GNOME/Wayland)"
 requires-python = ">=3.12"
 
