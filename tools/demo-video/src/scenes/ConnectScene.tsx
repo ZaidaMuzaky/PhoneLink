@@ -1,0 +1,247 @@
+import React from "react";
+import {
+  AbsoluteFill,
+  Img,
+  interpolate,
+  spring,
+  staticFile,
+  useCurrentFrame,
+  useVideoConfig,
+} from "remotion";
+import { DesktopFrame, PhoneFrame } from "../components/DeviceFrames";
+import { StatusPill } from "../components/Overlays";
+import { FONT_FAMILY, OCEAN } from "../theme";
+
+export const ConnectScene: React.FC = () => {
+  const frame = useCurrentFrame();
+  const { fps } = useVideoConfig();
+
+  const enter = spring({
+    frame,
+    fps,
+    config: { damping: 18, stiffness: 120 },
+  });
+
+  // Switch Android from Welcome -> Connected Bento Home around frame 105
+  const pairedMix = interpolate(frame, [96, 122], [0, 1], {
+    extrapolateLeft: "clamp",
+    extrapolateRight: "clamp",
+  });
+  const pairedBadge = spring({
+    frame: frame - 102,
+    fps,
+    config: { damping: 14, stiffness: 190 },
+  });
+
+  const beamPulse = (Math.sin(frame * 0.16) + 1) / 2;
+  const packetProgress = ((frame % 60) / 60);
+
+  const exit = interpolate(frame, [218, 239], [0, 1], {
+    extrapolateLeft: "clamp",
+    extrapolateRight: "clamp",
+  });
+
+  const deskW = 1000;
+  const deskH = Math.round((deskW * 680) / 1040); // ~654
+  const phoneW = 304;
+  const phoneH = Math.round((phoneW * 2400) / 1080); // ~676
+
+  return (
+    <AbsoluteFill
+      style={{
+        alignItems: "center",
+        justifyContent: "center",
+        fontFamily: FONT_FAMILY,
+        opacity: (1 - exit) * Math.min(1, enter * 1.25),
+      }}
+    >
+      {/* Top scene heading */}
+      <div
+        style={{
+          position: "absolute",
+          top: 66,
+          display: "flex",
+          flexDirection: "column",
+          alignItems: "center",
+          gap: 10,
+          transform: `translateY(${(1 - enter) * -20}px)`,
+        }}
+      >
+        <h2
+          style={{
+            margin: 0,
+            fontSize: 44,
+            fontWeight: 800,
+            color: "#FFFFFF",
+            letterSpacing: -1.1,
+          }}
+        >
+          Instant Encrypted Pairing
+        </h2>
+        <span style={{ fontSize: 22, color: OCEAN.textMuted, fontWeight: 500 }}>
+          Pair once via QR or 6-digit code. Everything stays on your local Wi-Fi.
+        </span>
+      </div>
+
+      {/* Main horizontal stage */}
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          gap: 204,
+          marginTop: 72,
+        }}
+      >
+        <DesktopFrame
+          width={deskW}
+          height={deskH}
+          style={{
+            transform: `translateX(${(1 - enter) * -70}px) scale(${0.94 + enter * 0.06})`,
+          }}
+        >
+          <Img
+            src={staticFile("assets/desktop-dark.png")}
+            style={{ width: "100%", height: "100%", display: "block" }}
+          />
+        </DesktopFrame>
+
+        <PhoneFrame
+          width={phoneW}
+          height={phoneH}
+          style={{
+            transform: `translateX(${(1 - enter) * 70}px) scale(${0.94 + enter * 0.06})`,
+          }}
+        >
+          <Img
+            src={staticFile("assets/android-welcome-dark.png")}
+            style={{
+              position: "absolute",
+              inset: 0,
+              width: "100%",
+              height: "100%",
+              objectFit: "cover",
+              opacity: 1 - pairedMix,
+            }}
+          />
+          <Img
+            src={staticFile("assets/android-home-dark.png")}
+            style={{
+              position: "absolute",
+              inset: 0,
+              width: "100%",
+              height: "100%",
+              objectFit: "cover",
+              opacity: pairedMix,
+              transform: `scale(${1.04 - pairedMix * 0.04})`,
+            }}
+          />
+        </PhoneFrame>
+      </div>
+
+      {/* Glowing encrypted LAN beam between Fedora & Android */}
+      <svg
+        width="260"
+        height="160"
+        viewBox="0 0 260 160"
+        style={{
+          position: "absolute",
+          left: 1126,
+          top: 495,
+          pointerEvents: "none",
+          opacity: enter * (1 - exit),
+        }}
+      >
+        <defs>
+          <linearGradient id="lanBeam" x1="0%" y1="0%" x2="100%" y2="0%">
+            <stop
+              offset="0%"
+              stopColor={pairedMix > 0.5 ? OCEAN.emerald : OCEAN.oceanCyan}
+              stopOpacity="0.25"
+            />
+            <stop
+              offset="50%"
+              stopColor={pairedMix > 0.5 ? OCEAN.emerald : OCEAN.accent}
+              stopOpacity="0.95"
+            />
+            <stop
+              offset="100%"
+              stopColor={pairedMix > 0.5 ? OCEAN.emerald : OCEAN.oceanCyan}
+              stopOpacity="0.25"
+            />
+          </linearGradient>
+        </defs>
+        <path
+          d="M 10 80 Q 130 28 250 80"
+          fill="none"
+          stroke="url(#lanBeam)"
+          strokeWidth={4 + beamPulse * 2}
+          strokeDasharray="12 10"
+          strokeDashoffset={-frame * 1.4}
+          strokeLinecap="round"
+        />
+        <path
+          d="M 10 80 Q 130 132 250 80"
+          fill="none"
+          stroke="url(#lanBeam)"
+          strokeWidth={3}
+          strokeDasharray="8 12"
+          strokeDashoffset={frame * 1.2}
+          strokeLinecap="round"
+          opacity={0.75}
+        />
+        <circle
+          cx={10 + packetProgress * 240}
+          cy={80 - Math.sin(packetProgress * Math.PI) * 26}
+          r={6}
+          fill={pairedMix > 0.5 ? OCEAN.emerald : OCEAN.oceanCyan}
+        />
+        <circle
+          cx={250 - packetProgress * 240}
+          cy={80 + Math.sin(packetProgress * Math.PI) * 26}
+          r={5}
+          fill={pairedMix > 0.5 ? OCEAN.emerald : "#BAE6FD"}
+        />
+      </svg>
+
+      {/* Center floating protocol / paired badge */}
+      <div
+        style={{
+          position: "absolute",
+          left: 1104,
+          top: 540,
+          width: 304,
+          display: "flex",
+          flexDirection: "column",
+          alignItems: "center",
+          gap: 12,
+          transform: "translateX(-50%)",
+          marginLeft: 152,
+        }}
+      >
+        <StatusPill
+          label={pairedMix > 0.5 ? "Paired · Connected" : "TLS 1.3 mTLS"}
+          tone={pairedMix > 0.5 ? "emerald" : "ocean"}
+          style={{
+            fontSize: 18,
+            padding: "9px 18px",
+            transform: `scale(${pairedMix > 0.5 ? 0.85 + pairedBadge * 0.15 : 1})`,
+          }}
+        />
+        <span
+          style={{
+            fontSize: 15,
+            fontWeight: 600,
+            color: OCEAN.accentLight,
+            backgroundColor: "rgba(12, 18, 25, 0.78)",
+            padding: "5px 12px",
+            borderRadius: 999,
+            border: "1px solid rgba(186,230,253,0.16)",
+          }}
+        >
+          Local Wi-Fi · 54870/tcp
+        </span>
+      </div>
+    </AbsoluteFill>
+  );
+};
