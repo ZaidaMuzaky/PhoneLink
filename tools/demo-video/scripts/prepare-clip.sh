@@ -45,10 +45,21 @@ START_SEC="$(awk -v s="$START_SEC" -v d="$DURATION_SEC" -v r="$RAW_DUR" 'BEGIN {
 OUT_MP4="$CLIPS_DIR/${CLIP_NAME}.mp4"
 PRIVACY_PNG="$DIST_DIR/privacy-check-${CLIP_NAME}.png"
 
+# Auto-crop Mutter window-capture black padding if present (e.g., 1040x700 inside 2560x1440)
+DETECTED_CROP="$(ffmpeg -ss "$START_SEC" -i "$RAW_IN" -t 2 -vf "cropdetect=24:2:0" -f null - 2>&1 \
+  | grep -oE "crop=[0-9]+:[0-9]+:[0-9]+:[0-9]+" \
+  | sort | uniq -c | sort -rn | head -n 1 | awk '{print $2}' || true)"
+
+VF_CHAIN="scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=60"
+if [[ -n "$DETECTED_CROP" ]]; then
+  echo "==> Detected non-black window crop: $DETECTED_CROP"
+  VF_CHAIN="${DETECTED_CROP},scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=60"
+fi
+
 echo "==> Normalizing $RAW_IN (start=${START_SEC}s dur=${DURATION_SEC}s) -> $OUT_MP4"
 ffmpeg -y -v error \
   -ss "$START_SEC" -i "$RAW_IN" -t "$DURATION_SEC" \
-  -vf "scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=60" \
+  -vf "$VF_CHAIN" \
   -c:v libx264 -profile:v high -pix_fmt yuv420p -crf 18 \
   -movflags +faststart -an \
   "$OUT_MP4"

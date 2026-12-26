@@ -54,6 +54,19 @@ PY
 
 resolve_mediastore_uri() {
   local display_name="$1"
+  local full_path="${DEVICE_STAGE_DIR}/${display_name}"
+  local scanned
+  scanned="$(adb_cmd shell "content call --uri content://media --method scan_file --arg '${full_path}'" 2>/dev/null | tr -d '\r' || true)"
+  local uri
+  uri="$(sed -n 's/.*\(content:\/\/media\/[^, }]*\).*/\1/p' <<< "$scanned" | head -n 1)"
+  if [[ -n "$uri" ]]; then
+    echo "$uri"
+    return
+  fi
+
+  # Fallback: broadcast scan + query MediaStore
+  adb_cmd shell am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d "file://${full_path}" >/dev/null || true
+  sleep 1.0
   local row
   row="$(adb_cmd shell "content query --uri content://media/external/file --projection _id:_display_name --where \"_display_name='${display_name}'\"" | tr -d '\r' | tail -n 1 || true)"
   local id
@@ -79,6 +92,11 @@ case "$cmd" in
     adb_cmd shell am broadcast -a com.android.systemui.demo -e command exit >/dev/null || true
     echo "Android Demo Mode exited."
     ;;
+  focus-bento)
+    adb_cmd shell input keyevent KEYCODE_WAKEUP >/dev/null || true
+    adb_cmd shell am start -n dev.phonelink.companion/.MainActivity >/dev/null
+    echo "Brought PhoneLink MainActivity to foreground."
+    ;;
   scroll-demo)
     adb_cmd shell input swipe 540 1750 540 750 650
     sleep 0.55
@@ -87,14 +105,11 @@ case "$cmd" in
     adb_cmd shell input swipe 540 850 540 1750 650
     echo "Scroll demo completed."
     ;;
-  stage-and-share)
+  stage-files)
     make_dummy_files
     adb_cmd shell mkdir -p "$DEVICE_STAGE_DIR"
     adb_cmd push "$LOCAL_STAGE_DIR/release-notes.pdf" "$DEVICE_STAGE_DIR/release-notes.pdf"
     adb_cmd push "$LOCAL_STAGE_DIR/architecture-diagram.png" "$DEVICE_STAGE_DIR/architecture-diagram.png"
-    adb_cmd shell am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d "file://${DEVICE_STAGE_DIR}/release-notes.pdf" >/dev/null
-    adb_cmd shell am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d "file://${DEVICE_STAGE_DIR}/architecture-diagram.png" >/dev/null
-    sleep 1.2
 
     URI1="$(resolve_mediastore_uri "release-notes.pdf")"
     URI2="$(resolve_mediastore_uri "architecture-diagram.png")"
@@ -102,8 +117,23 @@ case "$cmd" in
       echo "ERROR: Could not resolve MediaStore content:// URIs (URI1='$URI1' URI2='$URI2')." >&2
       exit 1
     fi
-    echo "Resolved content URIs: $URI1 , $URI2"
-
+    if [[ "$URI1" != content://* || "$URI2" != content://* ]]; then
+      echo "ERROR: Refusing non-content URI (URI1='$URI1' URI2='$URI2')." >&2
+      exit 1
+    fi
+    cat > "$LOCAL_STAGE_DIR/uris.env" <<EOF
+URI1='$URI1'
+URI2='$URI2'
+EOF
+    echo "Staged and indexed content URIs: $URI1 , $URI2"
+    ;;
+  trigger-share)
+    if [[ ! -f "$LOCAL_STAGE_DIR/uris.env" ]]; then
+      echo "ERROR: Missing $LOCAL_STAGE_DIR/uris.env — run stage-files first." >&2
+      exit 1
+    fi
+    # shellcheck disable=SC1091
+    source "$LOCAL_STAGE_DIR/uris.env"
     adb_cmd shell am start -a android.intent.action.SEND \
       -n dev.phonelink.companion/.transfer.ShareActivity \
       -t application/pdf \
@@ -117,13 +147,17 @@ case "$cmd" in
       --grant-read-uri-permission
     echo "Triggered ShareActivity transfers."
     ;;
+  stage-and-share)
+    "$0" stage-files
+    "$0" trigger-share
+    ;;
   cleanup-staged)
     adb_cmd shell rm -rf "$DEVICE_STAGE_DIR" || true
     rm -rf "$LOCAL_STAGE_DIR" || true
     echo "Cleaned staged demo files."
     ;;
   *)
-    echo "Usage: $0 {demo-on|demo-off|scroll-demo|stage-and-share|cleanup-staged}" >&2
+    echo "Usage: $0 {demo-on|demo-off|focus-bento|scroll-demo|stage-files|trigger-share|stage-and-share|cleanup-staged}" >&2
     exit 2
     ;;
 esac

@@ -41,6 +41,9 @@ typedef struct {
 typedef struct {
     GMainLoop *loop;
     GstElement *pipeline;
+    guint timer_id;
+    guint sigint_id;
+    guint sigterm_id;
     bool eos_sent;
     bool failed;
 } RecordState;
@@ -182,6 +185,7 @@ static void send_clean_eos(RecordState *rs) {
 
 static gboolean on_record_timer(gpointer user_data) {
     RecordState *rs = (RecordState *)user_data;
+    rs->timer_id = 0;
     send_clean_eos(rs);
     return G_SOURCE_REMOVE;
 }
@@ -195,6 +199,8 @@ static gboolean on_eos_force_quit(gpointer user_data) {
 
 static gboolean on_unix_signal(gpointer user_data) {
     RecordState *rs = (RecordState *)user_data;
+    rs->sigint_id = 0;
+    rs->sigterm_id = 0;
     send_clean_eos(rs);
     g_timeout_add_seconds(5, on_eos_force_quit, rs);
     return G_SOURCE_REMOVE;
@@ -406,6 +412,9 @@ int main(int argc, char **argv) {
         RecordState rs = {
             .loop = g_main_loop_new(NULL, FALSE),
             .pipeline = pipeline,
+            .timer_id = 0,
+            .sigint_id = 0,
+            .sigterm_id = 0,
             .eos_sent = false,
             .failed = false,
         };
@@ -426,15 +435,15 @@ int main(int argc, char **argv) {
         printf("RECORDING_STARTED node=%u duration=%ld\n", node_id, duration_sec);
         fflush(stdout);
 
-        guint timer_id = g_timeout_add_seconds((guint)duration_sec, on_record_timer, &rs);
-        guint sigint_id = g_unix_signal_add(SIGINT, on_unix_signal, &rs);
-        guint sigterm_id = g_unix_signal_add(SIGTERM, on_unix_signal, &rs);
+        rs.timer_id = g_timeout_add_seconds((guint)duration_sec, on_record_timer, &rs);
+        rs.sigint_id = g_unix_signal_add(SIGINT, on_unix_signal, &rs);
+        rs.sigterm_id = g_unix_signal_add(SIGTERM, on_unix_signal, &rs);
 
         g_main_loop_run(rs.loop);
 
-        g_source_remove(timer_id);
-        g_source_remove(sigint_id);
-        g_source_remove(sigterm_id);
+        if (rs.timer_id) g_source_remove(rs.timer_id);
+        if (rs.sigint_id) g_source_remove(rs.sigint_id);
+        if (rs.sigterm_id) g_source_remove(rs.sigterm_id);
         g_source_remove(bus_watch);
         gst_element_set_state(pipeline, GST_STATE_NULL);
         gst_object_unref(pipeline);
